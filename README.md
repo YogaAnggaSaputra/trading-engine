@@ -1,13 +1,13 @@
 <div align="center">
 
-<img src="https://capsule-render.vercel.app/api?type=rect&color=0d1117&height=130&section=header&text=TRADING%20ENGINE&fontSize=36&fontColor=f0b90b&fontAlignY=42&desc=autonomous%20quantitative%20engine%20for%20binance%20futures&descAlignY=66&descSize=15&descColor=8b949e" width="100%"/>
+<img src="https://capsule-render.vercel.app/api?type=venom&color=0:1a0f0a,100:431407&height=190&section=header&text=Trading%20Engine&fontSize=46&fontColor=fdba74&fontAlignY=40&desc=forged%20in%20rust%20%C2%B7%20deterministic%20%C2%B7%20unattended&descAlignY=62&descSize=16&descColor=fed7aa" width="100%"/>
 
 A 100% code-driven Rust modular monolith — no AI/ML/LLM dependency, no token cost,
 designed to run 24/7 headless on a small VPS (2 cores / 4 GB RAM).
 
-[![Rust](https://img.shields.io/badge/Rust-161b22?style=flat-square&logo=rust&logoColor=f0b90b)](https://www.rust-lang.org/)
-[![Binance Futures](https://img.shields.io/badge/Binance%20Futures-161b22?style=flat-square&logo=binance&logoColor=f0b90b)](https://www.binance.com/en/futures)
-[![License: MIT](https://img.shields.io/badge/License-MIT-161b22?style=flat-square&logoColor=f0b90b)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-431407?style=for-the-badge&logo=rust&logoColor=fdba74)](https://www.rust-lang.org/)
+[![Binance Futures](https://img.shields.io/badge/Binance%20Futures-431407?style=for-the-badge&logo=binance&logoColor=fdba74)](https://www.binance.com/en/futures)
+[![License: MIT](https://img.shields.io/badge/License-MIT-431407?style=for-the-badge&logoColor=fdba74)](LICENSE)
 
 </div>
 
