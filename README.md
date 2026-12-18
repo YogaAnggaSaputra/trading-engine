@@ -1,15 +1,13 @@
 <div align="center">
 
-# Trading Engine
-
-**Fully autonomous predictive quantitative trading engine for Binance Futures**
+<img src="https://capsule-render.vercel.app/api?type=rect&color=0d1117&height=130&section=header&text=TRADING%20ENGINE&fontSize=36&fontColor=f0b90b&fontAlignY=42&desc=autonomous%20quantitative%20engine%20for%20binance%20futures&descAlignY=66&descSize=15&descColor=8b949e" width="100%"/>
 
 A 100% code-driven Rust modular monolith — no AI/ML/LLM dependency, no token cost,
 designed to run 24/7 headless on a small VPS (2 cores / 4 GB RAM).
 
-[![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://www.rust-lang.org/)
-[![Binance Futures](https://img.shields.io/badge/Exchange-Binance%20Futures-F0B90B?logo=binance)](https://www.binance.com/en/futures)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-161b22?style=flat-square&logo=rust&logoColor=f0b90b)](https://www.rust-lang.org/)
+[![Binance Futures](https://img.shields.io/badge/Binance%20Futures-161b22?style=flat-square&logo=binance&logoColor=f0b90b)](https://www.binance.com/en/futures)
+[![License: MIT](https://img.shields.io/badge/License-MIT-161b22?style=flat-square&logoColor=f0b90b)](LICENSE)
 
 </div>
 
