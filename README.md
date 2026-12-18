@@ -9,7 +9,7 @@ designed to run 24/7 headless on a small VPS (2 cores / 4 GB RAM).
 
 [![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://www.rust-lang.org/)
 [![Binance Futures](https://img.shields.io/badge/Exchange-Binance%20Futures-F0B90B?logo=binance)](https://www.binance.com/en/futures)
-[![License](https://img.shields.io/badge/License-Private-red)](#license)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 </div>
 
@@ -201,7 +201,15 @@ See [`deployment/`](deployment/) and [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 - [`docs/RUNBOOK.md`](docs/RUNBOOK.md) — operations runbook
 - [`DESIGN.md`](DESIGN.md) · [`PRODUCT.md`](PRODUCT.md) — design and product notes
 
+## Disclaimer
+
+This software is provided for educational and research purposes. It is not
+financial advice. Automated trading carries substantial risk of loss,
+including the possible loss of your entire capital. Always test in paper
+mode first, start with funds you can afford to lose, and review the code
+before running it against a live account. The authors accept no liability
+for losses incurred through its use.
+
 ## License
 
-Private project. All rights reserved. Not financial advice — automated
-trading carries substantial risk of loss.
+Distributed under the [MIT License](LICENSE). Copyright © 2026 Yoga Angga Saputra.
