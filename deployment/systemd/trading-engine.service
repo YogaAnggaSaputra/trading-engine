@@ -1,0 +1,32 @@
+[Unit]
+Description=Autonomous Predictive Quantitative Trading Engine (Binance Futures, Zero AI)
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=trader
+Group=trader
+WorkingDirectory=/opt/trading-engine
+EnvironmentFile=/etc/trading-engine/env
+ExecStart=/opt/trading-engine/bin/trading-engine-daemon --config /etc/trading-engine/production.toml --json-logs
+Restart=always
+RestartSec=3
+
+# Strict VPS Resource Budget (2 Core / 4 GB RAM -> App cap 1024 MB)
+MemoryHigh=850M
+MemoryMax=1024M
+CPUQuota=150%
+LimitNOFILE=65535
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/trading-engine /var/log/trading-engine
+
+[Install]
+WantedBy=multi-user.target

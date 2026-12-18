@@ -1,0 +1,602 @@
+use domain::{
+    ContractSpec, ContractStatus, DomainError, OrderFill, OrderRequest, OrderSide, OrderStatus,
+    OrderType, Position, PriorityLevel, Side, Symbol, TimeInForce, TriggerType,
+};
+use exchange_adapter::ExchangeAdapter;
+use observability::InternalMetrics;
+use persistence::SqliteStore;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use tracing::{error, info, warn};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub fill: OrderFill,
+    pub exchange_sl_order_id: Option<String>,
+    pub slippage_bps: Decimal,
+    pub emergency_closed_due_to_sl_failure: bool,
+}
+
+/// Smart Maker Post-Only vs Taker Market routing decision (market-microstructure-traditional skill).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionRoutingDecision {
+    pub prefer_maker_limit: bool,
+    pub reason: &'static str,
+}
+
+/// Selects Post-Only Maker Limit (`GTX`) vs Taker Market (`IOC`) based on spread, volatility, and urgency.
+/// Saves ~60% entry fees (2 bps vs 5 bps + spread) on calm pullback & mean-reversion entries without
+/// sacrificing fill certainty on urgent breakouts/squeezes.
+pub fn decide_entry_order_routing(
+    strategy_id: &str,
+    spread_bps: f64,
+    atr_pct: f64,
+    shock_detected: bool,
+) -> ExecutionRoutingDecision {
+    let is_passive_friendly = strategy_id.contains("mean_reversion") || strategy_id.contains("pullback");
+    if is_passive_friendly && !shock_detected && spread_bps <= 4.0 && atr_pct <= 0.015 {
+        ExecutionRoutingDecision {
+            prefer_maker_limit: true,
+            reason: "calm_spread_passive_maker_gtx",
+        }
+    } else {
+        ExecutionRoutingDecision {
+            prefer_maker_limit: false,
+            reason: "urgent_or_volatile_taker_market",
+        }
+    }
+}
+
+/// Safe Exchange Execution Engine implementing all 18 Binance Futures Edge Cases (PRD Doc 05 Sec 4):
+/// - Tick/lot/min-notional precision validation & contract status/delisting checks
+/// - Deterministic idempotency key & unique `client_order_id` persisted in SQLite WAL
+/// - Unconditional `reduce_only = true` on all exit/TP/SL orders
+/// - Network latency guard before entries
+/// - P0 Exchange-Side Hard SL placement with automatic Emergency Recovery on SL rejection
+pub struct ExecutionEngine {
+    exchange: Arc<dyn ExchangeAdapter>,
+    store: SqliteStore,
+    metrics: Arc<InternalMetrics>,
+    max_network_latency_ms: u64,
+    use_exchange_side_hard_sl: bool,
+}
+
+impl ExecutionEngine {
+    pub fn new(
+        exchange: Arc<dyn ExchangeAdapter>,
+        store: SqliteStore,
+        metrics: Arc<InternalMetrics>,
+        max_network_latency_ms: u64,
+        use_exchange_side_hard_sl: bool,
+    ) -> Self {
+        Self {
+            exchange,
+            store,
+            metrics,
+            max_network_latency_ms,
+            use_exchange_side_hard_sl,
+        }
+    }
+
+    /// Generates an idempotent, collision-resistant Binance-compliant clientOrderId (<= 36 chars).
+    /// Uses SHA-256 prefix so long idempotency keys (e.g. UUID + attempt suffix) NEVER collide on truncation!
+    pub fn build_client_order_id(prefix: &str, idempotency_key: &str) -> String {
+        let digest = security::sha256_hex(idempotency_key.as_bytes());
+        format!("{prefix}_{}", &digest[..28])
+    }
+
+    /// Executes an entry order with full safety guards + immediate P0 exchange-side Hard SL.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_entry_with_hard_sl(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        quantity: Decimal,
+        leverage: Decimal,
+        reference_price: Decimal,
+        hard_sl: Decimal,
+        spec: &ContractSpec,
+        idempotency_key: &str,
+        prefer_limit: bool,
+    ) -> Result<ExecutionReport, DomainError> {
+        // Edge Case #14: Contract status & delisting guard
+        if spec.status != ContractStatus::Trading {
+            return Err(DomainError::RiskViolation(format!(
+                "Contract {} is not tradable (status={:?})",
+                symbol, spec.status
+            )));
+        }
+
+        // Edge Case #13: Network latency guard before opening new risk
+        let observed_latency = self.exchange.last_latency_ms();
+        if observed_latency > self.max_network_latency_ms {
+            return Err(DomainError::Exchange(format!(
+                "Network latency {}ms exceeds safe entry threshold {}ms",
+                observed_latency, self.max_network_latency_ms
+            )));
+        }
+
+        // Edge Cases #6 & #7: Price & quantity precision rounding
+        let qty = spec.round_quantity(quantity);
+        let px = spec.round_price(reference_price);
+        let sl_px = spec.round_price(hard_sl);
+        if !spec.is_valid_order(px, qty) {
+            return Err(DomainError::Validation(format!(
+                "Order violates contract precision/min_notional: qty={qty}, px={px}, min={}",
+                spec.min_notional
+            )));
+        }
+
+        // Configure isolated margin & safe leverage before entry (leverage-management skill)
+        self.exchange.set_margin_type(symbol, "ISOLATED").await?;
+        self.exchange.set_leverage(symbol, leverage).await?;
+
+        let entry_req = OrderRequest {
+            client_order_id: Self::build_client_order_id("ENT", idempotency_key),
+            idempotency_key: idempotency_key.to_string(),
+            position_id: None,
+            symbol: symbol.clone(),
+            side: side.entry_order_side(),
+            order_type: if prefer_limit {
+                OrderType::Limit
+            } else {
+                OrderType::Market
+            },
+            quantity: qty,
+            price: if prefer_limit { Some(px) } else { None },
+            stop_price: None,
+            reduce_only: false,
+            time_in_force: if prefer_limit {
+                TimeInForce::Gtx
+            } else {
+                TimeInForce::Ioc
+            },
+            trigger_type: TriggerType::MarkPrice,
+        };
+
+        // Edge Case #2: Reserve idempotency key in SQLite BEFORE hitting network
+        if let Err(e) = self.store.reserve_order_idempotent(&entry_req) {
+            self.metrics
+                .duplicate_orders_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
+
+        let mut fill = match self.exchange.place_order(&entry_req, PriorityLevel::P1).await {
+            Ok(f) => {
+                let _ = self.store.record_order_fill(&f);
+                f
+            }
+            Err(e) => {
+                self.metrics.orders_rejected.fetch_add(1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
+
+        // Post-Only Maker (GTX) Live Execution Handling:
+        // On live Binance Futures, GTX either rests (`OrderStatus::New`, filled=0) or expires immediately
+        // if price crossed by 1 tick. Give a resting GTX order a short bounded maker window (1500ms)
+        // before canceling cleanly and falling back to an IOC Market order so valid signals never silently vanish!
+        let mut actual_filled = spec.round_quantity(fill.filled_qty);
+        if prefer_limit && actual_filled <= Decimal::ZERO {
+            if fill.status == OrderStatus::New {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                let still_open = self
+                    .exchange
+                    .fetch_open_orders(Some(symbol))
+                    .await
+                    .map(|orders| {
+                        orders
+                            .iter()
+                            .any(|o| o.client_order_id == entry_req.client_order_id)
+                    })
+                    .unwrap_or(true);
+                if still_open {
+                    let _ = self
+                        .exchange
+                        .cancel_order(symbol, &entry_req.client_order_id, PriorityLevel::P1)
+                        .await;
+                }
+                // Check authoritative exchange position in case maker filled/partially filled during the 1.5s window
+                if let Ok(ex_positions) = self.exchange.fetch_open_positions().await {
+                    if let Some(ex_pos) = ex_positions.into_iter().find(|p| &p.symbol == symbol && p.quantity > Decimal::ZERO) {
+                        actual_filled = spec.round_quantity(ex_pos.quantity);
+                        fill.filled_qty = actual_filled;
+                        if ex_pos.entry_price > Decimal::ZERO {
+                            fill.avg_price = ex_pos.entry_price;
+                        }
+                        fill.status = if actual_filled >= qty {
+                            OrderStatus::Filled
+                        } else {
+                            OrderStatus::PartiallyFilled
+                        };
+                        let _ = self.store.record_order_fill(&fill);
+                    }
+                }
+            }
+
+            // Still 0 filled (GTX expired post-only or unfilled after 1.5s maker window) -> clean Taker Market fallback!
+            if actual_filled <= Decimal::ZERO
+                && matches!(fill.status, OrderStatus::New | OrderStatus::Expired | OrderStatus::Canceled)
+            {
+                let fb_key = format!("{idempotency_key}_mkt_fb");
+                let fb_req = OrderRequest {
+                    client_order_id: Self::build_client_order_id("ENT", &fb_key),
+                    idempotency_key: fb_key,
+                    position_id: None,
+                    symbol: symbol.clone(),
+                    side: side.entry_order_side(),
+                    order_type: OrderType::Market,
+                    quantity: qty,
+                    price: None,
+                    stop_price: None,
+                    reduce_only: false,
+                    time_in_force: TimeInForce::Ioc,
+                    trigger_type: TriggerType::MarkPrice,
+                };
+                if self.store.reserve_order_idempotent(&fb_req).is_ok() {
+                    self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
+                    match self.exchange.place_order(&fb_req, PriorityLevel::P1).await {
+                        Ok(fb_fill) => {
+                            let _ = self.store.record_order_fill(&fb_fill);
+                            fill = fb_fill;
+                            actual_filled = spec.round_quantity(fill.filled_qty);
+                        }
+                        Err(e) => {
+                            self.metrics.orders_rejected.fetch_add(1, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Edge Case #1: Partial fill -> immediately scale protective SL quantity to ACTUAL filled qty!
+        let slippage_bps = if reference_price > Decimal::ZERO && fill.avg_price > Decimal::ZERO {
+            (((fill.avg_price - reference_price).abs() / reference_price) * Decimal::new(10_000, 0))
+                .round_dp(2)
+        } else {
+            Decimal::ZERO
+        };
+
+        if actual_filled <= Decimal::ZERO {
+            return Ok(ExecutionReport {
+                fill,
+                exchange_sl_order_id: None,
+                slippage_bps,
+                emergency_closed_due_to_sl_failure: false,
+            });
+        }
+
+        // P0 Protection: Install exchange-side Hard SL immediately after entry fill!
+        if self.use_exchange_side_hard_sl {
+            match self
+                .install_or_recover_exchange_sl(
+                    symbol,
+                    side,
+                    actual_filled,
+                    sl_px,
+                    None,
+                    spec,
+                    &format!("{idempotency_key}_sl"),
+                )
+                .await
+            {
+                Ok(sl_order_id) => {
+                    return Ok(ExecutionReport {
+                        fill,
+                        exchange_sl_order_id: Some(sl_order_id),
+                        slippage_bps,
+                        emergency_closed_due_to_sl_failure: false,
+                    });
+                }
+                Err(sl_err) => {
+                    // Edge Case #17 / Crisis Scenario #5:
+                    // If exchange rejects Hard SL even after retry, execute immediate reduce-only emergency close!
+                    error!(
+                        symbol = %symbol,
+                        error = %sl_err,
+                        "CRITICAL: Exchange Hard SL rejected after retries -> executing emergency reduce_only market close"
+                    );
+                    self.metrics
+                        .sl_rejections_recovered
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = self
+                        .execute_reduce_only_exit(
+                            symbol,
+                            side,
+                            actual_filled,
+                            None,
+                            spec,
+                            &format!("{idempotency_key}_emg_sl_close"),
+                            PriorityLevel::P0,
+                        )
+                        .await?;
+                    return Ok(ExecutionReport {
+                        fill,
+                        exchange_sl_order_id: None,
+                        slippage_bps,
+                        emergency_closed_due_to_sl_failure: true,
+                    });
+                }
+            }
+        }
+
+        Ok(ExecutionReport {
+            fill,
+            exchange_sl_order_id: None,
+            slippage_bps,
+            emergency_closed_due_to_sl_failure: false,
+        })
+    }
+
+    /// Places P0 exchange-side `STOP_MARKET` with `reduce_only = true` & `MARK_PRICE` trigger.
+    /// Retries once with a slight tick adjustment if rejected due to immediate trigger boundary.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn install_or_recover_exchange_sl(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        quantity: Decimal,
+        stop_price: Decimal,
+        position_id: Option<Uuid>,
+        spec: &ContractSpec,
+        idempotency_base: &str,
+    ) -> Result<String, DomainError> {
+        let qty = spec.round_quantity(quantity);
+        let base_sl = spec.round_price(stop_price);
+
+        for attempt in 0..2u8 {
+            let adjusted_sl = if attempt == 0 {
+                base_sl
+            } else {
+                // On retry, shift slightly toward safer non-immediate trigger tick without widening Hard SL
+                match side {
+                    Side::Long => spec.round_price(base_sl + spec.tick_size),
+                    Side::Short => spec.round_price((base_sl - spec.tick_size).max(spec.tick_size)),
+                }
+            };
+
+            let key = format!("{idempotency_base}_a{attempt}");
+            let sl_req = OrderRequest {
+                client_order_id: Self::build_client_order_id("HSL", &key),
+                idempotency_key: key,
+                position_id,
+                symbol: symbol.clone(),
+                side: side.exit_order_side(),
+                order_type: OrderType::StopMarket,
+                quantity: qty,
+                price: None,
+                stop_price: Some(adjusted_sl),
+                reduce_only: true, // Edge Case #18 INVARIANT: ALWAYS true on SL/exits!
+                time_in_force: TimeInForce::Gtc,
+                trigger_type: TriggerType::MarkPrice, // Edge Case #9: Mark Price protects against wick manipulation
+            };
+
+            self.store.reserve_order_idempotent(&sl_req)?;
+            match self.exchange.place_order(&sl_req, PriorityLevel::P0).await {
+                Ok(fill) => {
+                    let _ = self.store.record_order_fill(&fill);
+                    info!(
+                        symbol = %symbol,
+                        sl = %adjusted_sl,
+                        qty = %qty,
+                        order_id = %fill.exchange_order_id,
+                        "P0 Exchange-side Hard SL installed"
+                    );
+                    return Ok(fill.client_order_id);
+                }
+                Err(DomainError::StopLossRejected(msg)) => {
+                    warn!(attempt, symbol = %symbol, msg = %msg, "Exchange rejected Hard SL order");
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        Err(DomainError::StopLossRejected(format!(
+            "Hard SL rejected by exchange after retries on {symbol}"
+        )))
+    }
+
+    /// Executes a partial or full exit order.
+    /// HARD INVARIANT (Edge Case #18): `reduce_only` is ALWAYS unconditionally `true`!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_reduce_only_exit(
+        &self,
+        symbol: &Symbol,
+        position_side: Side,
+        close_qty: Decimal,
+        position_id: Option<Uuid>,
+        spec: &ContractSpec,
+        idempotency_key: &str,
+        priority: PriorityLevel,
+    ) -> Result<OrderFill, DomainError> {
+        let qty = spec.round_quantity(close_qty);
+        if qty <= Decimal::ZERO {
+            return Err(DomainError::Validation(
+                "Exit quantity rounded to zero".into(),
+            ));
+        }
+
+        let req = OrderRequest {
+            client_order_id: Self::build_client_order_id("EXT", idempotency_key),
+            idempotency_key: idempotency_key.to_string(),
+            position_id,
+            symbol: symbol.clone(),
+            side: position_side.exit_order_side(),
+            order_type: OrderType::Market,
+            quantity: qty,
+            price: None,
+            stop_price: None,
+            reduce_only: true, // STRICT INVARIANT: exit orders can NEVER flip into a new opposing position
+            time_in_force: TimeInForce::Ioc,
+            trigger_type: TriggerType::MarkPrice,
+        };
+
+        // Ensure idempotency before hitting exchange
+        if let Err(e) = self.store.reserve_order_idempotent(&req) {
+            self.metrics
+                .duplicate_orders_blocked
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(e);
+        }
+        self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
+
+        let fill = self.exchange.place_order(&req, priority).await?;
+        let _ = self.store.record_order_fill(&fill);
+        Ok(fill)
+    }
+
+    /// Replaces exchange-side SL safely when trailing stop tightens or after partial TP close.
+    pub async fn replace_protective_sl(
+        &self,
+        pos: &mut Position,
+        spec: &ContractSpec,
+        new_sl_price: Decimal,
+        new_qty: Decimal,
+        reason_tag: &str,
+    ) -> Result<(), DomainError> {
+        // Double-check Hard SL non-widening invariant before touching exchange orders
+        let widens = match pos.side {
+            Side::Long => new_sl_price < pos.hard_sl,
+            Side::Short => new_sl_price > pos.hard_sl,
+        };
+        if widens {
+            return Err(DomainError::HardSlViolation(format!(
+                "Refused to widen exchange SL to {new_sl_price} past Hard SL {}",
+                pos.hard_sl
+            )));
+        }
+
+        let old_sl_id = pos.exchange_sl_order_id.clone();
+        let key = format!("rep_{}_{}_{}", pos.position_id.simple(), reason_tag, Uuid::new_v4().simple());
+        // Install NEW SL first before cancelling old SL so position is NEVER left unprotected!
+        let new_sl_id = self
+            .install_or_recover_exchange_sl(
+                &pos.symbol,
+                pos.side,
+                new_qty,
+                new_sl_price,
+                Some(pos.position_id),
+                spec,
+                &key,
+            )
+            .await?;
+
+        if let Some(old_id) = old_sl_id {
+            let _ = self
+                .exchange
+                .cancel_order(&pos.symbol, &old_id, PriorityLevel::P1)
+                .await;
+        }
+        pos.exchange_sl_order_id = Some(new_sl_id);
+        pos.active_sl = new_sl_price;
+        let _ = self.store.upsert_position(pos);
+        Ok(())
+    }
+
+    /// Installs or resizes a P1 exchange-side Windfall Ceiling (`TAKE_PROFIT_MARKET`, `reduce_only = true`,
+    /// `MARK_PRICE` trigger) at `pos.windfall_ceiling_price()` (max(TP3, 4.5R)).
+    /// Captures ultra-fast (<500ms) parabolic flash wicks directly on Binance Futures servers!
+    /// Non-fatal on rejection (unlike P0 Hard SL): logs warning without closing a healthy position.
+    pub async fn install_or_replace_windfall_tp_ceiling(
+        &self,
+        pos: &mut Position,
+        spec: &ContractSpec,
+        reason_tag: &str,
+    ) -> Result<Option<String>, DomainError> {
+        let qty = spec.round_quantity(pos.remaining_quantity);
+        let ceiling_px = spec.round_price(pos.windfall_ceiling_price());
+        if qty <= Decimal::ZERO || ceiling_px <= Decimal::ZERO {
+            return Ok(None);
+        }
+
+        let old_wtp_id = pos.exchange_tp_ceiling_order_id.clone();
+        let key = format!(
+            "wtp_{}_{}_{}",
+            pos.position_id.simple(),
+            reason_tag,
+            Uuid::new_v4().simple()
+        );
+        let req = OrderRequest {
+            client_order_id: Self::build_client_order_id("WTP", &key),
+            idempotency_key: key,
+            position_id: Some(pos.position_id),
+            symbol: pos.symbol.clone(),
+            side: pos.side.exit_order_side(),
+            order_type: OrderType::TakeProfitMarket,
+            quantity: qty,
+            price: None,
+            stop_price: Some(ceiling_px),
+            reduce_only: true, // HARD INVARIANT: windfall ceiling can NEVER open an opposite position
+            time_in_force: TimeInForce::Gtc,
+            trigger_type: TriggerType::MarkPrice,
+        };
+
+        if let Err(e) = self.store.reserve_order_idempotent(&req) {
+            warn!(symbol = %pos.symbol, error = %e, "Skipped duplicate WTP windfall ceiling reservation");
+            return Ok(pos.exchange_tp_ceiling_order_id.clone());
+        }
+
+        match self.exchange.place_order(&req, PriorityLevel::P1).await {
+            Ok(fill) => {
+                let _ = self.store.record_order_fill(&fill);
+                if let Some(old_id) = old_wtp_id {
+                    let _ = self
+                        .exchange
+                        .cancel_order(&pos.symbol, &old_id, PriorityLevel::P1)
+                        .await;
+                }
+                pos.exchange_tp_ceiling_order_id = Some(fill.client_order_id.clone());
+                let _ = self.store.upsert_position(pos);
+                info!(
+                    symbol = %pos.symbol,
+                    ceiling = %ceiling_px,
+                    qty = %qty,
+                    order_id = %fill.client_order_id,
+                    "P1 Exchange-side Windfall TP Ceiling installed"
+                );
+                Ok(Some(fill.client_order_id))
+            }
+            Err(e) => {
+                warn!(
+                    symbol = %pos.symbol,
+                    ceiling = %ceiling_px,
+                    error = %e,
+                    "Non-fatal: exchange declined Windfall TP Ceiling (P0 Hard SL & Fast-Path Guardian remain active)"
+                );
+                Ok(pos.exchange_tp_ceiling_order_id.clone())
+            }
+        }
+    }
+
+    /// Helper enforcing reduce_only invariant check for property-based testing.
+    pub fn build_exit_order_request(
+        symbol: Symbol,
+        position_side: Side,
+        qty: Decimal,
+        idempotency_key: String,
+    ) -> OrderRequest {
+        OrderRequest {
+            client_order_id: Self::build_client_order_id("EXT", &idempotency_key),
+            idempotency_key,
+            position_id: None,
+            symbol,
+            side: position_side.exit_order_side(),
+            order_type: OrderType::Market,
+            quantity: qty,
+            price: None,
+            stop_price: None,
+            reduce_only: true,
+            time_in_force: TimeInForce::Ioc,
+            trigger_type: TriggerType::MarkPrice,
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_order_types(_: (OrderSide, OrderStatus)) {}

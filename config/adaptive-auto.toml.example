@@ -1,0 +1,107 @@
+# Auto-Adaptive Multi-Capital Profile (Binance USDT-M Futures)
+# Automatically detects your actual Binance wallet balance on startup & on live deposits,
+# adapting position count, leverage, risk %, margin reserve, affordable pairs, and partial TP staging
+# seamlessly from 5-6 USDT (Rp 100k) -> 10 -> 20 -> 300 -> 1,000 -> 10,000+ USDT with ZERO manual edits!
+#
+# Tier Matrix enforced automatically INSIDE these operator Hard Risk Ceilings:
+# - Nano          ($5-$14.99)  : <= 5.0% risk, 5x Isolated, 1 pos, 35% reserve, 300% exp, 2-stage 50/50% (or 100%), $5-min alts
+# - Micro         ($15-$49.99) : <= 3.0% risk, 5x Isolated, 1 pos, 35% reserve, 250% exp, 2-stage 50/50% -> 3-stage
+# - Mini          ($50-$199)   : <= 2.0% risk, 5x Isolated, 2 pos, 30% reserve, 200% exp, 3-stage 40/35/25%
+# - Small         ($200-$749)  : <= 1.25% risk, 6x Isolated, 3 pos, 30% reserve, 180% exp, BTC ($100) & ETH ($20) unlocked
+# - Standard      ($750-$4.9k) : <= 0.85% risk, 8x Isolated, 4 pos, 30% reserve, 150% exp, full 3-stage
+# - Institutional ($5,000+)    : <= 0.60% risk, 10x Isolated, 4 pos, 30% reserve, 150% exp, full 3-stage
+
+[engine]
+name = "autonomous-quant-futures-engine-adaptive"
+mode = "paper" # Test on Binance Testnet first; flip to "live" only after confirming fills & SL/TP
+initial_equity_usdt = "6" # Auto-overwritten by real Binance wallet balance on startup & live deposits
+scan_interval_ms = 5000
+position_guardian_interval_ms = 500
+reconciliation_interval_secs = 20
+stale_data_max_age_ms = 8000
+max_clock_drift_ms = 800
+max_network_latency_ms = 1200
+rayon_threads = 1
+
+[exchange]
+name = "binance_futures"
+rest_base_url = "https://fapi.binance.com"
+ws_base_url = "wss://fstream.binance.com"
+testnet = true # Set to false ONLY when ready for real USDT live trading
+testnet_rest_base_url = "https://testnet.binancefuture.com"
+testnet_ws_base_url = "wss://stream.binancefuture.com"
+recv_window_ms = 5000
+max_weight_per_minute = 2400
+reserved_p0_weight = 500
+maker_fee_bps = "2.0"
+taker_fee_bps = "5.0"
+default_margin_type = "ISOLATED"
+use_exchange_side_hard_sl = true
+default_trigger_type = "MARK_PRICE"
+universe = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "SUIUSDT", "LINKUSDT", "AVAXUSDT", "NEARUSDT"]
+
+[scanner]
+broad_limit = 500
+candidate_limit = 50
+deep_limit = 10
+min_24h_quote_volume_usdt = "25000000"
+max_spread_bps = "10.0"
+ring_buffer_candles = 512
+ring_buffer_trades = 2048
+ring_buffer_snapshots = 256
+
+[risk]
+# Operator Immutable Hard Ceilings — Adaptive Capital Tier ALWAYS operates <= these bounds!
+max_risk_per_trade_pct = "5.0"
+max_daily_drawdown_pct = "11.0"
+max_weekly_drawdown_pct = "20.0"
+max_total_drawdown_pct = "30.0"
+max_leverage_hard_cap = "10"
+min_leverage_policy = "1"
+max_open_positions = 4
+max_portfolio_exposure_pct = "300.0"
+mandatory_margin_reserve_pct = "30.0"
+max_correlated_exposure_pct = "100.0"
+correlation_threshold = 0.75
+max_trades_per_day = 6
+losing_streak_defensive_threshold = 2
+losing_streak_preservation_threshold = 4
+max_uncertainty_for_entry = 0.50
+min_net_rr_ratio = "1.8"
+signal_half_life_secs = 900
+kill_switch_enabled = false
+
+[storage]
+# Local run paths below. When deploying under systemd (ProtectSystem=strict on Linux VPS),
+# switch these three lines to:
+#   sqlite_path = "/var/lib/trading-engine/engine.db"
+#   parquet_dir = "/var/lib/trading-engine/parquet"
+#   logs_dir = "/var/log/trading-engine"
+sqlite_path = "data/engine.db"
+parquet_dir = "data/parquet"
+logs_dir = "logs"
+retention_days = 90
+max_storage_gb = 45.0
+min_free_storage_gb = 15.0
+duckdb_memory_limit_mb = 512
+duckdb_threads = 1
+
+[resources]
+total_vps_ram_mb = 4096
+app_ram_budget_mb = 1024
+worker_ram_budget_mb = 512
+cpu_throttle_threshold_pct = 75.0
+cpu_critical_threshold_pct = 90.0
+ram_throttle_threshold_pct = 80.0
+ram_critical_threshold_pct = 92.0
+
+[api]
+bind_addr = "127.0.0.1:8080"
+enable_openapi = true
+hmac_window_secs = 60
+rate_limit_rpm = 120
+
+[notification]
+enabled = true
+webhook_url = ""
+store_in_db = true

@@ -1,0 +1,26 @@
+# Caddy automatic HTTPS reverse proxy for Muse from Meta OpenAPI Connector
+# Replace api.yourdomain.com with your actual VPS domain pointing to this server.
+api.yourdomain.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        -Server
+    }
+
+    # Explicit block at edge proxy as defense-in-depth for forbidden external operations
+    @forbidden {
+        path /api/v1/live/* /api/v1/system/kill-switch/* /api/v1/exchange/secrets* /api/v1/wallet/*
+    }
+    respond @forbidden "Forbidden by Edge Security Policy" 403
+
+    reverse_proxy 127.0.0.1:8080 {
+        transport http {
+            read_timeout 15s
+            write_timeout 15s
+        }
+    }
+}

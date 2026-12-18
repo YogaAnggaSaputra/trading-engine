@@ -1,0 +1,23 @@
+[package]
+name = "daemon"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "trading-engine-daemon"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+api.workspace = true
+axum.workspace = true
+clap.workspace = true
+domain.workspace = true
+exchange-adapter.workspace = true
+observability.workspace = true
+persistence.workspace = true
+rayon.workspace = true
+runtime.workspace = true
+security.workspace = true
+tokio.workspace = true
+tracing.workspace = true

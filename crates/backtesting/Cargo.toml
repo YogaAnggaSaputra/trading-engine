@@ -1,0 +1,31 @@
+[package]
+name = "backtesting"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+adaptive-learning.workspace = true
+capital-management.workspace = true
+chrono.workspace = true
+decision.workspace = true
+derivatives.workspace = true
+domain.workspace = true
+entry-intelligence.workspace = true
+execution.workspace = true
+exit-intelligence.workspace = true
+liquidity.workspace = true
+market-structure.workspace = true
+order-flow.workspace = true
+portfolio.workspace = true
+position.workspace = true
+prediction.workspace = true
+profit-protection.workspace = true
+quantitative.workspace = true
+regime.workspace = true
+risk.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+simulation.workspace = true
+strategy.workspace = true
+utoipa.workspace = true

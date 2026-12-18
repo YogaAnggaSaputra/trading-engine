@@ -1,0 +1,22 @@
+[package]
+name = "cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "trading-engine-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+api.workspace = true
+backtesting.workspace = true
+clap.workspace = true
+domain.workspace = true
+persistence.workspace = true
+rust_decimal.workspace = true
+security.workspace = true
+serde_json.workspace = true
+simulation.workspace = true
+uuid.workspace = true
+validation.workspace = true

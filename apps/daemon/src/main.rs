@@ -1,0 +1,191 @@
+use anyhow::Context;
+use api::{build_router, ApiState};
+use clap::Parser;
+use domain::{EngineConfig, ExecutionMode};
+use exchange_adapter::{BinanceFuturesAdapter, ExchangeAdapter, PaperExchangeAdapter};
+use observability::init_logging;
+use persistence::{ParquetHistoricalStore, SqliteStore};
+use runtime::EngineRuntime;
+use security::{ApiScope, AuthRegistry};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+use tracing::{info, warn};
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "trading-engine-daemon",
+    about = "24/7 Headless Autonomous Predictive Quantitative Trading Engine (Binance Futures, Zero AI)"
+)]
+struct Args {
+    #[arg(short, long, default_value = "config/default.toml")]
+    config: PathBuf,
+
+    #[arg(long, default_value_t = false)]
+    json_logs: bool,
+
+    #[arg(long, default_value_t = true)]
+    require_hmac: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let cfg = if args.config.exists() {
+        EngineConfig::from_file(&args.config).context("loading EngineConfig")?
+    } else {
+        EngineConfig::default_paper()
+    };
+
+    let _log_guard = init_logging(&cfg.storage.logs_dir, args.json_logs);
+
+    // Strictly bound Rayon thread pool for 2-Core VPS safety (PRD Doc 02 Sec 2)
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.engine.rayon_threads)
+        .build_global();
+
+    let store = SqliteStore::open(&cfg.storage.sqlite_path).context("opening SQLite WAL")?;
+    let parquet = ParquetHistoricalStore::new(&cfg.storage.parquet_dir, cfg.storage.retention_days)
+        .context("initializing Parquet Zstd store")?;
+
+    let exchange: Arc<dyn ExchangeAdapter> = match cfg.engine.mode {
+        ExecutionMode::Live => {
+            let api_key = std::env::var("BINANCE_FUTURES_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            let api_secret = std::env::var("BINANCE_FUTURES_API_SECRET")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+            if api_key.is_none() || api_secret.is_none() {
+                anyhow::bail!(
+                    "CONFIG BLOCK: Live mode requires BINANCE_FUTURES_API_KEY and BINANCE_FUTURES_API_SECRET in environment (e.g. /etc/trading-engine/env)."
+                );
+            }
+            let adapter = BinanceFuturesAdapter::new(&cfg.exchange, api_key, api_secret)?;
+            match adapter.sync_clock_offset().await {
+                Ok(offset) => info!(clock_offset_ms = offset, "Synchronized Binance Futures server clock offset"),
+                Err(e) => warn!(error = %e, "Failed initial Binance clock offset sync; continuing with local clock"),
+            }
+            // Fail fast if Binance Futures account is accidentally left in Hedge Mode
+            // (reduceOnly=true Hard SL & exits require One-Way Mode!).
+            adapter
+                .verify_one_way_mode()
+                .await
+                .context("verifying Binance Futures One-Way Position Mode")?;
+            info!("Verified Binance Futures One-Way Position Mode (reduceOnly SL/TP compatible)");
+            Arc::new(adapter)
+        }
+        ExecutionMode::Shadow => {
+            // Shadow Mode: connects to REAL Binance Futures public REST + WebSocket market data
+            // with ZERO API keys required and ZERO live orders placed!
+            let adapter = BinanceFuturesAdapter::new(&cfg.exchange, None, None)?;
+            match adapter.sync_clock_offset().await {
+                Ok(offset) => info!(clock_offset_ms = offset, "Shadow mode synchronized Binance Futures server clock offset"),
+                Err(e) => warn!(error = %e, "Shadow mode failed initial Binance clock offset sync; continuing with local clock"),
+            }
+            Arc::new(adapter)
+        }
+        ExecutionMode::Paper => Arc::new(PaperExchangeAdapter::new(
+            cfg.engine.initial_equity_usdt,
+            &cfg.exchange.universe,
+        )),
+    };
+
+    let rt = EngineRuntime::new(cfg.clone(), exchange, store, parquet)?;
+    if let Err(e) = rt.bootstrap().await {
+        warn!(error = %e, "Startup bootstrap finished with warnings; continuing in self-healing mode");
+    }
+
+    // Configure least-privilege Muse OpenAPI token from environment.
+    // SECURITY INVARIANT: Live mode strictly forbids hardcoded fallback dev credentials!
+    let mut auth = AuthRegistry::default();
+    let (muse_token, muse_hmac) = match (
+        std::env::var("MUSE_API_BEARER_TOKEN").ok().filter(|s| !s.trim().is_empty()),
+        std::env::var("MUSE_API_HMAC_SECRET").ok().filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(t), Some(s)) => {
+            if cfg.engine.mode == ExecutionMode::Live
+                && (t.contains("change-in-prod") || s.contains("change-in-prod"))
+            {
+                anyhow::bail!(
+                    "SECURITY BLOCK: Live mode refuses placeholder MUSE_API credentials. Run `trading-engine-cli generate-muse-credentials`."
+                );
+            }
+            (t, s)
+        }
+        _ if cfg.engine.mode == ExecutionMode::Live => {
+            anyhow::bail!(
+                "SECURITY BLOCK: MUSE_API_BEARER_TOKEN and MUSE_API_HMAC_SECRET MUST be set in Live mode. Run `trading-engine-cli generate-muse-credentials`."
+            );
+        }
+        _ => {
+            warn!("Using dev fallback MUSE_API credentials (allowed ONLY in Paper/Shadow mode)");
+            (
+                "dev-muse-readonly-token-change-in-prod".into(),
+                "dev-muse-hmac-secret-change-in-prod".into(),
+            )
+        }
+    };
+    auth.register_token(
+        "muse-connector-primary",
+        &muse_token,
+        muse_hmac,
+        ApiScope::default_muse_scopes(),
+    )?;
+
+    let api_state = ApiState::new(
+        Arc::clone(&rt),
+        Arc::new(RwLock::new(auth)),
+        args.require_hmac,
+        cfg.api.hmac_window_secs,
+        cfg.api.rate_limit_rpm,
+    );
+
+    let bg_handles = rt.spawn_background_loops();
+    let app = build_router(api_state);
+    let listener = tokio::net::TcpListener::bind(&cfg.api.bind_addr)
+        .await
+        .with_context(|| format!("binding API gateway on {}", cfg.api.bind_addr))?;
+
+    info!(
+        bind_addr = %cfg.api.bind_addr,
+        openapi = format!("http://{}/openapi.json", cfg.api.bind_addr),
+        mode = ?cfg.engine.mode,
+        "Autonomous Quantitative Trading Engine online (Zero AI, 24/7 Headless)"
+    );
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    for h in bg_handles {
+        h.abort();
+    }
+    info!("Engine shut down cleanly after saving SQLite WAL checkpoints");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            info!("SIGINT (Ctrl+C) received; stopping background tasks cleanly");
+        }
+        _ = terminate => {
+            info!("SIGTERM (systemd stop/restart) received; stopping background tasks cleanly");
+        }
+    }
+}

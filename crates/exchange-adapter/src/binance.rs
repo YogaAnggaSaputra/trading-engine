@@ -1,0 +1,1116 @@
+use crate::rate_limit::AdaptiveRateLimiter;
+use crate::traits::ExchangeAdapter;
+use async_trait::async_trait;
+use chrono::{TimeZone, Utc};
+use domain::{
+    AccountBalance, Candle, ContractSpec, ContractStatus, DerivativesMetrics, DomainError,
+    ExchangePositionSnapshot, ExchangeSection, LiquidationEvent, OrderBookDelta, OrderBookLevel,
+    OrderBookSnapshot, OrderFill, OrderRequest, OrderSide, OrderStatus, OrderType, PriorityLevel,
+    Side, Symbol, TickTrade, Ticker24h, TimeInForce, Timeframe, TriggerType,
+};
+use std::collections::HashMap;
+use std::sync::RwLock;
+use futures_util::{SinkExt, StreamExt};
+use reqwest::Client;
+use rust_decimal::Decimal;
+use security::{hmac_sha256_hex, SecretString};
+use serde_json::Value;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio_tungstenite::connect_async;
+use tracing::{info, warn};
+
+/// Production Binance USDT-M Futures REST + WebSocket Adapter.
+/// Handles HMAC-SHA256 signing, server clock offset, adaptive P0-reserved rate limiting,
+/// exchange-side STOP_MARKET Hard SL, `reduceOnly`, `newClientOrderId`, and WS auto-reconnect.
+pub struct BinanceFuturesAdapter {
+    client: Client,
+    rest_base: String,
+    ws_base: String,
+    api_key: Option<SecretString>,
+    api_secret: Option<SecretString>,
+    recv_window_ms: u64,
+    rate_limiter: AdaptiveRateLimiter,
+    clock_offset_ms: AtomicI64,
+    last_latency_ms: AtomicU64,
+    prev_open_interest: RwLock<HashMap<Symbol, Decimal>>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BinanceWsMessage {
+    RawJson(Value),
+    Reconnected { attempt: u32 },
+    Disconnected { reason: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum ParsedBinanceStreamEvent {
+    Candle(Candle),
+    Trade(TickTrade),
+    DepthDelta(OrderBookDelta),
+    DepthSnapshot(OrderBookSnapshot),
+    Liquidation(LiquidationEvent),
+    MarkPrice {
+        symbol: Symbol,
+        mark_price: Decimal,
+        index_price: Decimal,
+        funding_rate: Decimal,
+        next_funding_ms: i64,
+    },
+}
+
+impl BinanceFuturesAdapter {
+    pub fn new(
+        cfg: &ExchangeSection,
+        api_key: Option<String>,
+        api_secret: Option<String>,
+    ) -> Result<Self, DomainError> {
+        let client = Client::builder()
+            .use_rustls_tls()
+            .timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|e| DomainError::Exchange(format!("http client init: {e}")))?;
+
+        Ok(Self {
+            client,
+            rest_base: cfg.active_rest_url().trim_end_matches('/').to_string(),
+            ws_base: cfg.active_ws_url().trim_end_matches('/').to_string(),
+            api_key: api_key.filter(|s| !s.is_empty()).map(SecretString::new),
+            api_secret: api_secret.filter(|s| !s.is_empty()).map(SecretString::new),
+            recv_window_ms: cfg.recv_window_ms,
+            rate_limiter: AdaptiveRateLimiter::new(
+                cfg.max_weight_per_minute,
+                cfg.reserved_p0_weight,
+            ),
+            clock_offset_ms: AtomicI64::new(0),
+            last_latency_ms: AtomicU64::new(0),
+            prev_open_interest: RwLock::new(HashMap::new()),
+        })
+    }
+
+    /// Synchronizes local timestamp offset with Binance Futures server time (Edge Case #4).
+    pub async fn sync_clock_offset(&self) -> Result<i64, DomainError> {
+        let local_before = Utc::now().timestamp_millis();
+        let server_ms = self.fetch_server_time_ms().await?;
+        let local_after = Utc::now().timestamp_millis();
+        let midpoint = (local_before + local_after) / 2;
+        let offset = server_ms - midpoint;
+        self.clock_offset_ms.store(offset, Ordering::Relaxed);
+        Ok(offset)
+    }
+
+    /// Verifies that the Binance Futures account is configured in One-Way Position Mode
+    /// (`dualSidePosition == false`), because `reduceOnly=true` orders are rejected in Hedge Mode.
+    pub async fn verify_one_way_mode(&self) -> Result<(), DomainError> {
+        let v = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/positionSide/dual",
+                vec![],
+                30,
+                PriorityLevel::P1,
+            )
+            .await?;
+        if v["dualSidePosition"].as_bool() == Some(true) {
+            return Err(DomainError::Config(
+                "Binance Futures account is in HEDGE MODE (dualSidePosition=true). Switch Position Mode to ONE-WAY MODE in Binance Futures settings before live trading.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn clock_offset_ms(&self) -> i64 {
+        self.clock_offset_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn ws_base_url(&self) -> &str {
+        &self.ws_base
+    }
+
+    fn signed_timestamp_ms(&self) -> i64 {
+        Utc::now().timestamp_millis() + self.clock_offset_ms.load(Ordering::Relaxed)
+    }
+
+    async fn get_public(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        weight: u32,
+        priority: PriorityLevel,
+    ) -> Result<Value, DomainError> {
+        self.rate_limiter.try_acquire(weight, priority)?;
+        let url = format!("{}{}", self.rest_base, path);
+        let start = Instant::now();
+        let resp = self
+            .client
+            .get(&url)
+            .query(query)
+            .send()
+            .await
+            .map_err(|e| DomainError::Exchange(format!("GET {path} failed: {e}")))?;
+        self.last_latency_ms
+            .store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+        if let Some(h) = resp
+            .headers()
+            .get("x-mbx-used-weight-1m")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.rate_limiter.sync_from_header(h);
+        }
+
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| DomainError::Exchange(format!("read body: {e}")))?;
+        if status.as_u16() == 429 || status.as_u16() == 418 {
+            return Err(DomainError::RateLimited {
+                retry_after_ms: 5000,
+            });
+        }
+        if !status.is_success() {
+            return Err(DomainError::Exchange(format!(
+                "Binance HTTP {}: {}",
+                status.as_u16(),
+                text
+            )));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| DomainError::Exchange(format!("parse json {path}: {e}")))
+    }
+
+    async fn signed_request(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        mut params: Vec<(String, String)>,
+        weight: u32,
+        priority: PriorityLevel,
+    ) -> Result<Value, DomainError> {
+        self.rate_limiter.try_acquire(weight, priority)?;
+        let api_key = self
+            .api_key
+            .as_ref()
+            .ok_or_else(|| DomainError::Security("Binance API key not configured".into()))?;
+        let api_secret = self
+            .api_secret
+            .as_ref()
+            .ok_or_else(|| DomainError::Security("Binance API secret not configured".into()))?;
+
+        params.push(("recvWindow".into(), self.recv_window_ms.to_string()));
+        params.push(("timestamp".into(), self.signed_timestamp_ms().to_string()));
+
+        let query_string = params
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        let signature = hmac_sha256_hex(api_secret.expose(), query_string.as_bytes());
+        let full_url = format!("{}{}?{}&signature={}", self.rest_base, path, query_string, signature);
+
+        let start = Instant::now();
+        let resp = self
+            .client
+            .request(method, &full_url)
+            .header("X-MBX-APIKEY", api_key.expose())
+            .send()
+            .await
+            .map_err(|e| DomainError::Exchange(format!("signed {path} failed: {e}")))?;
+        self.last_latency_ms
+            .store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+
+        if let Some(h) = resp
+            .headers()
+            .get("x-mbx-used-weight-1m")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            self.rate_limiter.sync_from_header(h);
+        }
+
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| DomainError::Exchange(format!("read signed body: {e}")))?;
+        if status.as_u16() == 429 || status.as_u16() == 418 {
+            return Err(DomainError::RateLimited {
+                retry_after_ms: 5000,
+            });
+        }
+        if !status.is_success() {
+            // Detect Binance Stop Loss immediate trigger rejection (-2021)
+            if text.contains("-2021") || text.contains("would immediately trigger") {
+                return Err(DomainError::StopLossRejected(text));
+            }
+            return Err(DomainError::Exchange(format!(
+                "Binance signed HTTP {}: {}",
+                status.as_u16(),
+                text
+            )));
+        }
+        serde_json::from_str(&text)
+            .map_err(|e| DomainError::Exchange(format!("parse signed json {path}: {e}")))
+    }
+
+    /// Spawns a self-healing Binance Futures combined WebSocket stream task
+    /// with exponential backoff + jitter on disconnects.
+    pub fn spawn_combined_stream(
+        ws_base: String,
+        streams: Vec<String>,
+        tx: mpsc::Sender<BinanceWsMessage>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let stream_path = streams.join("/");
+            let url = format!("{}/stream?streams={}", ws_base.trim_end_matches('/'), stream_path);
+            let mut attempt: u32 = 0;
+
+            loop {
+                match connect_async(&url).await {
+                    Ok((ws_stream, _)) => {
+                        if attempt > 0 {
+                            let _ = tx.send(BinanceWsMessage::Reconnected { attempt }).await;
+                        }
+                        attempt = 0;
+                        info!(url = %url, "Connected to Binance Futures WebSocket stream");
+                        let (mut write, mut read) = ws_stream.split();
+                        loop {
+                            match tokio::time::timeout(Duration::from_secs(60), read.next()).await {
+                                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                        if tx.send(BinanceWsMessage::RawJson(val)).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload)))) => {
+                                    // Binance Futures WS drops idle/un-ponged clients; reply immediately!
+                                    if let Err(e) = write
+                                        .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
+                                        .await
+                                    {
+                                        warn!(error = %e, "Binance WS pong send failed");
+                                        let _ = tx
+                                            .send(BinanceWsMessage::Disconnected {
+                                                reason: format!("pong failed: {e}"),
+                                            })
+                                            .await;
+                                        break;
+                                    }
+                                }
+                                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(reason)))) => {
+                                    let _ = tx
+                                        .send(BinanceWsMessage::Disconnected {
+                                            reason: format!("{reason:?}"),
+                                        })
+                                        .await;
+                                    break;
+                                }
+                                Ok(Some(Err(e))) => {
+                                    warn!(error = %e, "Binance WS read error");
+                                    let _ = tx
+                                        .send(BinanceWsMessage::Disconnected {
+                                            reason: e.to_string(),
+                                        })
+                                        .await;
+                                    break;
+                                }
+                                Ok(None) => {
+                                    let _ = tx
+                                        .send(BinanceWsMessage::Disconnected {
+                                            reason: "stream ended cleanly (e.g. 24h Binance rotation)".into(),
+                                        })
+                                        .await;
+                                    break;
+                                }
+                                Err(_) => {
+                                    warn!("Binance WS silent timeout (60s with no frame/ping) -> reconnecting");
+                                    let _ = tx
+                                        .send(BinanceWsMessage::Disconnected {
+                                            reason: "60s silent TCP blackhole timeout".into(),
+                                        })
+                                        .await;
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(attempt, error = %e, "Binance WS connect failed");
+                    }
+                }
+                attempt = attempt.saturating_add(1);
+                let base_backoff_ms = (500u64 << attempt.min(6)).min(30_000);
+                let jitter_ms = rand::random::<u64>() % 500;
+                tokio::time::sleep(Duration::from_millis(base_backoff_ms + jitter_ms)).await;
+            }
+        })
+    }
+}
+
+#[async_trait]
+impl ExchangeAdapter for BinanceFuturesAdapter {
+    fn exchange_name(&self) -> &'static str {
+        "binance_futures"
+    }
+
+    async fn fetch_server_time_ms(&self) -> Result<i64, DomainError> {
+        let local_before = Utc::now().timestamp_millis();
+        let v = self
+            .get_public("/fapi/v1/time", &[], 1, PriorityLevel::P1)
+            .await?;
+        let local_after = Utc::now().timestamp_millis();
+        let server_ms = v["serverTime"]
+            .as_i64()
+            .ok_or_else(|| DomainError::Exchange("missing serverTime".into()))?;
+        let offset = server_ms - ((local_before + local_after) / 2);
+        self.clock_offset_ms.store(offset, Ordering::Relaxed);
+        Ok(server_ms)
+    }
+
+    async fn fetch_contract_specs(&self) -> Result<Vec<ContractSpec>, DomainError> {
+        let v = self
+            .get_public("/fapi/v1/exchangeInfo", &[], 40, PriorityLevel::P4)
+            .await?;
+        let symbols = v["symbols"]
+            .as_array()
+            .ok_or_else(|| DomainError::Exchange("missing symbols array".into()))?;
+        let mut specs = Vec::new();
+        for s in symbols {
+            let sym = s["symbol"].as_str().unwrap_or_default();
+            let contract_type = s["contractType"].as_str().unwrap_or("PERPETUAL");
+            if !sym.ends_with("USDT") || !matches!(contract_type, "PERPETUAL" | "TRADIFI_PERPETUAL") {
+                continue;
+            }
+            let status = match s["status"].as_str().unwrap_or("") {
+                "TRADING" => ContractStatus::Trading,
+                "PENDING_TRADING" | "PRE_SETTLE" => ContractStatus::Maintenance,
+                "SETTLING" | "PRE_DELIVERING" | "DELIVERING" => ContractStatus::PendingDelisting,
+                _ => ContractStatus::Halted,
+            };
+            let mut tick_size = Decimal::new(1, 2);
+            let mut lot_size = Decimal::new(1, 3);
+            let mut min_notional = Decimal::new(5, 0);
+            if let Some(filters) = s["filters"].as_array() {
+                for f in filters {
+                    match f["filterType"].as_str().unwrap_or("") {
+                        "PRICE_FILTER" => {
+                            if let Some(t) = f["tickSize"].as_str().and_then(|x| Decimal::from_str(x).ok()) {
+                                tick_size = t.normalize();
+                            }
+                        }
+                        "LOT_SIZE" => {
+                            if let Some(q) = f["stepSize"].as_str().and_then(|x| Decimal::from_str(x).ok()) {
+                                lot_size = q.normalize();
+                            }
+                        }
+                        "MIN_NOTIONAL" => {
+                            if let Some(n) = f["notional"].as_str().and_then(|x| Decimal::from_str(x).ok()) {
+                                min_notional = n.normalize();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            specs.push(ContractSpec {
+                symbol: Symbol::new(sym),
+                tick_size,
+                lot_size,
+                min_notional,
+                max_leverage: Decimal::new(20, 0),
+                maintenance_margin_rate: Decimal::new(5, 3),
+                status,
+                requires_tradfi_agreement: contract_type == "TRADIFI_PERPETUAL",
+                updated_at: Utc::now(),
+            });
+        }
+        Ok(specs)
+    }
+
+    async fn fetch_24h_tickers(&self) -> Result<Vec<Ticker24h>, DomainError> {
+        let v = self
+            .get_public("/fapi/v1/ticker/24hr", &[], 40, PriorityLevel::P4)
+            .await?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| DomainError::Exchange("expected array for 24hr tickers".into()))?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let sym = item["symbol"].as_str().unwrap_or_default();
+            if !sym.ends_with("USDT") {
+                continue;
+            }
+            out.push(Ticker24h {
+                symbol: Symbol::new(sym),
+                last_price: parse_dec_val(&item["lastPrice"]),
+                price_change_pct_24h: item["priceChangePercent"]
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0),
+                quote_volume_24h: parse_dec_val(&item["quoteVolume"]),
+                high_24h: parse_dec_val(&item["highPrice"]),
+                low_24h: parse_dec_val(&item["lowPrice"]),
+                timestamp: Utc::now(),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_candles(
+        &self,
+        symbol: &Symbol,
+        timeframe: Timeframe,
+        limit: usize,
+    ) -> Result<Vec<Candle>, DomainError> {
+        let v = self
+            .get_public(
+                "/fapi/v1/klines",
+                &[
+                    ("symbol", symbol.as_str().to_string()),
+                    ("interval", timeframe.as_binance_str().to_string()),
+                    ("limit", limit.min(1000).to_string()),
+                ],
+                5,
+                PriorityLevel::P3,
+            )
+            .await?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| DomainError::Exchange("expected klines array".into()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let mut candles = Vec::with_capacity(arr.len());
+        for row in arr {
+            let cols = match row.as_array() {
+                Some(c) if c.len() >= 9 => c,
+                _ => continue,
+            };
+            let open_ms = cols[0].as_i64().unwrap_or(now_ms);
+            let close_ms = cols[6].as_i64().unwrap_or(now_ms);
+            candles.push(Candle {
+                symbol: symbol.clone(),
+                timeframe,
+                open_time: Utc.timestamp_millis_opt(open_ms).single().unwrap_or_else(Utc::now),
+                close_time: Utc.timestamp_millis_opt(close_ms).single().unwrap_or_else(Utc::now),
+                open: parse_dec_val(&cols[1]),
+                high: parse_dec_val(&cols[2]),
+                low: parse_dec_val(&cols[3]),
+                close: parse_dec_val(&cols[4]),
+                volume: parse_dec_val(&cols[5]),
+                quote_volume: parse_dec_val(&cols[7]),
+                trades: cols[8].as_u64().unwrap_or(0),
+                is_closed: close_ms <= now_ms,
+            });
+        }
+        Ok(candles)
+    }
+
+    async fn fetch_order_book(
+        &self,
+        symbol: &Symbol,
+        depth: usize,
+    ) -> Result<OrderBookSnapshot, DomainError> {
+        let lim = match depth {
+            0..=5 => 5,
+            6..=10 => 10,
+            11..=20 => 20,
+            21..=50 => 50,
+            _ => 100,
+        };
+        let v = self
+            .get_public(
+                "/fapi/v1/depth",
+                &[
+                    ("symbol", symbol.as_str().to_string()),
+                    ("limit", lim.to_string()),
+                ],
+                5,
+                PriorityLevel::P2,
+            )
+            .await?;
+        let parse_levels = |key: &str| -> Vec<OrderBookLevel> {
+            v[key]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|lvl| {
+                            let pair = lvl.as_array()?;
+                            Some(OrderBookLevel {
+                                price: parse_dec_val(&pair[0]),
+                                quantity: parse_dec_val(&pair[1]),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok(OrderBookSnapshot {
+            symbol: symbol.clone(),
+            last_update_id: v["lastUpdateId"].as_u64().unwrap_or(0),
+            bids: parse_levels("bids"),
+            asks: parse_levels("asks"),
+            timestamp: Utc::now(),
+        })
+    }
+
+    async fn fetch_derivatives_metrics(
+        &self,
+        symbol: &Symbol,
+    ) -> Result<DerivativesMetrics, DomainError> {
+        let prem = self
+            .get_public(
+                "/fapi/v1/premiumIndex",
+                &[("symbol", symbol.as_str().to_string())],
+                1,
+                PriorityLevel::P3,
+            )
+            .await?;
+        let oi_val = self
+            .get_public(
+                "/fapi/v1/openInterest",
+                &[("symbol", symbol.as_str().to_string())],
+                1,
+                PriorityLevel::P3,
+            )
+            .await?;
+
+        let mark_price = parse_dec_val(&prem["markPrice"]);
+        let index_price = parse_dec_val(&prem["indexPrice"]);
+        let funding_rate = parse_dec_val(&prem["lastFundingRate"]);
+        let next_ms = prem["nextFundingTime"].as_i64().unwrap_or(0);
+        let open_interest = parse_dec_val(&oi_val["openInterest"]);
+        let open_interest_delta_pct = {
+            use rust_decimal::prelude::ToPrimitive;
+            let mut prev_map = self.prev_open_interest.write().unwrap();
+            let delta = prev_map
+                .get(symbol)
+                .and_then(|&prev| {
+                    if prev > Decimal::ZERO {
+                        (((open_interest - prev) / prev) * Decimal::new(100, 0)).to_f64()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0.0);
+            if prev_map.len() < 512 || prev_map.contains_key(symbol) {
+                prev_map.insert(symbol.clone(), open_interest);
+            }
+            delta
+        };
+        let basis_bps = if index_price > Decimal::ZERO {
+            use rust_decimal::prelude::ToPrimitive;
+            ((mark_price - index_price) / index_price)
+                .to_f64()
+                .unwrap_or(0.0)
+                * 10_000.0
+        } else {
+            0.0
+        };
+
+        Ok(DerivativesMetrics {
+            symbol: symbol.clone(),
+            mark_price,
+            index_price,
+            last_price: mark_price,
+            open_interest,
+            open_interest_delta_pct,
+            funding_rate,
+            next_funding_time: Utc
+                .timestamp_millis_opt(next_ms)
+                .single()
+                .unwrap_or_else(Utc::now),
+            long_short_ratio: 1.0,
+            basis_bps,
+            timestamp: Utc::now(),
+        })
+    }
+
+    async fn fetch_account_balance(&self) -> Result<AccountBalance, DomainError> {
+        let v = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v2/account",
+                vec![],
+                5,
+                PriorityLevel::P1,
+            )
+            .await?;
+        Ok(AccountBalance {
+            total_wallet_balance: parse_dec_val(&v["totalWalletBalance"]),
+            available_balance: parse_dec_val(&v["availableBalance"]),
+            total_unrealized_pnl: parse_dec_val(&v["totalUnrealizedProfit"]),
+            total_margin_balance: parse_dec_val(&v["totalMarginBalance"]),
+            timestamp: Utc::now(),
+        })
+    }
+
+    async fn fetch_open_positions(&self) -> Result<Vec<ExchangePositionSnapshot>, DomainError> {
+        let v = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v2/positionRisk",
+                vec![],
+                5,
+                PriorityLevel::P1,
+            )
+            .await?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| DomainError::Exchange("expected positionRisk array".into()))?;
+        let mut out = Vec::new();
+        for item in arr {
+            let amt = parse_dec_val(&item["positionAmt"]);
+            if amt == Decimal::ZERO {
+                continue;
+            }
+            let side = if amt > Decimal::ZERO {
+                Some(Side::Long)
+            } else {
+                Some(Side::Short)
+            };
+            out.push(ExchangePositionSnapshot {
+                symbol: Symbol::new(item["symbol"].as_str().unwrap_or_default()),
+                side,
+                quantity: amt.abs(),
+                entry_price: parse_dec_val(&item["entryPrice"]),
+                unrealized_pnl: parse_dec_val(&item["unRealizedProfit"]),
+                leverage: parse_dec_val(&item["leverage"]),
+                liquidation_price: {
+                    let liq = parse_dec_val(&item["liquidationPrice"]);
+                    if liq > Decimal::ZERO { Some(liq) } else { None }
+                },
+                timestamp: Utc::now(),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_open_orders(&self, symbol: Option<&Symbol>) -> Result<Vec<OrderFill>, DomainError> {
+        let mut params = vec![];
+        if let Some(s) = symbol {
+            params.push(("symbol".into(), s.as_str().to_string()));
+        }
+        let v = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/openOrders",
+                params,
+                5,
+                PriorityLevel::P1,
+            )
+            .await?;
+        let arr = v.as_array().cloned().unwrap_or_default();
+        let mut orders: Vec<OrderFill> = arr.iter().map(parse_order_fill).collect();
+        // Conditional SL/TP live on the Algo Order API and do not appear in
+        // /fapi/v1/openOrders; merge them so reconciliation can see the
+        // resting Hard SL instead of re-placing it every cycle.
+        let mut algo_params = vec![];
+        if let Some(s) = symbol {
+            algo_params.push(("symbol".into(), s.as_str().to_string()));
+        }
+        if let Ok(av) = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/openAlgoOrders",
+                algo_params,
+                5,
+                PriorityLevel::P1,
+            )
+            .await
+        {
+            if let Some(aarr) = av.as_array() {
+                orders.extend(aarr.iter().map(parse_order_fill));
+            }
+        }
+        Ok(orders)
+    }
+
+    async fn set_margin_type(&self, symbol: &Symbol, margin_type: &str) -> Result<(), DomainError> {
+        let res = self
+            .signed_request(
+                reqwest::Method::POST,
+                "/fapi/v1/marginType",
+                vec![
+                    ("symbol".into(), symbol.as_str().to_string()),
+                    ("marginType".into(), margin_type.to_uppercase()),
+                ],
+                1,
+                PriorityLevel::P1,
+            )
+            .await;
+        match res {
+            Ok(_) => Ok(()),
+            // Binance error -4046 means symbol is already set to the requested margin type
+            Err(DomainError::Exchange(msg)) if msg.contains("-4046") => Ok(()),
+            // Binance error -4168 means Multi-Assets Mode is active (incompatible with Isolated Margin)
+            Err(DomainError::Exchange(msg)) if msg.contains("-4168") => Err(DomainError::Config(
+                "Binance Futures Multi-Assets Mode is enabled (-4168); disable Multi-Assets Mode to allow ISOLATED margin.".into(),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn set_leverage(&self, symbol: &Symbol, leverage: Decimal) -> Result<(), DomainError> {
+        let lev_int = leverage.trunc().normalize().to_string();
+        let _ = self
+            .signed_request(
+                reqwest::Method::POST,
+                "/fapi/v1/leverage",
+                vec![
+                    ("symbol".into(), symbol.as_str().to_string()),
+                    ("leverage".into(), lev_int),
+                ],
+                1,
+                PriorityLevel::P1,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn place_order(
+        &self,
+        req: &OrderRequest,
+        priority: PriorityLevel,
+    ) -> Result<OrderFill, DomainError> {
+        let mut params = vec![
+            ("symbol".into(), req.symbol.as_str().to_string()),
+            ("side".into(), req.side.to_string()),
+            (
+                "type".into(),
+                match req.order_type {
+                    OrderType::Market => "MARKET",
+                    OrderType::Limit => "LIMIT",
+                    OrderType::StopMarket => "STOP_MARKET",
+                    OrderType::TakeProfitMarket => "TAKE_PROFIT_MARKET",
+                }
+                .into(),
+            ),
+            ("quantity".into(), req.quantity.normalize().to_string()),
+            ("newClientOrderId".into(), req.client_order_id.clone()),
+            ("newOrderRespType".into(), "RESULT".into()),
+        ];
+        // Only transmit reduceOnly=true on exit/SL/TP orders; omit on entry orders per Binance API best practices
+        if req.reduce_only {
+            params.push(("reduceOnly".into(), "true".into()));
+        }
+
+        if let Some(p) = req.price {
+            params.push(("price".into(), p.normalize().to_string()));
+            params.push((
+                "timeInForce".into(),
+                match req.time_in_force {
+                    TimeInForce::Gtc => "GTC",
+                    TimeInForce::Ioc => "IOC",
+                    TimeInForce::Fok => "FOK",
+                    TimeInForce::Gtx => "GTX",
+                }
+                .into(),
+            ));
+        }
+        let is_conditional = matches!(
+            req.order_type,
+            OrderType::StopMarket | OrderType::TakeProfitMarket
+        );
+        if let Some(sp) = req.stop_price {
+            // Binance migrated conditional orders to the Algo Order API
+            // (2025-12-09); /fapi/v1/order rejects them with -4120 and the
+            // trigger field is triggerPrice, not stopPrice.
+            let trigger_field = if is_conditional { "triggerPrice" } else { "stopPrice" };
+            params.push((trigger_field.into(), sp.normalize().to_string()));
+            params.push(("priceProtect".into(), "TRUE".into()));
+            params.push((
+                "workingType".into(),
+                match req.trigger_type {
+                    TriggerType::MarkPrice => "MARK_PRICE",
+                    TriggerType::ContractPrice => "CONTRACT_PRICE",
+                }
+                .into(),
+            ));
+        }
+
+        let endpoint = if is_conditional {
+            params.push(("algoType".into(), "CONDITIONAL".into()));
+            // clientAlgoId replaces newClientOrderId on the algo endpoint
+            for p in params.iter_mut() {
+                if p.0 == "newClientOrderId" {
+                    p.0 = "clientAlgoId".into();
+                }
+            }
+            params.retain(|p| p.0 != "newOrderRespType");
+            "/fapi/v1/algoOrder"
+        } else {
+            "/fapi/v1/order"
+        };
+        let v = self
+            .signed_request(reqwest::Method::POST, endpoint, params, 1, priority)
+            .await?;
+        let mut fill = parse_order_fill(&v);
+        // Market RESULT responses can carry avgPrice=0 and cumQuote=0.
+        // Re-read the order so entry price is never recorded as zero
+        // (a zero entry price collapses portfolio equity math and trips
+        // the drawdown breaker, closing the position instantly).
+        if !is_conditional && fill.filled_qty > Decimal::ZERO && fill.avg_price <= Decimal::ZERO {
+            if let Ok(q) = self
+                .signed_request(
+                    reqwest::Method::GET,
+                    "/fapi/v1/order",
+                    vec![
+                        ("symbol".into(), req.symbol.as_str().to_string()),
+                        ("origClientOrderId".into(), req.client_order_id.clone()),
+                    ],
+                    1,
+                    priority,
+                )
+                .await
+            {
+                let qfill = parse_order_fill(&q);
+                if qfill.avg_price > Decimal::ZERO {
+                    fill.avg_price = qfill.avg_price;
+                }
+            }
+        }
+        Ok(fill)
+    }
+
+    async fn cancel_order(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+        priority: PriorityLevel,
+    ) -> Result<(), DomainError> {
+        let _ = self
+            .signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/order",
+                vec![
+                    ("symbol".into(), symbol.as_str().to_string()),
+                    ("origClientOrderId".into(), client_order_id.to_string()),
+                ],
+                1,
+                priority,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn cancel_all_orders(
+        &self,
+        symbol: &Symbol,
+        priority: PriorityLevel,
+    ) -> Result<(), DomainError> {
+        let _ = self
+            .signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/allOpenOrders",
+                vec![("symbol".into(), symbol.as_str().to_string())],
+                1,
+                priority,
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn last_latency_ms(&self) -> u64 {
+        self.last_latency_ms.load(Ordering::Relaxed)
+    }
+}
+
+fn parse_dec_val(v: &Value) -> Decimal {
+    if let Some(s) = v.as_str() {
+        Decimal::from_str(s).unwrap_or(Decimal::ZERO)
+    } else if let Some(n) = v.as_f64() {
+        use rust_decimal::prelude::FromPrimitive;
+        Decimal::from_f64(n).unwrap_or(Decimal::ZERO)
+    } else {
+        Decimal::ZERO
+    }
+}
+
+fn parse_order_fill(v: &Value) -> OrderFill {
+    let status = match v["status"].as_str().unwrap_or("NEW") {
+        "FILLED" => OrderStatus::Filled,
+        "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
+        "CANCELED" => OrderStatus::Canceled,
+        "REJECTED" => OrderStatus::Rejected,
+        "EXPIRED" => OrderStatus::Expired,
+        _ => OrderStatus::New,
+    };
+    let side = if v["side"].as_str() == Some("SELL") {
+        OrderSide::Sell
+    } else {
+        OrderSide::Buy
+    };
+    OrderFill {
+        client_order_id: v["clientOrderId"]
+            .as_str()
+            .or_else(|| v["clientAlgoId"].as_str())
+            .unwrap_or_default()
+            .to_string(),
+        exchange_order_id: if v["orderId"].is_null() {
+            v["algoId"].to_string().trim_matches('"').to_string()
+        } else {
+            v["orderId"].to_string().trim_matches('"').to_string()
+        },
+        symbol: Symbol::new(v["symbol"].as_str().unwrap_or_default()),
+        side,
+        requested_qty: parse_dec_val(&v["origQty"]),
+        filled_qty: parse_dec_val(&v["executedQty"]),
+        avg_price: {
+            // Binance market-order RESULT responses often carry avgPrice=0;
+            // derive the true fill price from cumQuote / executedQty.
+            let avg = parse_dec_val(&v["avgPrice"]);
+            if avg > Decimal::ZERO {
+                avg
+            } else {
+                let cum_quote = parse_dec_val(&v["cumQuote"]);
+                let exec_qty = parse_dec_val(&v["executedQty"]);
+                if cum_quote > Decimal::ZERO && exec_qty > Decimal::ZERO {
+                    cum_quote / exec_qty
+                } else {
+                    parse_dec_val(&v["price"])
+                }
+            }
+        },
+        fee_usdt: Decimal::ZERO,
+        status,
+        timestamp: v["updateTime"]
+            .as_i64()
+            .or_else(|| v["time"].as_i64())
+            .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
+            .unwrap_or_else(Utc::now),
+    }
+}
+
+/// Parses Binance Futures combined stream JSON payload (`{"stream": "...", "data": {...}}`)
+/// into strongly-typed domain events (kline, aggTrade, depthUpdate, markPriceUpdate, forceOrder).
+pub fn parse_binance_ws_payload(raw: &Value) -> Option<ParsedBinanceStreamEvent> {
+    let data = raw.get("data").unwrap_or(raw);
+    let event_type = data.get("e")?.as_str()?;
+    match event_type {
+        "kline" => {
+            let k = data.get("k")?;
+            let sym = Symbol::new(k.get("s")?.as_str()?);
+            let tf = match k.get("i")?.as_str()? {
+                "1m" => Timeframe::M1,
+                "5m" => Timeframe::M5,
+                "15m" => Timeframe::M15,
+                "1h" => Timeframe::H1,
+                "4h" => Timeframe::H4,
+                _ => Timeframe::D1,
+            };
+            let open_ms = k.get("t")?.as_i64()?;
+            let close_ms = k.get("T")?.as_i64()?;
+            Some(ParsedBinanceStreamEvent::Candle(Candle {
+                symbol: sym,
+                timeframe: tf,
+                open_time: Utc.timestamp_millis_opt(open_ms).single().unwrap_or_else(Utc::now),
+                close_time: Utc.timestamp_millis_opt(close_ms).single().unwrap_or_else(Utc::now),
+                open: parse_dec_val(&k["o"]),
+                high: parse_dec_val(&k["h"]),
+                low: parse_dec_val(&k["l"]),
+                close: parse_dec_val(&k["c"]),
+                volume: parse_dec_val(&k["v"]),
+                quote_volume: parse_dec_val(&k["q"]),
+                trades: k["n"].as_u64().unwrap_or(0),
+                is_closed: k["x"].as_bool().unwrap_or(false),
+            }))
+        }
+        "aggTrade" => {
+            let sym = Symbol::new(data.get("s")?.as_str()?);
+            let ts_ms = data.get("T").and_then(|v| v.as_i64()).unwrap_or_else(|| Utc::now().timestamp_millis());
+            Some(ParsedBinanceStreamEvent::Trade(TickTrade {
+                symbol: sym,
+                trade_id: data["a"].as_u64().unwrap_or(0),
+                price: parse_dec_val(&data["p"]),
+                quantity: parse_dec_val(&data["q"]),
+                buyer_is_maker: data["m"].as_bool().unwrap_or(false),
+                timestamp: Utc.timestamp_millis_opt(ts_ms).single().unwrap_or_else(Utc::now),
+            }))
+        }
+        "depthUpdate" => {
+            let sym = Symbol::new(data.get("s")?.as_str()?);
+            let parse_side = |key: &str| -> Vec<OrderBookLevel> {
+                data.get(key)
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|lvl| {
+                                let pair = lvl.as_array()?;
+                                if pair.len() < 2 {
+                                    return None;
+                                }
+                                Some(OrderBookLevel {
+                                    price: parse_dec_val(&pair[0]),
+                                    quantity: parse_dec_val(&pair[1]),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let ts_ms = data.get("E").and_then(|v| v.as_i64()).unwrap_or_else(|| Utc::now().timestamp_millis());
+            let ts = Utc.timestamp_millis_opt(ts_ms).single().unwrap_or_else(Utc::now);
+            let stream_name = raw.get("stream").and_then(|v| v.as_str()).unwrap_or("");
+            // Partial Book Depth Streams (`depth5@`, `depth10@`, `depth20@`) deliver self-contained
+            // Top-N orderbook snapshots every 500ms with ZERO `pu` sequence desyncs!
+            if stream_name.contains("@depth20")
+                || stream_name.contains("@depth10")
+                || stream_name.contains("@depth5")
+            {
+                return Some(ParsedBinanceStreamEvent::DepthSnapshot(OrderBookSnapshot {
+                    symbol: sym,
+                    last_update_id: data["u"].as_u64().unwrap_or(0),
+                    bids: parse_side("b"),
+                    asks: parse_side("a"),
+                    timestamp: ts,
+                }));
+            }
+            Some(ParsedBinanceStreamEvent::DepthDelta(OrderBookDelta {
+                symbol: sym,
+                first_update_id: data["U"].as_u64().unwrap_or(0),
+                final_update_id: data["u"].as_u64().unwrap_or(0),
+                prev_final_update_id: data["pu"].as_u64().unwrap_or(0),
+                bids: parse_side("b"),
+                asks: parse_side("a"),
+                timestamp: ts,
+            }))
+        }
+        "markPriceUpdate" => {
+            let sym = Symbol::new(data.get("s")?.as_str()?);
+            Some(ParsedBinanceStreamEvent::MarkPrice {
+                symbol: sym,
+                mark_price: parse_dec_val(&data["p"]),
+                index_price: parse_dec_val(&data["i"]),
+                funding_rate: parse_dec_val(&data["r"]),
+                next_funding_ms: data["T"].as_i64().unwrap_or(0),
+            })
+        }
+        "forceOrder" => {
+            let o = data.get("o")?;
+            let sym = Symbol::new(o.get("s")?.as_str()?);
+            let side = if o["S"].as_str() == Some("BUY") {
+                OrderSide::Buy
+            } else {
+                OrderSide::Sell
+            };
+            let price = parse_dec_val(&o["ap"]);
+            let qty = parse_dec_val(&o["q"]);
+            let ts_ms = o.get("T").and_then(|v| v.as_i64()).unwrap_or_else(|| Utc::now().timestamp_millis());
+            Some(ParsedBinanceStreamEvent::Liquidation(LiquidationEvent {
+                symbol: sym,
+                side,
+                price,
+                quantity: qty,
+                notional_usdt: price * qty,
+                timestamp: Utc.timestamp_millis_opt(ts_ms).single().unwrap_or_else(Utc::now),
+            }))
+        }
+        _ => None,
+    }
+}

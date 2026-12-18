@@ -1,0 +1,522 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Autonomous Predictive Quantitative Trading Engine API",
+    "description": "Headless, AI-independent, Zero-LLM Binance Futures quantitative trading engine OpenAPI connector for Muse from Meta and external diagnostic agents. Strict least-privilege read/research/paper scopes only; live order execution, kill-switch reset, secrets, SSH, and withdrawals are permanently prohibited.",
+    "license": {
+      "name": ""
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/api/v1/diagnostics/no-entry": {
+      "get": {
+        "tags": [],
+        "operationId": "get_no_entry_diagnostics",
+        "responses": {
+          "200": {
+            "description": "Explains why the engine chose WAIT instead of entering"
+          }
+        }
+      }
+    },
+    "/api/v1/intelligence/squeeze": {
+      "get": {
+        "tags": [],
+        "operationId": "get_squeeze_intelligence",
+        "responses": {
+          "200": {
+            "description": "Short and long squeeze radar across scanned universe"
+          }
+        }
+      }
+    },
+    "/api/v1/intelligence/whale-activity": {
+      "get": {
+        "tags": [],
+        "operationId": "get_whale_activity",
+        "responses": {
+          "200": {
+            "description": "Statistical Smart Money Proxy & large-ticket order flow estimate"
+          }
+        }
+      }
+    },
+    "/api/v1/learning/summary": {
+      "get": {
+        "tags": [],
+        "operationId": "get_learning_summary",
+        "responses": {
+          "200": {
+            "description": "Statistical adaptive learning summary, strategy weights, and decay alerts"
+          }
+        }
+      }
+    },
+    "/api/v1/live/order": {
+      "post": {
+        "tags": [],
+        "operationId": "forbidden_live_execution",
+        "responses": {
+          "403": {
+            "description": "Permanently forbidden for external/Muse connectors"
+          }
+        }
+      }
+    },
+    "/api/v1/market/{pair}/analysis": {
+      "get": {
+        "tags": [],
+        "operationId": "get_market_analysis",
+        "parameters": [
+          {
+            "name": "pair",
+            "in": "path",
+            "description": "Binance Futures USDT pair, e.g. BTCUSDT",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Compact structured multi-scenario quantitative analysis"
+          }
+        }
+      }
+    },
+    "/api/v1/market/{pair}/drivers": {
+      "get": {
+        "tags": [],
+        "operationId": "get_market_drivers",
+        "parameters": [
+          {
+            "name": "pair",
+            "in": "path",
+            "description": "Futures pair e.g. SOLUSDT",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Contextual price drivers (OI, funding, short covering vs fresh buildup)"
+          }
+        }
+      }
+    },
+    "/api/v1/market/{pair}/liquidation-zones": {
+      "get": {
+        "tags": [],
+        "operationId": "get_liquidation_zones",
+        "parameters": [
+          {
+            "name": "pair",
+            "in": "path",
+            "description": "Futures pair e.g. ETHUSDT",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Estimated liquidation heatmap clusters (explicitly flagged as statistical estimate)"
+          }
+        }
+      }
+    },
+    "/api/v1/notifications/recent": {
+      "get": {
+        "tags": [],
+        "operationId": "get_recent_notifications",
+        "responses": {
+          "200": {
+            "description": "Recent structured SETUP/UPDATE/CLOSE reports"
+          }
+        }
+      }
+    },
+    "/api/v1/paper/simulate": {
+      "post": {
+        "tags": [],
+        "operationId": "post_paper_simulate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PaperSimulateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Bounded paper trading simulation permitted for Muse"
+          }
+        }
+      }
+    },
+    "/api/v1/performance/summary": {
+      "get": {
+        "tags": [],
+        "operationId": "get_performance_summary",
+        "responses": {
+          "200": {
+            "description": "Net trading performance & Prediction Accountability (Brier score & calibration)"
+          }
+        }
+      }
+    },
+    "/api/v1/positions/active": {
+      "get": {
+        "tags": [],
+        "operationId": "get_active_positions",
+        "responses": {
+          "200": {
+            "description": "Currently open futures positions with live FSM stage & Trade Thesis"
+          }
+        }
+      }
+    },
+    "/api/v1/research/backtest": {
+      "post": {
+        "tags": [],
+        "summary": "Verifies raw wire-byte HMAC BEFORE parsing JSON (closes canonicalization & pre-auth parsing risks).",
+        "operationId": "post_research_backtest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BacktestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Cost-aware deterministic historical backtest summary"
+          }
+        }
+      }
+    },
+    "/api/v1/risk/portfolio": {
+      "get": {
+        "tags": [],
+        "operationId": "get_risk_portfolio",
+        "responses": {
+          "200": {
+            "description": "Real-time portfolio exposure, drawdowns, margin reserve, and mode"
+          }
+        }
+      }
+    },
+    "/api/v1/scanner/opportunities": {
+      "get": {
+        "tags": [],
+        "operationId": "get_scanner_opportunities",
+        "responses": {
+          "200": {
+            "description": "Hierarchical scanner & opportunity-cost ranked futures setups"
+          }
+        }
+      }
+    },
+    "/api/v1/strategies/candidates": {
+      "get": {
+        "tags": [],
+        "operationId": "get_strategy_candidates",
+        "responses": {
+          "200": {
+            "description": "Rule-based strategy evolution pipeline: Candidates, Shadow, Challenger, Champion"
+          }
+        }
+      }
+    },
+    "/api/v1/strategies/propose": {
+      "post": {
+        "tags": [],
+        "operationId": "post_strategy_proposal",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyProposalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "Strategy change proposal queued; requires separate local operator approval"
+          }
+        }
+      }
+    },
+    "/api/v1/system/health": {
+      "get": {
+        "tags": [],
+        "operationId": "get_system_health",
+        "responses": {
+          "200": {
+            "description": "System health, VPS resource telemetry, and operational mode"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiErrorBody": {
+        "type": "object",
+        "required": [
+          "error",
+          "code",
+          "timestamp_utc"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "error": {
+            "type": "string"
+          },
+          "timestamp_utc": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "BacktestRequest": {
+        "type": "object",
+        "required": [
+          "symbol"
+        ],
+        "properties": {
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "symbol": {
+            "type": "string"
+          }
+        }
+      },
+      "NoEntryDiagnostic": {
+        "type": "object",
+        "required": [
+          "decision_id",
+          "symbol",
+          "reason_code",
+          "explanation",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "decision_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "reason_code": {
+            "type": "string"
+          },
+          "symbol": {
+            "$ref": "#/components/schemas/Symbol"
+          }
+        }
+      },
+      "NotificationItem": {
+        "type": "object",
+        "required": [
+          "notification_id",
+          "kind",
+          "symbol",
+          "body",
+          "created_at"
+        ],
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "notification_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "symbol": {
+            "$ref": "#/components/schemas/Symbol"
+          }
+        }
+      },
+      "PaperSimulateRequest": {
+        "type": "object",
+        "required": [
+          "symbol"
+        ],
+        "properties": {
+          "days": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "symbol": {
+            "type": "string"
+          }
+        }
+      },
+      "SqueezeOpportunity": {
+        "type": "object",
+        "required": [
+          "symbol",
+          "short_squeeze_score",
+          "long_squeeze_score",
+          "funding_rate_bps",
+          "explanation"
+        ],
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "funding_rate_bps": {
+            "type": "number",
+            "format": "double"
+          },
+          "long_squeeze_score": {
+            "type": "number",
+            "format": "double"
+          },
+          "short_squeeze_score": {
+            "type": "number",
+            "format": "double"
+          },
+          "symbol": {
+            "$ref": "#/components/schemas/Symbol"
+          }
+        }
+      },
+      "StrategyProposalRequest": {
+        "type": "object",
+        "required": [
+          "strategy_id",
+          "target_version",
+          "rationale"
+        ],
+        "properties": {
+          "rationale": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "target_version": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "StrategyProposalResponse": {
+        "type": "object",
+        "required": [
+          "proposal_id",
+          "strategy_id",
+          "target_version",
+          "status",
+          "note"
+        ],
+        "properties": {
+          "note": {
+            "type": "string"
+          },
+          "proposal_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "status": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "target_version": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "Symbol": {
+        "type": "string"
+      },
+      "WhaleActivityItem": {
+        "type": "object",
+        "required": [
+          "symbol",
+          "smart_money_proxy_score",
+          "whale_trade_count",
+          "cvd"
+        ],
+        "properties": {
+          "anomaly_hypothesis": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cvd": {
+            "type": "number",
+            "format": "double"
+          },
+          "smart_money_proxy_score": {
+            "type": "number",
+            "format": "double"
+          },
+          "symbol": {
+            "$ref": "#/components/schemas/Symbol"
+          },
+          "whale_trade_count": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer_auth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "ScopedToken + HMAC-SHA256",
+        "description": "Least-privilege Muse scoped Bearer token. Pair with X-Timestamp, optional X-Nonce, and X-Signature HMAC-SHA256 headers."
+      }
+    }
+  },
+  "security": [
+    {
+      "bearer_auth": []
+    }
+  ]
+}

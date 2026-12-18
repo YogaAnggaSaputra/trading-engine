@@ -1,0 +1,11 @@
+[package]
+name = "simulation"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+domain.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+utoipa.workspace = true

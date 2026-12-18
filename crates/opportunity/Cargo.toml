@@ -1,0 +1,12 @@
+[package]
+name = "opportunity"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain.workspace = true
+liquidity.workspace = true
+prediction.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+utoipa.workspace = true

@@ -1,0 +1,155 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/daemon",
+    "apps/cli",
+    "apps/research-worker",
+    "crates/domain",
+    "crates/runtime",
+    "crates/event-bus",
+    "crates/exchange-adapter",
+    "crates/market-data",
+    "crates/market-structure",
+    "crates/order-flow",
+    "crates/derivatives",
+    "crates/liquidity",
+    "crates/statistics",
+    "crates/quantitative",
+    "crates/prediction",
+    "crates/regime",
+    "crates/opportunity",
+    "crates/decision",
+    "crates/strategy",
+    "crates/strategy-evolution",
+    "crates/adaptive-learning",
+    "crates/entry-intelligence",
+    "crates/exit-intelligence",
+    "crates/profit-protection",
+    "crates/capital-management",
+    "crates/portfolio",
+    "crates/risk",
+    "crates/execution",
+    "crates/reconciliation",
+    "crates/position",
+    "crates/backtesting",
+    "crates/simulation",
+    "crates/counterfactual",
+    "crates/validation",
+    "crates/accountability",
+    "crates/persistence",
+    "crates/resource-guardian",
+    "crates/self-healing",
+    "crates/security",
+    "crates/observability",
+    "crates/notification",
+    "crates/api",
+    "tests/integration-suite",
+    "benchmarks/engine-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+# Async & Concurrency
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "net", "fs", "process"] }
+async-trait = "0.1"
+futures-util = "0.3"
+rayon = "1.10"
+
+# Web, HTTP & WebSocket (pure Rustls, zero OpenSSL)
+axum = { version = "0.8", features = ["macros"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace", "limit"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+utoipa = { version = "5", features = ["axum_extras", "chrono", "decimal", "uuid"] }
+url = "2"
+
+# Serialization & Config
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Financial Precision & Quantitative Math
+rust_decimal = { version = "1", features = ["serde-with-str", "maths"] }
+nalgebra = "0.33"
+statrs = "0.18"
+rand = "0.8"
+rand_chacha = "0.3"
+
+# Persistence (SQLite WAL + Apache Parquet Zstd)
+rusqlite = { version = "0.32", features = ["bundled", "chrono"] }
+arrow-array = "53"
+arrow-schema = "53"
+parquet = { version = "53", default-features = false, features = ["arrow", "zstd"] }
+
+# Security & Cryptography
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+subtle = "2.6"
+
+# Time, IDs, Errors & Logging
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
+tracing-appender = "0.2"
+clap = { version = "4", features = ["derive"] }
+sysinfo = "0.33"
+
+# Testing & Benchmarking
+proptest = "1.5"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+# Internal workspace crates
+domain = { path = "crates/domain" }
+event-bus = { path = "crates/event-bus" }
+observability = { path = "crates/observability" }
+security = { path = "crates/security" }
+resource-guardian = { path = "crates/resource-guardian" }
+persistence = { path = "crates/persistence" }
+exchange-adapter = { path = "crates/exchange-adapter" }
+market-data = { path = "crates/market-data" }
+statistics = { path = "crates/statistics" }
+quantitative = { path = "crates/quantitative" }
+market-structure = { path = "crates/market-structure" }
+order-flow = { path = "crates/order-flow" }
+derivatives = { path = "crates/derivatives" }
+liquidity = { path = "crates/liquidity" }
+regime = { path = "crates/regime" }
+prediction = { path = "crates/prediction" }
+opportunity = { path = "crates/opportunity" }
+strategy = { path = "crates/strategy" }
+adaptive-learning = { path = "crates/adaptive-learning" }
+strategy-evolution = { path = "crates/strategy-evolution" }
+entry-intelligence = { path = "crates/entry-intelligence" }
+decision = { path = "crates/decision" }
+profit-protection = { path = "crates/profit-protection" }
+exit-intelligence = { path = "crates/exit-intelligence" }
+capital-management = { path = "crates/capital-management" }
+portfolio = { path = "crates/portfolio" }
+risk = { path = "crates/risk" }
+position = { path = "crates/position" }
+execution = { path = "crates/execution" }
+reconciliation = { path = "crates/reconciliation" }
+self-healing = { path = "crates/self-healing" }
+simulation = { path = "crates/simulation" }
+backtesting = { path = "crates/backtesting" }
+validation = { path = "crates/validation" }
+counterfactual = { path = "crates/counterfactual" }
+accountability = { path = "crates/accountability" }
+notification = { path = "crates/notification" }
+api = { path = "crates/api" }
+runtime = { path = "crates/runtime" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

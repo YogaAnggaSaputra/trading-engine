@@ -1,0 +1,27 @@
+[package]
+name = "api"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+adaptive-learning.workspace = true
+axum.workspace = true
+backtesting.workspace = true
+chrono.workspace = true
+derivatives.workspace = true
+domain.workspace = true
+liquidity.workspace = true
+opportunity.workspace = true
+persistence.workspace = true
+portfolio.workspace = true
+runtime.workspace = true
+rust_decimal.workspace = true
+security.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strategy-evolution.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+uuid.workspace = true

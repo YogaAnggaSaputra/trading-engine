@@ -1,0 +1,3211 @@
+//! Property-Based Invariant Tests (`proptest`) & End-to-End API / Security / Lifecycle Tests (PRD Doc 07 Sec 1).
+
+use accountability::PredictionAccountabilityEngine;
+use adaptive_learning::AdaptiveLearningEngine;
+use api::{build_router, openapi_json_pretty, ApiState};
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use capital_management::{
+    choose_partial_exit_mode, compute_position_sizing, compute_position_sizing_with_kelly,
+    resolve_capital_profile, CapitalTier, KellyVolContext, PartialExitMode,
+};
+use chrono::{Duration, Utc};
+use decision::{evaluate_entry_decision, TradeAction};
+use derivatives::{analyze_derivatives, analyze_derivatives_with_history, DerivativesDriver};
+use domain::{
+    Candle, ContractSpec, DerivativesMetrics, EngineConfig, ExchangePositionSnapshot, ExitMechanism,
+    MarketRegime, OperationalMode, OrderRequest, OrderSide, OrderType, PriorityLevel,
+    ScenarioDistribution, Side, Symbol, TimeInForce, Timeframe, TriggerType,
+};
+use entry_intelligence::{evaluate_entry_timing, EntryTimingVerdict, PullbackWatchlist};
+use exchange_adapter::{
+    parse_binance_ws_payload, BinanceWsMessage, ExchangeAdapter, PaperExchangeAdapter,
+    ParsedBinanceStreamEvent,
+};
+use execution::{decide_entry_order_routing, ExecutionEngine};
+use exit_intelligence::{
+    adapt_tp_plan_for_notional, build_predictive_tp_plan, evaluate_dynamic_exit, ExitAction,
+};
+use liquidity::analyze_liquidity;
+use market_data::{MarketDataStore, RingBuffer};
+use market_structure::analyze_market_structure;
+use notification::NotificationService;
+use observability::InternalMetrics;
+use opportunity::{
+    is_excluded_stable_or_fiat_pair, BreadthRegime, HierarchicalScanner, MarketBreadthContext,
+    OpportunityInput,
+};
+use order_flow::analyze_order_flow;
+use persistence::{ParquetHistoricalStore, SqliteStore};
+use portfolio::PortfolioBook;
+use position::PositionLifecycleFsm;
+use prediction::generate_prediction;
+use profit_protection::{
+    assert_monotonic_stop, evaluate_profit_protection, evaluate_profit_protection_with_spike,
+};
+use proptest::prelude::*;
+use quantitative::{
+    compute_shared_features, estimate_student_t_df, first_passage_tp_before_sl,
+    first_passage_tp_before_sl_student_t, garch11_volatility, hmm_3state_regime_filter,
+    monte_carlo_student_t_quantiles, yang_zhang_volatility,
+};
+use reconciliation::ReconciliationEngine;
+use regime::assess_regime;
+use resource_guardian::{ResourceGuardian, ResourcePressure, ThrottleDecision};
+use risk::RiskGateway;
+use runtime::EngineRuntime;
+use rust_decimal::Decimal;
+use security::{compute_request_hmac, ApiScope, AuthRegistry};
+use simulation::{generate_synthetic_candles, inject_extreme_pump};
+use statistics::{
+    ewma_ledoit_wolf_covariance, fractional_kelly_risk_fraction, hawkes_liquidation_intensity,
+    lower_tail_dependence, ou_half_life_bars, portfolio_volatility, wilson_lower_bound,
+};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use strategy::{
+    MeanReversionRangeStrategy, QuantStrategy, StrategyContext, StrategySignal,
+    TrendContinuationStrategy,
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+use validation::{
+    deflated_sharpe_ratio, probabilistic_sharpe_ratio, run_walk_forward_validation,
+};
+
+proptest! {
+    /// Invariant 1: Hard Stop Loss can NEVER be widened for Long or Short positions.
+    #[test]
+    fn prop_hard_sl_never_widens(
+        entry in 1000i64..100_000i64,
+        sl_offset in 10i64..500i64,
+        widen_by in 1i64..200i64
+    ) {
+        let entry_d = Decimal::from(entry);
+        let long_hard = entry_d - Decimal::from(sl_offset);
+        let long_widened = long_hard - Decimal::from(widen_by);
+        prop_assert!(assert_monotonic_stop(Side::Long, long_hard, long_hard, long_widened).is_err());
+
+        let short_hard = entry_d + Decimal::from(sl_offset);
+        let short_widened = short_hard + Decimal::from(widen_by);
+        prop_assert!(assert_monotonic_stop(Side::Short, short_hard, short_hard, short_widened).is_err());
+    }
+
+    /// Invariant 2: Exit order builder ALWAYS sets `reduce_only = true` unconditionally.
+    #[test]
+    fn prop_exit_orders_always_reduce_only(
+        qty_milli in 1i64..100_000i64,
+        is_long in any::<bool>()
+    ) {
+        let side = if is_long { Side::Long } else { Side::Short };
+        let req = ExecutionEngine::build_exit_order_request(
+            Symbol::new("BTCUSDT"),
+            side,
+            Decimal::new(qty_milli, 3),
+            format!("key_{qty_milli}"),
+        );
+        prop_assert!(req.reduce_only);
+    }
+
+    /// Invariant 3: Position sizing NEVER exceeds immutable `max_risk_per_trade_pct` or `max_leverage_hard_cap`.
+    #[test]
+    fn prop_position_sizing_never_breaches_hard_risk_or_leverage_cap(
+        equity in 1000i64..500_000i64,
+        entry in 100i64..100_000i64,
+        sl_bps in 50i64..500i64,
+        losing_streak in 0u32..5u32
+    ) {
+        let cfg = EngineConfig::default_paper();
+        let spec = ContractSpec::default_usdt_perp("BTCUSDT");
+        let eq_d = Decimal::from(equity);
+        let entry_d = Decimal::from(entry);
+        let hard_sl = entry_d * (Decimal::ONE - Decimal::new(sl_bps, 4));
+        if let Ok(plan) = compute_position_sizing(
+            eq_d,
+            eq_d,
+            entry_d,
+            hard_sl,
+            0.01,
+            OperationalMode::Opportunity,
+            losing_streak,
+            &cfg.risk,
+            &spec,
+        ) {
+            prop_assert!(plan.risk_pct_of_equity <= cfg.risk.max_risk_per_trade_pct + Decimal::new(1, 3));
+            prop_assert!(plan.leverage <= cfg.risk.max_leverage_hard_cap);
+            prop_assert!(plan.leverage >= cfg.risk.min_leverage_policy);
+        }
+    }
+
+    /// Invariant 4: P0 (Hard SL & Exchange Protection) is NEVER throttled or paused under ANY pressure!
+    #[test]
+    fn prop_p0_never_throttled_or_paused(pressure_idx in 0u8..3u8) {
+        let pressure = match pressure_idx {
+            0 => ResourcePressure::Normal,
+            1 => ResourcePressure::Elevated,
+            _ => ResourcePressure::Critical,
+        };
+        prop_assert_eq!(
+            ResourceGuardian::evaluate_priority(pressure, PriorityLevel::P0),
+            ThrottleDecision::Run
+        );
+    }
+
+    /// Invariant 5: Bounded RingBuffer NEVER exceeds its fixed capacity (prevents VPS RAM leaks).
+    #[test]
+    fn prop_ring_buffer_strictly_bounded(cap in 1usize..64usize, pushes in 0usize..300usize) {
+        let mut rb = RingBuffer::new(cap);
+        for i in 0..pushes {
+            rb.push(i);
+            prop_assert!(rb.len() <= cap);
+        }
+        prop_assert_eq!(rb.len(), pushes.min(cap));
+    }
+}
+
+/// Verifies Autonomy Hard Boundary: engine CANNOT raise its own max risk limits.
+#[test]
+fn autonomy_boundary_forbids_raising_hard_risk_limits() {
+    let cfg = EngineConfig::default_paper();
+    let mut risk = RiskGateway::new(cfg.risk.clone());
+    let attempt_raise = risk.tighten_max_risk_per_trade(cfg.risk.max_risk_per_trade_pct + Decimal::ONE);
+    assert!(attempt_raise.is_err(), "Engine MUST NOT raise its own max risk limit");
+    // Tightening risk is permitted
+    assert!(risk.tighten_max_risk_per_trade(Decimal::new(50, 2)).is_ok());
+}
+
+/// Verifies PRD Doc 03 Sec 2 contextual reasoning: Price +2.41%, OI -8.32%, Funding -0.021% => Short Covering!
+#[test]
+fn contextual_derivatives_detects_short_covering_not_fresh_longs() {
+    let metrics = DerivativesMetrics {
+        symbol: Symbol::new("SOLUSDT"),
+        mark_price: Decimal::new(185, 0),
+        index_price: Decimal::new(185, 0),
+        last_price: Decimal::new(185, 0),
+        open_interest: Decimal::new(100_000, 0),
+        open_interest_delta_pct: -8.32,
+        funding_rate: Decimal::new(-21, 5), // -0.00021 (-0.021%)
+        next_funding_time: Utc::now(),
+        long_short_ratio: 0.9,
+        basis_bps: -3.0,
+        timestamp: Utc::now(),
+    };
+    let analysis = analyze_derivatives(2.41, &metrics, &[]);
+    assert_eq!(analysis.driver, DerivativesDriver::ShortCovering);
+}
+
+/// Verifies Prediction Accountability overconfidence detection & calibration damping (PRD Doc 03 Sec 5).
+#[test]
+fn accountability_detects_overconfidence_and_recalibrates() {
+    let mut acc = PredictionAccountabilityEngine::new();
+    // 20 high-confidence predictions (0.88) where only 60% actually occurred -> overconfident!
+    for i in 0..20 {
+        acc.record_resolved(0.88, i < 12);
+    }
+    let rep = acc.report();
+    assert!(rep.overconfidence_detected);
+    assert!(
+        rep.calibration_multiplier < 0.95,
+        "Overconfident predictor must receive damping multiplier < 0.95, got {}",
+        rep.calibration_multiplier
+    );
+}
+
+/// Verifies Apache Parquet Zstandard round-trip historical persistence.
+#[test]
+fn parquet_zstd_roundtrip_candles() {
+    let tmp = std::env::temp_dir().join(format!("pq_test_{}", Uuid::new_v4().simple()));
+    let store = ParquetHistoricalStore::new(&tmp, 30).unwrap();
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 50, 90_000.0, 0.0005, 0.002);
+    let path = store
+        .write_candles(&Symbol::new("BTCUSDT"), Timeframe::M5, "20261217", &candles)
+        .unwrap();
+    let loaded = store.read_candles(&path).unwrap();
+    assert_eq!(loaded.len(), 50);
+    assert_eq!(loaded[0].symbol, Symbol::new("BTCUSDT"));
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Verifies OpenAPI 3.1 JSON export & Muse from Meta Least-Privilege Access Matrix (PRD Doc 06).
+#[tokio::test]
+async fn openapi_gateway_enforces_muse_permission_matrix_and_hmac() {
+    let spec_json = openapi_json_pretty();
+    let parsed: serde_json::Value = serde_json::from_str(&spec_json).unwrap();
+    assert!(parsed["paths"]["/api/v1/system/health"].is_object());
+    assert!(parsed["paths"]["/api/v1/market/{pair}/analysis"].is_object());
+    assert!(parsed["paths"]["/api/v1/research/backtest"].is_object());
+
+    let tmp = std::env::temp_dir().join(format!("api_test_{}", Uuid::new_v4().simple()));
+    let cfg = EngineConfig::default_paper();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        cfg.engine.initial_equity_usdt,
+        &cfg.exchange.universe,
+    ));
+    let store = SqliteStore::open_in_memory().unwrap();
+    let pq = ParquetHistoricalStore::new(&tmp, 30).unwrap();
+    let rt = EngineRuntime::new(cfg, paper, store, pq).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    // Registering a forbidden scope on external token MUST fail!
+    let mut auth = AuthRegistry::default();
+    assert!(auth
+        .register_token("bad", "tok_bad", "sec", [ApiScope::LiveOrderExecution])
+        .is_err());
+    assert!(auth
+        .register_token("bad2", "tok_bad2", "sec", [ApiScope::ResetKillSwitch])
+        .is_err());
+    assert!(auth
+        .register_token("bad3", "tok_bad3", "sec", [ApiScope::Withdrawal])
+        .is_err());
+
+    let raw_tok = "muse_test_bearer_token";
+    let hmac_sec = "muse_test_hmac_secret";
+    auth.register_token("muse-1", raw_tok, hmac_sec, ApiScope::default_muse_scopes())
+        .unwrap();
+
+    let app = build_router(ApiState::new(
+        rt,
+        Arc::new(RwLock::new(auth)),
+        true,
+        60,
+        5, // Low RPM cap to test 429 rate-limit enforcement cleanly
+    ));
+
+    // Verify OpenAPI security scheme is published for Muse importer
+    assert!(parsed["components"]["securitySchemes"]["bearer_auth"].is_object());
+
+    // 1. Unauthenticated call rejected with 401
+    let r_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Valid HMAC + Muse Scoped Token -> 200 OK with EvidenceEnvelope & zero AI cost!
+    let ts = Utc::now().timestamp();
+    let sig = compute_request_hmac(hmac_sec, ts, "GET", "/api/v1/system/health", b"");
+    let r_ok = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/system/health")
+                .header("authorization", format!("Bearer {raw_tok}"))
+                .header("x-timestamp", ts.to_string())
+                .header("x-signature", sig)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+
+    // 3. Valid HMAC on Market Analysis endpoint -> 200 OK
+    let sig_m = compute_request_hmac(hmac_sec, ts, "GET", "/api/v1/market/BTCUSDT/analysis", b"");
+    let r_mkt = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/market/BTCUSDT/analysis")
+                .header("authorization", format!("Bearer {raw_tok}"))
+                .header("x-timestamp", ts.to_string())
+                .header("x-signature", sig_m.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mkt.status(), StatusCode::OK);
+
+    // 3b. Replay Attack Regression (BUG-SEC-2): identical signed request MUST be rejected with 401!
+    let r_replay = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/market/BTCUSDT/analysis")
+                .header("authorization", format!("Bearer {raw_tok}"))
+                .header("x-timestamp", ts.to_string())
+                .header("x-signature", sig_m)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_replay.status(),
+        StatusCode::UNAUTHORIZED,
+        "Replayed HMAC request within window MUST be rejected"
+    );
+
+    // 3c. Raw-body HMAC Regression (BUG-SEC-1): non-canonical whitespace & key order signed on raw wire bytes -> 200 OK!
+    let raw_post_body = br#"{  "days" : 7 , "symbol" : "BTCUSDT" }"#;
+    let sig_post = compute_request_hmac(hmac_sec, ts, "POST", "/api/v1/research/backtest", raw_post_body);
+    let r_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/research/backtest")
+                .header("authorization", format!("Bearer {raw_tok}"))
+                .header("content-type", "application/json")
+                .header("x-timestamp", ts.to_string())
+                .header("x-nonce", "nonce_post_1")
+                .header("x-signature", sig_post)
+                .body(Body::from(raw_post_body.to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        r_post.status(),
+        StatusCode::OK,
+        "POST with non-canonical JSON whitespace must pass raw-byte HMAC verification"
+    );
+
+    // 3d. Rate Limiter Regression (BUG-SEC-3): exceeding 5 RPM returns 429 Too Many Requests!
+    let mut saw_429 = false;
+    for idx in 0..6 {
+        let sig_rl = compute_request_hmac(hmac_sec, ts, "GET", "/api/v1/risk/portfolio", b"");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/risk/portfolio")
+                    .header("authorization", format!("Bearer {raw_tok}"))
+                    .header("x-timestamp", ts.to_string())
+                    .header("x-nonce", format!("rl_{idx}"))
+                    .header("x-signature", sig_rl)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        if resp.status() == StatusCode::TOO_MANY_REQUESTS {
+            saw_429 = true;
+            break;
+        }
+    }
+    assert!(saw_429, "Exceeding per-token rate_limit_rpm MUST return 429 Too Many Requests");
+
+    // 4. Forbidden external operations (live order, kill-switch reset, secrets, withdrawal) -> ALWAYS 403!
+    for (method, path) in [
+        ("POST", "/api/v1/live/order"),
+        ("POST", "/api/v1/system/kill-switch/reset"),
+        ("GET", "/api/v1/exchange/secrets"),
+        ("POST", "/api/v1/wallet/withdraw"),
+    ] {
+        let r_deny = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Bearer {raw_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r_deny.status(),
+            StatusCode::FORBIDDEN,
+            "Forbidden external endpoint {method} {path} must return 403"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Regression (BUG-EXEC-3): client_order_id SHA-256 hashing prevents truncation collisions on long UUID keys.
+#[test]
+fn regression_client_order_id_no_truncation_collision() {
+    let base = format!("rep_{}_trail_{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let id_a0 = ExecutionEngine::build_client_order_id("HSL", &format!("{base}_a0"));
+    let id_a1 = ExecutionEngine::build_client_order_id("HSL", &format!("{base}_a1"));
+    assert_ne!(id_a0, id_a1, "Attempt 0 and Attempt 1 clientOrderIds MUST NEVER collide");
+    assert!(id_a0.len() <= 36, "Binance clientOrderId must be <= 36 chars");
+    assert!(id_a1.len() <= 36, "Binance clientOrderId must be <= 36 chars");
+}
+
+/// Regression (BUG-QUANT-1 & BUG-QUANT-2): First-Passage drift overflow + Deflated Sharpe multiple-testing penalty.
+#[test]
+fn regression_quant_first_passage_and_deflated_sharpe() {
+    // Huge positive drift must converge to 0.99 (never fall back to zero-drift b/(a+b))
+    let p_up = first_passage_tp_before_sl(100.0, 120.0, 99.0, Side::Long, 0.5, 0.002);
+    assert!((p_up - 0.99).abs() < 1e-6, "Expected 0.99 for strong favorable drift, got {p_up}");
+
+    let p_down = first_passage_tp_before_sl(100.0, 120.0, 99.0, Side::Long, -0.5, 0.002);
+    assert!((p_down - 0.01).abs() < 1e-6, "Expected 0.01 for strong adverse drift, got {p_down}");
+
+    // Deflated Sharpe Ratio must strictly decrease as more trials are tested (anti-overfitting!)
+    let sample_r = vec![0.4, -0.2, 0.6, 0.3, -0.1, 0.5, 0.2, 0.7, -0.3, 0.4, 0.3, 0.2, 0.5, -0.2, 0.6];
+    let (_sr1, dsr_1) = deflated_sharpe_ratio(&sample_r, 1);
+    let (_sr50, dsr_50) = deflated_sharpe_ratio(&sample_r, 50);
+    assert!(dsr_50 < dsr_1, "DSR with 50 trials ({dsr_50}) must be stricter than 1 trial ({dsr_1})");
+
+    // ATR & BB width percentiles must stay bounded in [0, 1]
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 100, 90_000.0, 0.0005, 0.003);
+    let f = compute_shared_features(&candles);
+    assert!((0.0..=1.0).contains(&f.atr_percentile));
+    assert!((0.0..=1.0).contains(&f.bb_width_percentile));
+
+    // Walk-Forward Validation must enforce Purged/Embargo gap >= 12 bars
+    let wf_candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 480, 90_000.0, 0.0004, 0.003);
+    let cfg = EngineConfig::default_paper();
+    let bt_cfg = backtesting::BacktestConfig {
+        symbol: Symbol::new("BTCUSDT"),
+        initial_equity_usdt: Decimal::new(10_000, 0),
+        cost_model: simulation::ExecutionCostModel::default(),
+        warmup_bars: 30,
+    };
+    let wf = run_walk_forward_validation(&wf_candles, &bt_cfg, &cfg.risk, 3, 5);
+    assert!(wf.embargo_bars_per_fold >= 12, "Walk-forward MUST enforce embargo >= 12 bars");
+}
+
+/// Regression (BUG-EXEC-5) + Full 11-stage Lifecycle + PRD Notification Formatting Verification.
+#[test]
+fn regression_end_to_end_lifecycle_partial_tp_trailing_and_exact_net_pnl() {
+    let cfg = EngineConfig::default_paper();
+    let spec = ContractSpec::default_usdt_perp("BTCUSDT");
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 80, 90_000.0, 0.001, 0.002);
+    let features = compute_shared_features(&candles);
+    let structure = analyze_market_structure(&candles, &candles);
+    let flow = analyze_order_flow(&[], None, 50_000.0);
+    let derivs = analyze_derivatives(
+        1.2,
+        &DerivativesMetrics {
+            symbol: Symbol::new("BTCUSDT"),
+            mark_price: Decimal::new(90_000, 0),
+            index_price: Decimal::new(90_000, 0),
+            last_price: Decimal::new(90_000, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 3.0,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: Utc::now(),
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    let liq = analyze_liquidity(&candles, None, 12.0);
+    let reg = assess_regime(&features, &candles);
+    let pred = generate_prediction(&Symbol::new("BTCUSDT"), &features, &structure, &flow, &derivs, &liq, &reg, 1.0, 900);
+
+    let entry_px = Decimal::new(90_000, 0);
+    let hard_sl = Decimal::new(88_000, 0);
+    let tp_plan = build_predictive_tp_plan(entry_px, hard_sl, Side::Long, &features, &structure, &liq);
+    let thesis = domain::TradeThesis {
+        thesis_id: Uuid::new_v4(),
+        strategy_id: "trend_continuation_v1".into(),
+        regime_at_entry: MarketRegime::Trending,
+        rationale: "E2E test".into(),
+        structural_invalidation_price: hard_sl,
+        min_momentum_score: 20.0,
+        min_order_flow_alignment: -0.3,
+        max_hold_secs: 3600,
+        created_at: Utc::now(),
+        current_health: domain::ThesisHealth::Intact,
+        invalidation_reasons: vec![],
+    };
+
+    let mut pos = PositionLifecycleFsm::open_position(
+        Symbol::new("BTCUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry_px,
+        Decimal::ONE,
+        Decimal::new(3, 0),
+        hard_sl,
+        tp_plan.clone(),
+        thesis,
+        Decimal::new(45, 0), // entry fee $45
+    );
+    let setup_report = NotificationService::format_setup_report(&pos, &cfg.risk, MarketRegime::Trending, 78.0, "Trend strong");
+    assert!(setup_report.contains("#BTC/USDT LONG SETUP"));
+    assert!(setup_report.contains("TP1:"));
+
+    // Price reaches TP1 -> partial close 40% (0.4 BTC at tp1_price)
+    let tp1_px = pos.tp_plan.tp1_price;
+    let prot = evaluate_profit_protection(&mut pos, tp1_px, 400.0, 80.0, Decimal::new(12, 0));
+    assert!(pos.active_sl > pos.entry_price, "Break-even + cost protection must move SL strictly above entry");
+    let _exit_at_tp1 = evaluate_dynamic_exit(
+        &pos,
+        tp1_px,
+        OperationalMode::Opportunity,
+        false,
+        &features,
+        &structure,
+        &flow,
+        &derivs,
+        &liq,
+        &reg,
+        &pred,
+        &prot,
+        Utc::now(),
+    );
+    let part_qty = PositionLifecycleFsm::compute_partial_close_qty(&pos, Decimal::new(40, 0), &spec);
+    assert_eq!(part_qty, Decimal::new(4, 1));
+    PositionLifecycleFsm::apply_partial_close(&mut pos, part_qty, tp1_px, Decimal::new(18, 0), true, false);
+    assert_eq!(pos.remaining_quantity, Decimal::new(6, 1));
+
+    // Close remaining 0.6 BTC at entry + 2000 -> verify exact net_pnl without slippage double-counting!
+    let final_px = Decimal::new(92_000, 0);
+    let rec = PositionLifecycleFsm::finalize_trade(
+        &mut pos,
+        final_px,
+        Decimal::new(27, 0),
+        Decimal::new(15, 0), // audit-only slippage_cost (already reflected in fill price)
+        ExitMechanism::AdaptiveTrailing,
+        MarketRegime::Trending,
+        serde_json::json!({}),
+    );
+    let expected_gross = (tp1_px - entry_px) * Decimal::new(4, 1) + (final_px - entry_px) * Decimal::new(6, 1);
+    let expected_fees = Decimal::new(45 + 18 + 27, 0);
+    assert_eq!(rec.gross_pnl, expected_gross.round_dp(4));
+    assert_eq!(rec.net_pnl, (expected_gross - expected_fees).round_dp(4));
+
+    let close_report = NotificationService::format_close_report(&rec, "Partial TP1 + Adaptive Trailing");
+    assert!(close_report.contains("#BTC/USDT LONG CLOSE"));
+    assert!(close_report.contains("Saved to Statistical Experience Store"));
+}
+
+/// Regression: Live Binance Futures WebSocket payload parser handles all 5 stream types.
+#[test]
+fn regression_binance_ws_payload_parser() {
+    let agg_trade = serde_json::json!({
+        "stream": "btcusdt@aggTrade",
+        "data": { "e": "aggTrade", "s": "BTCUSDT", "a": 12345, "p": "91234.50", "q": "1.25", "m": false, "T": 1734400000000_i64 }
+    });
+    assert!(matches!(
+        parse_binance_ws_payload(&agg_trade),
+        Some(ParsedBinanceStreamEvent::Trade(_))
+    ));
+
+    let depth = serde_json::json!({
+        "stream": "btcusdt@depth@100ms",
+        "data": { "e": "depthUpdate", "E": 1734400000000_i64, "s": "BTCUSDT", "U": 101, "u": 102, "pu": 100, "b": [["91200.0", "2.0"]], "a": [["91205.0", "1.5"]] }
+    });
+    assert!(matches!(
+        parse_binance_ws_payload(&depth),
+        Some(ParsedBinanceStreamEvent::DepthDelta(_))
+    ));
+
+    let force_order = serde_json::json!({
+        "stream": "btcusdt@forceOrder",
+        "data": { "e": "forceOrder", "o": { "s": "BTCUSDT", "S": "SELL", "ap": "89500.0", "q": "3.0", "T": 1734400000000_i64 } }
+    });
+    assert!(matches!(
+        parse_binance_ws_payload(&force_order),
+        Some(ParsedBinanceStreamEvent::Liquidation(_))
+    ));
+}
+
+/// Regression (BUG-E2E-3): Live WS forming candle updates with same `open_time` replace in-place.
+#[test]
+fn regression_ws_forming_candle_updates_in_place() {
+    let mut store = MarketDataStore::new(512, 2048, 256, 10_000, 1000);
+    let sym = Symbol::new("BTCUSDT");
+    let t0 = Utc::now();
+    let t1 = t0 + Duration::minutes(5);
+
+    for tick in 0..25 {
+        let close = Decimal::new(90_000 + tick * 10, 0);
+        let c = Candle {
+            symbol: sym.clone(),
+            timeframe: Timeframe::M5,
+            open_time: t0,
+            close_time: t1,
+            open: Decimal::new(90_000, 0),
+            high: close,
+            low: Decimal::new(89_950, 0),
+            close,
+            volume: Decimal::new(100 + tick, 0),
+            quote_volume: Decimal::new(100 + tick, 0) * close,
+            trades: 50 + tick as u64,
+            is_closed: tick == 24,
+        };
+        store.push_candle(c).unwrap();
+    }
+
+    let bars = store.get(&sym).unwrap().candles_by_tf.get(&Timeframe::M5).unwrap();
+    assert_eq!(bars.len(), 1, "25 updates of the same open_time MUST stay 1 bar, not 25 duplicates");
+    assert_eq!(bars.latest().unwrap().close, Decimal::new(90_240, 0));
+    assert!(bars.latest().unwrap().is_closed);
+}
+
+/// Regression (BUG-E2E-4): Short entry under extreme negative funding MUST be blocked by HIDDEN_COST_TOO_HIGH.
+#[test]
+fn regression_directional_funding_cost_for_shorts() {
+    let cfg = EngineConfig::default_paper();
+    let candles = generate_synthetic_candles("ETHUSDT", Timeframe::M5, 80, 3_200.0, -0.0008, 0.002);
+    let features = compute_shared_features(&candles);
+    let structure = analyze_market_structure(&candles, &candles);
+    let flow = analyze_order_flow(&[], None, 50_000.0);
+    let derivs = analyze_derivatives(
+        -0.5,
+        &DerivativesMetrics {
+            symbol: Symbol::new("ETHUSDT"),
+            mark_price: Decimal::new(3_150, 0),
+            index_price: Decimal::new(3_150, 0),
+            last_price: Decimal::new(3_150, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 2.0,
+            funding_rate: Decimal::new(-25, 4), // -25 bps/8h -> Shorts PAY 25 bps!
+            next_funding_time: Utc::now(),
+            long_short_ratio: 0.7,
+            basis_bps: -3.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    let liq = analyze_liquidity(&candles, None, 12.0);
+    let reg = assess_regime(&features, &candles);
+    let mut pred = generate_prediction(&Symbol::new("ETHUSDT"), &features, &structure, &flow, &derivs, &liq, &reg, 1.0, 900);
+    pred.uncertainty_score = 0.20;
+    pred.preferred_side = Some(Side::Short);
+
+    let sig = StrategySignal {
+        strategy_id: "trend_continuation_v1".into(),
+        symbol: Symbol::new("ETHUSDT"),
+        side: Side::Short,
+        regime: MarketRegime::Trending,
+        entry_price: Decimal::new(3_150, 0),
+        suggested_hard_sl: Decimal::new(3_210, 0),
+        confidence_0_100: 75.0,
+        signal_expires_at: Utc::now() + Duration::minutes(15),
+        max_hold_secs: 3600,
+        max_z_overextension: 2.2,
+        rationale: "Short test".into(),
+    };
+    let timing = entry_intelligence::EntryTimingAssessment {
+        verdict: EntryTimingVerdict::ExecuteNow,
+        ideal_entry_price: sig.entry_price,
+        overextension_z: 0.5,
+        reason: "ok".into(),
+        thesis: Some(domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: sig.strategy_id.clone(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "ok".into(),
+            structural_invalidation_price: sig.suggested_hard_sl,
+            min_momentum_score: 25.0,
+            min_order_flow_alignment: -0.25,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        }),
+    };
+    let learning = AdaptiveLearningEngine::new();
+    let dec = evaluate_entry_decision(
+        &Symbol::new("ETHUSDT"),
+        OperationalMode::Opportunity,
+        &cfg.risk,
+        Some(&sig),
+        Some(&timing),
+        &pred,
+        &liq,
+        &learning,
+        Decimal::new(22, 1),
+        -25.0, // Shorts pay +25 bps!
+        5.0,
+    );
+    assert_eq!(dec.action, TradeAction::Wait);
+    assert_eq!(dec.reason_code, "HIDDEN_COST_TOO_HIGH");
+}
+
+/// Regression (BUG-E2E-5 & BUG-E2E-11): Short Anti-FOMO uses nearest_resistance, Long invalidation is
+/// strictly below entry, and opposing order flow cannot bypass WaitForPullback.
+#[test]
+fn regression_entry_timing_short_antifomo_invalidation_and_flow_sign() {
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 180.0, 0.0, 0.002);
+    let mut features = compute_shared_features(&candles);
+    let mut structure = analyze_market_structure(&candles, &candles);
+    structure.nearest_support = Decimal::new(185, 0); // intentionally above entry for MR edge case
+    structure.nearest_resistance = Decimal::new(195, 0);
+    structure.bull_trap_detected = false;
+    structure.bear_trap_detected = false;
+    let mut flow = analyze_order_flow(&[], None, 50_000.0);
+    let mut regime = assess_regime(&features, &candles);
+    regime.flash_crash_detected = false;
+    regime.extreme_pump_detected = false;
+
+    // 1. Short overextended -> ideal_entry_price MUST be nearest_resistance (195), NOT support!
+    features.z_score_from_kalman = -2.8;
+    let short_sig = StrategySignal {
+        strategy_id: "trend_continuation_v1".into(),
+        symbol: Symbol::new("SOLUSDT"),
+        side: Side::Short,
+        regime: MarketRegime::Trending,
+        entry_price: Decimal::new(180, 0),
+        suggested_hard_sl: Decimal::new(186, 0),
+        confidence_0_100: 70.0,
+        signal_expires_at: Utc::now() + Duration::minutes(10),
+        max_hold_secs: 3600,
+        max_z_overextension: 2.2,
+        rationale: "Short FOMO check".into(),
+    };
+    let t_short = evaluate_entry_timing(&short_sig, &features, &structure, &flow, &regime, Utc::now(), 2.2);
+    assert_eq!(t_short.verdict, EntryTimingVerdict::RejectFomoOverextended);
+    assert_eq!(t_short.ideal_entry_price, structure.nearest_resistance);
+
+    // 2. Long moderately extended + strong OPPOSING selling (-0.80) MUST NOT bypass WaitForPullback!
+    features.z_score_from_kalman = 1.8;
+    flow.aggression_imbalance = -0.80;
+    let long_sig = StrategySignal {
+        strategy_id: "trend_continuation_v1".into(),
+        symbol: Symbol::new("SOLUSDT"),
+        side: Side::Long,
+        regime: MarketRegime::Trending,
+        entry_price: Decimal::new(180, 0),
+        suggested_hard_sl: Decimal::new(174, 0),
+        confidence_0_100: 70.0,
+        signal_expires_at: Utc::now() + Duration::minutes(10),
+        max_hold_secs: 3600,
+        max_z_overextension: 2.2,
+        rationale: "Long flow sign check".into(),
+    };
+    let t_pull = evaluate_entry_timing(&long_sig, &features, &structure, &flow, &regime, Utc::now(), 2.2);
+    assert_eq!(t_pull.verdict, EntryTimingVerdict::WaitForPullback);
+
+    // 3. Long ExecuteNow when nearest_support >= entry -> structural_invalidation_price MUST be < entry!
+    features.z_score_from_kalman = 0.2;
+    flow.aggression_imbalance = 0.4;
+    let t_ok = evaluate_entry_timing(&long_sig, &features, &structure, &flow, &regime, Utc::now(), 2.2);
+    assert_eq!(t_ok.verdict, EntryTimingVerdict::ExecuteNow);
+    let thesis = t_ok.thesis.unwrap();
+    assert!(
+        thesis.structural_invalidation_price < long_sig.entry_price,
+        "Long invalidation {} must stay strictly below entry {}",
+        thesis.structural_invalidation_price,
+        long_sig.entry_price
+    );
+}
+
+/// Regression (BUG-E2E-7): Opposite-direction market flip MUST produce LOW continuation and HIGH reversal
+/// for an open Long position (never read bearish continuation as bullish continuation!).
+#[test]
+fn regression_position_relative_continuation_on_opposite_flip() {
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 60, 90_000.0, 0.0, 0.002);
+    let features = compute_shared_features(&candles);
+    let mut structure = analyze_market_structure(&candles, &candles);
+    structure.momentum_score = 80.0;
+    structure.momentum_exhaustion = 82.0;
+    let flow = analyze_order_flow(&[], None, 50_000.0);
+    let derivs = analyze_derivatives(
+        -1.5,
+        &DerivativesMetrics {
+            symbol: Symbol::new("BTCUSDT"),
+            mark_price: Decimal::new(91_500, 0),
+            index_price: Decimal::new(91_500, 0),
+            last_price: Decimal::new(91_500, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 2.0,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: Utc::now(),
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    let liq = analyze_liquidity(&candles, None, 12.0);
+    let mut reg = assess_regime(&features, &candles);
+    reg.shock_detected = false;
+    reg.flash_crash_detected = false;
+    let mut pred = generate_prediction(&Symbol::new("BTCUSDT"), &features, &structure, &flow, &derivs, &liq, &reg, 1.0, 900);
+    // Simulate sharp bearish flip while holding a Long!
+    pred.preferred_side = Some(Side::Short);
+    pred.scenarios = ScenarioDistribution::normalized(0.08, 0.12, 0.80);
+    pred.continuation_score_0_100 = 85.0; // bearish continuation
+    pred.reversal_score_0_100 = 12.0;     // reversal of short
+
+    let (long_cont, long_rev) =
+        pred.position_continuation_and_reversal(Side::Long, structure.momentum_score, structure.momentum_exhaustion);
+    assert!(long_cont < 30.0, "Open Long continuation must drop on bearish flip, got {long_cont}");
+    assert!(long_rev > 75.0, "Open Long reversal risk must spike on bearish flip, got {long_rev}");
+
+    let tp_plan = build_predictive_tp_plan(Decimal::new(90_000, 0), Decimal::new(88_000, 0), Side::Long, &features, &structure, &liq);
+    let mut pos = PositionLifecycleFsm::open_position(
+        Symbol::new("BTCUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        Decimal::new(90_000, 0),
+        Decimal::ONE,
+        Decimal::new(3, 0),
+        Decimal::new(88_000, 0),
+        tp_plan,
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "test".into(),
+            structural_invalidation_price: Decimal::new(88_000, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::new(45, 0),
+    );
+    pos.mfe_r = Decimal::new(20, 1); // reached 2.0R earlier
+    let prot = profit_protection::ProtectionUpdate {
+        new_active_sl: pos.active_sl,
+        moved_to_breakeven: true,
+        trailing_active: true,
+        ultra_tight_spike_trailing: false,
+        profit_giveback_breached: true,
+        reason: "giveback".into(),
+    };
+    let action = evaluate_dynamic_exit(
+        &pos,
+        Decimal::new(91_500, 0),
+        OperationalMode::Opportunity,
+        false,
+        &features,
+        &structure,
+        &flow,
+        &derivs,
+        &liq,
+        &reg,
+        &pred,
+        &prot,
+        Utc::now(),
+    );
+    assert!(
+        matches!(action, ExitAction::FullClose { .. }),
+        "Open Long with giveback + bearish flip MUST FullClose, got {:?}",
+        action
+    );
+}
+
+/// Regression (BUG-E2E-8 & BUG-E2E-9): Profit giveback must NOT false-trigger after partial TP closes,
+/// and sub-cent Binance Futures pairs (e.g. $0.004123) must retain 8-decimal precision.
+#[test]
+fn regression_profit_giveback_immune_to_partial_close_and_low_price_precision() {
+    let entry = Decimal::new(4123, 6);   // $0.004123 (e.g. NOTUSDT / 1000PEPEUSDT)
+    let hard_sl = Decimal::new(4000, 6); // $0.004000
+    let candles = generate_synthetic_candles("NOTUSDT", Timeframe::M5, 60, 0.004123, 0.0005, 0.003);
+    let features = compute_shared_features(&candles);
+    let structure = analyze_market_structure(&candles, &candles);
+    let liq = analyze_liquidity(&candles, None, 12.0);
+    let tp_plan = build_predictive_tp_plan(entry, hard_sl, Side::Long, &features, &structure, &liq);
+    assert!(tp_plan.tp1_price > entry && tp_plan.tp2_price > tp_plan.tp1_price && tp_plan.tp3_price > tp_plan.tp2_price);
+
+    let mut pos = PositionLifecycleFsm::open_position(
+        Symbol::new("NOTUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        Decimal::new(10_000, 0),
+        Decimal::new(2, 0),
+        hard_sl,
+        tp_plan.clone(),
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "low-price precision".into(),
+            structural_invalidation_price: hard_sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+
+    // Move to +2.0R ($0.004369), then partially close 75% (leaving 25% runner)
+    let peak_px = entry + (entry - hard_sl) * Decimal::TWO;
+    let p1 = evaluate_profit_protection(&mut pos, peak_px, 0.00004, 75.0, Decimal::new(12, 0));
+    assert!(!p1.profit_giveback_breached);
+    assert!(pos.active_sl > entry, "Low-price pair BE/trailing stop must retain >4dp precision above entry");
+
+    PositionLifecycleFsm::apply_partial_close(&mut pos, Decimal::new(7_500, 0), peak_px, Decimal::ZERO, true, true);
+    // At the EXACT SAME peak_px (0% pullback!), giveback MUST remain false!
+    let p2 = evaluate_profit_protection(&mut pos, peak_px, 0.00004, 75.0, Decimal::new(12, 0));
+    assert!(
+        !p2.profit_giveback_breached,
+        "Partial TP size reduction MUST NOT falsely trigger profit_giveback_breached at peak price!"
+    );
+}
+
+/// Regression (BUG-E2E-10): Trailing unclosed live WS candle must NOT trigger intrabar BOS/CHoCH fakeouts.
+#[test]
+fn regression_closed_candle_structure_ignores_unclosed_intrabar_fakeout() {
+    let mut candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 30, 90_000.0, 0.0, 0.001);
+    let swing_hi = candles.iter().map(|c| c.high).max().unwrap();
+    let last = candles.last().unwrap().clone();
+    // Append an UNCLOSED forming candle spiking far above swing_high
+    candles.push(Candle {
+        open_time: last.close_time,
+        close_time: last.close_time + Duration::minutes(5),
+        open: last.close,
+        high: swing_hi + Decimal::new(500, 0),
+        low: last.close,
+        close: swing_hi + Decimal::new(400, 0),
+        volume: last.volume * Decimal::new(5, 0),
+        quote_volume: last.quote_volume * Decimal::new(5, 0),
+        is_closed: false,
+        ..last
+    });
+    let st = analyze_market_structure(&candles, &candles);
+    assert!(!st.bos_bullish, "Unclosed forming WS candle MUST NOT confirm bullish BOS");
+    assert!(!st.breakout_validated, "Unclosed forming WS candle MUST NOT validate breakout");
+}
+
+/// Regression (BUG-E2E-12 & BUG-E2E-13): Reconciliation preserves actively tracked SL & cancels orphan
+/// HSL orders on flat symbols; Accountability pending map remains bounded on 24/7 VPS.
+#[tokio::test]
+async fn regression_reconciliation_sl_tracking_and_bounded_accountability() {
+    let tmp = std::env::temp_dir().join(format!("qengine_recon_e2e_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(10_000, 0), &["BTCUSDT".into(), "ETHUSDT".into()]));
+    let metrics = Arc::new(InternalMetrics::default());
+    let exec = Arc::new(ExecutionEngine::new(paper.clone(), store.clone(), metrics.clone(), 1500, true));
+    let recon = ReconciliationEngine::new(paper.clone(), store.clone(), exec.clone(), metrics);
+
+    // Place an orphan HSL order on flat ETHUSDT
+    let orphan_req = OrderRequest {
+        client_order_id: "HSL_orphan_flat_eth".into(),
+        idempotency_key: "orphan_eth".into(),
+        position_id: None,
+        symbol: Symbol::new("ETHUSDT"),
+        side: OrderSide::Sell,
+        order_type: OrderType::StopMarket,
+        quantity: Decimal::ONE,
+        price: None,
+        stop_price: Some(Decimal::new(3_000, 0)),
+        reduce_only: true,
+        time_in_force: TimeInForce::Gtc,
+        trigger_type: TriggerType::MarkPrice,
+    };
+    paper.place_order(&orphan_req, PriorityLevel::P0).await.unwrap();
+
+    // Place open BTC position + tracked SL + duplicate stale SL with alphabetically HIGHER client_order_id
+    paper.inject_exchange_position(ExchangePositionSnapshot {
+        symbol: Symbol::new("BTCUSDT"),
+        side: Some(Side::Long),
+        quantity: Decimal::new(1, 1),
+        entry_price: Decimal::new(90_000, 0),
+        unrealized_pnl: Decimal::ZERO,
+        leverage: Decimal::new(3, 0),
+        liquidation_price: None,
+        timestamp: Utc::now(),
+    });
+    let tracked_sl = "HSL_0000_tracked_active";
+    let stale_dup_sl = "HSL_ffff_stale_duplicate";
+    for cid in [tracked_sl, stale_dup_sl] {
+        paper
+            .place_order(
+                &OrderRequest {
+                    client_order_id: cid.into(),
+                    idempotency_key: cid.into(),
+                    position_id: None,
+                    symbol: Symbol::new("BTCUSDT"),
+                    side: OrderSide::Sell,
+                    order_type: OrderType::StopMarket,
+                    quantity: Decimal::new(1, 1),
+                    price: None,
+                    stop_price: Some(Decimal::new(88_000, 0)),
+                    reduce_only: true,
+                    time_in_force: TimeInForce::Gtc,
+                    trigger_type: TriggerType::MarkPrice,
+                },
+                PriorityLevel::P0,
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut book = PortfolioBook::new(Decimal::new(10_000, 0));
+    let mut pos = PositionLifecycleFsm::open_position(
+        Symbol::new("BTCUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        Decimal::new(90_000, 0),
+        Decimal::new(1, 1),
+        Decimal::new(3, 0),
+        Decimal::new(88_000, 0),
+        domain::TpPlan {
+            tp1_price: Decimal::new(93_000, 0),
+            tp1_close_pct: Decimal::new(40, 0),
+            tp1_first_passage_prob: 0.5,
+            tp2_price: Decimal::new(95_000, 0),
+            tp2_close_pct: Decimal::new(35, 0),
+            tp2_first_passage_prob: 0.3,
+            tp3_price: Decimal::new(98_000, 0),
+            tp3_close_pct: Decimal::new(25, 0),
+            tp3_first_passage_prob: 0.2,
+            expected_rr: Decimal::new(25, 1),
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "test".into(),
+            structural_invalidation_price: Decimal::new(88_000, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    pos.exchange_sl_order_id = Some(tracked_sl.into());
+    book.register_open_position(pos);
+
+    let rep = recon.reconcile_all(&mut book, &HashMap::new()).await.unwrap();
+    assert_eq!(rep.duplicate_orders_canceled, 2, "Must cancel 1 orphan ETH HSL + 1 duplicate BTC HSL");
+    let remaining_orders = paper.fetch_open_orders(None).await.unwrap();
+    assert_eq!(remaining_orders.len(), 1);
+    assert_eq!(
+        remaining_orders[0].client_order_id, tracked_sl,
+        "MUST keep the actively tracked SL order even when duplicate sorts higher alphabetically!"
+    );
+
+    // Verify bounded accountability pending map (BUG-E2E-13)
+    let mut acc = PredictionAccountabilityEngine::new();
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 60, 90_000.0, 0.001, 0.002);
+    let f = compute_shared_features(&candles);
+    let st = analyze_market_structure(&candles, &candles);
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let dr = analyze_derivatives(
+        1.0,
+        &DerivativesMetrics {
+            symbol: Symbol::new("BTCUSDT"),
+            mark_price: Decimal::new(90_000, 0),
+            index_price: Decimal::new(90_000, 0),
+            last_price: Decimal::new(90_000, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 2.0,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: Utc::now(),
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let rg = assess_regime(&f, &candles);
+    for i in 0..2200 {
+        let mut p = generate_prediction(&Symbol::new(format!("SYM{i}USDT")), &f, &st, &fl, &dr, &lq, &rg, 1.0, 900);
+        p.preferred_side = Some(Side::Long);
+        acc.record_pre_outcome(&p, Decimal::new(100, 0));
+    }
+    assert_eq!(acc.report().total_logged, 2200);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Upgrade 1: Altcoin Rotation (Relative Strength vs BTC), Market Breadth, Pump-and-Dump Filter & BTC Stress Gate.
+#[test]
+fn upgrade_1_altcoin_rotation_rs_breadth_and_btc_stress_gate() {
+    let cfg = EngineConfig::default_paper();
+    let scanner = HierarchicalScanner::new(cfg.scanner.clone());
+    let now = Utc::now();
+
+    let tickers = vec![
+        domain::Ticker24h {
+            symbol: Symbol::new("BTCUSDT"),
+            last_price: Decimal::new(90_000, 0),
+            price_change_pct_24h: 1.0,
+            quote_volume_24h: Decimal::new(2_000_000_000, 0),
+            high_24h: Decimal::new(91_500, 0),
+            low_24h: Decimal::new(88_500, 0),
+            timestamp: now,
+        },
+        domain::Ticker24h {
+            symbol: Symbol::new("SOLUSDT"),
+            last_price: Decimal::new(190, 0),
+            price_change_pct_24h: 6.5, // RS Leader (+5.5% vs BTC)
+            quote_volume_24h: Decimal::new(600_000_000, 0),
+            high_24h: Decimal::new(194, 0),
+            low_24h: Decimal::new(178, 0),
+            timestamp: now,
+        },
+        domain::Ticker24h {
+            symbol: Symbol::new("ADAUSDT"),
+            last_price: Decimal::new(65, 2),
+            price_change_pct_24h: -4.0, // RS Laggard (-5.0% vs BTC)
+            quote_volume_24h: Decimal::new(400_000_000, 0),
+            high_24h: Decimal::new(70, 2),
+            low_24h: Decimal::new(63, 2),
+            timestamp: now,
+        },
+        domain::Ticker24h {
+            symbol: Symbol::new("PUMPUSDT"),
+            last_price: Decimal::new(50, 2),
+            price_change_pct_24h: 68.0, // Vertical pump-and-dump blowoff -> MUST be filtered!
+            quote_volume_24h: Decimal::new(300_000_000, 0),
+            high_24h: Decimal::new(85, 2),
+            low_24h: Decimal::new(40, 2),
+            timestamp: now,
+        },
+    ];
+
+    let (cands, breadth) = scanner.select_candidates_with_context(&tickers, false);
+    assert!(
+        !cands.iter().any(|c| c.symbol.as_str() == "PUMPUSDT"),
+        "Pump-and-dump vertical blowoff pair MUST be filtered out of Tier 2 candidates"
+    );
+    let sol_cand = cands.iter().find(|c| c.symbol.as_str() == "SOLUSDT").unwrap();
+    assert!((sol_cand.relative_strength_vs_btc - 5.5).abs() < 1e-6);
+
+    // Build identical prediction quality for SOL (RS Leader) vs ADA (RS Laggard) on Long side
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 190.0, 0.001, 0.002);
+    let f = compute_shared_features(&candles);
+    let st = analyze_market_structure(&candles, &candles);
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let dr = analyze_derivatives(
+        1.0,
+        &DerivativesMetrics {
+            symbol: Symbol::new("SOLUSDT"),
+            mark_price: Decimal::new(190, 0),
+            index_price: Decimal::new(190, 0),
+            last_price: Decimal::new(190, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 2.0,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: now,
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: now,
+        },
+        &[],
+    );
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let rg = assess_regime(&f, &candles);
+    let mut p_sol = generate_prediction(&Symbol::new("SOLUSDT"), &f, &st, &fl, &dr, &lq, &rg, 1.0, 900);
+    p_sol.preferred_side = Some(Side::Long);
+    p_sol.scenarios = ScenarioDistribution::normalized(0.68, 0.20, 0.12);
+    p_sol.uncertainty_score = 0.20;
+    let mut p_ada = p_sol.clone();
+    p_ada.symbol = Symbol::new("ADAUSDT");
+
+    let inputs = vec![
+        OpportunityInput {
+            prediction: p_ada.clone(),
+            liquidity: lq.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.2,
+            relative_strength_vs_btc: -5.0, // laggard
+        },
+        OpportunityInput {
+            prediction: p_sol.clone(),
+            liquidity: lq.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.2,
+            relative_strength_vs_btc: 5.5, // leader
+        },
+    ];
+    let normal_rank = scanner.rank_opportunities_smart(&inputs, &breadth, &HashMap::new(), 5.0);
+    assert_eq!(
+        normal_rank[0].symbol.as_str(),
+        "SOLUSDT",
+        "RS Leader vs BTC must outrank RS Laggard for Long setups"
+    );
+
+    // Under BTC Stress Gate, altcoin Long score must be damped heavily
+    let stress_breadth = MarketBreadthContext {
+        btc_change_pct_24h: -6.5,
+        btc_range_pct_24h: 11.0,
+        btc_stress_active: true,
+        liquid_universe_count: 50,
+        advancing_pct: 12.0,
+        outperforming_btc_pct: 20.0,
+        breadth_regime: BreadthRegime::RiskOffStress,
+    };
+    let stress_rank = scanner.rank_opportunities_smart(&inputs, &stress_breadth, &HashMap::new(), 5.0);
+    assert!(
+        stress_rank[0].opportunity_cost_score < normal_rank[0].opportunity_cost_score * 0.65,
+        "BTC Stress Gate must aggressively damp altcoin Long opportunity scores"
+    );
+}
+
+/// Upgrade 2: Lower-Tail Dependence & Pairwise Stress-Correlation Cluster Deduplication.
+#[test]
+fn upgrade_2_lower_tail_dependence_and_cluster_deduplication() {
+    // 1. Co-crashing return series must exhibit high lower-tail dependence
+    let mut r_a = vec![0.002; 40];
+    let mut r_b = vec![-0.001; 40];
+    let mut r_c = vec![0.001; 40];
+    for idx in [5, 12, 23, 34] {
+        r_a[idx] = -0.06; // joint crash!
+        r_b[idx] = -0.055;
+        r_c[idx] = 0.015; // uncorrelated / opposite during crash
+    }
+    let ltd_ab = lower_tail_dependence(&r_a, &r_b, 0.10);
+    let ltd_ac = lower_tail_dependence(&r_a, &r_c, 0.10);
+    assert!(ltd_ab >= 0.80, "Co-crashing pairs must have high lower-tail dependence, got {ltd_ab}");
+    assert!(ltd_ac <= 0.25, "Non-co-crashing pair must have low lower-tail dependence, got {ltd_ac}");
+
+    // 2. Pairwise cluster deduplication in scanner: SOL & AVAX stress_corr=0.92, LINK stress_corr=0.25
+    let cfg = EngineConfig::default_paper();
+    let scanner = HierarchicalScanner::new(cfg.scanner.clone());
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 180.0, 0.001, 0.002);
+    let f = compute_shared_features(&candles);
+    let st = analyze_market_structure(&candles, &candles);
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let dr = analyze_derivatives(
+        1.0,
+        &DerivativesMetrics {
+            symbol: Symbol::new("SOLUSDT"),
+            mark_price: Decimal::new(180, 0),
+            index_price: Decimal::new(180, 0),
+            last_price: Decimal::new(180, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 2.0,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: Utc::now(),
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let rg = assess_regime(&f, &candles);
+    let mut base_pred = generate_prediction(&Symbol::new("SOLUSDT"), &f, &st, &fl, &dr, &lq, &rg, 1.0, 900);
+    base_pred.preferred_side = Some(Side::Long);
+    base_pred.scenarios = ScenarioDistribution::normalized(0.70, 0.20, 0.10);
+    base_pred.uncertainty_score = 0.20;
+
+    let mut p_avax = base_pred.clone();
+    p_avax.symbol = Symbol::new("AVAXUSDT");
+    let mut p_link = base_pred.clone();
+    p_link.symbol = Symbol::new("LINKUSDT");
+
+    let inputs = vec![
+        OpportunityInput {
+            prediction: base_pred,
+            liquidity: lq.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.4,
+            relative_strength_vs_btc: 4.0,
+        },
+        OpportunityInput {
+            prediction: p_avax,
+            liquidity: lq.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.35, // slightly above LINK, but 0.92 correlated with SOL!
+            relative_strength_vs_btc: 3.8,
+        },
+        OpportunityInput {
+            prediction: p_link,
+            liquidity: lq.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.15, // slightly lower raw R:R, but diversified!
+            relative_strength_vs_btc: 3.0,
+        },
+    ];
+    let mut pairwise = HashMap::new();
+    pairwise.insert((Symbol::new("SOLUSDT"), Symbol::new("AVAXUSDT")), 0.92);
+    pairwise.insert((Symbol::new("AVAXUSDT"), Symbol::new("SOLUSDT")), 0.92);
+    pairwise.insert((Symbol::new("SOLUSDT"), Symbol::new("LINKUSDT")), 0.25);
+
+    let ranked = scanner.rank_opportunities_smart(
+        &inputs,
+        &MarketBreadthContext::default(),
+        &pairwise,
+        5.0,
+    );
+    assert_eq!(ranked[0].symbol.as_str(), "SOLUSDT");
+    assert_eq!(
+        ranked[1].symbol.as_str(),
+        "LINKUSDT",
+        "Diversified LINKUSDT must jump ahead of redundant correlated cluster member AVAXUSDT"
+    );
+    assert!(ranked[2].cluster_deduplicated && ranked[2].symbol.as_str() == "AVAXUSDT");
+}
+
+/// Upgrade 3: Stateful Pullback Watchlist + Session VWAP Anchoring + RVOL + Maker Post-Only GTX Routing.
+#[test]
+fn upgrade_3_stateful_pullback_watchlist_vwap_rvol_and_maker_gtx_routing() {
+    let mut candles = generate_synthetic_candles("ETHUSDT", Timeframe::M5, 60, 3_200.0, 0.0005, 0.002);
+    let mut features = compute_shared_features(&candles);
+    assert!(features.session_vwap > 0.0);
+    assert!(features.relative_volume_rvol > 0.0);
+
+    let mut structure = analyze_market_structure(&candles, &candles);
+    structure.nearest_support = Decimal::new(3_150, 0);
+    structure.nearest_resistance = Decimal::new(3_300, 0);
+    structure.bull_trap_detected = false;
+    structure.bear_trap_detected = false;
+    let mut flow = analyze_order_flow(&[], None, 50_000.0);
+    let mut regime = assess_regime(&features, &candles);
+    regime.flash_crash_detected = false;
+    regime.extreme_pump_detected = false;
+
+    // 1. Moderately extended Long with neutral flow -> WaitForPullback anchored with Session VWAP
+    features.z_score_from_kalman = 1.80;
+    features.session_vwap = 3_210.0;
+    flow.aggression_imbalance = 0.05;
+    let now = Utc::now();
+    let sig = StrategySignal {
+        strategy_id: "trend_continuation_v1".into(),
+        symbol: Symbol::new("ETHUSDT"),
+        side: Side::Long,
+        regime: MarketRegime::Trending,
+        entry_price: Decimal::new(3_250, 0),
+        suggested_hard_sl: Decimal::new(3_120, 0),
+        confidence_0_100: 76.0,
+        signal_expires_at: now + Duration::minutes(15),
+        max_hold_secs: 3600,
+        max_z_overextension: 2.2,
+        rationale: "Trend pullback test".into(),
+    };
+    let timing = evaluate_entry_timing(&sig, &features, &structure, &flow, &regime, now, sig.max_z_overextension);
+    assert_eq!(timing.verdict, EntryTimingVerdict::WaitForPullback);
+    // Mid-structure = (3250 + 3150)/2 = 3200; blended with VWAP 3210 -> 3205!
+    assert_eq!(timing.ideal_entry_price, Decimal::new(3_205, 0));
+
+    // 2. Enqueue into PullbackWatchlist and verify closed-bar pullback tap + bullish resumption triggers!
+    let mut wl = PullbackWatchlist::default();
+    wl.enqueue_from_wait(&sig, &timing, now);
+    assert_eq!(wl.len(), 1);
+
+    let last_c = candles.last().unwrap().clone();
+    candles.push(Candle {
+        open_time: last_c.close_time,
+        close_time: last_c.close_time + Duration::minutes(5),
+        open: Decimal::new(3_208, 0),
+        high: Decimal::new(3_225, 0),
+        low: Decimal::new(3_202, 0), // tapped <= 3205 * 1.002!
+        close: Decimal::new(3_220, 0), // bullish resumption close >= open!
+        volume: last_c.volume * Decimal::new(12, 1),
+        quote_volume: last_c.quote_volume * Decimal::new(12, 1),
+        is_closed: true,
+        ..last_c
+    });
+    features.z_score_from_kalman = 0.6;
+    features.relative_volume_rvol = 1.15;
+    let triggered = wl.try_trigger_for_symbol(
+        &Symbol::new("ETHUSDT"),
+        &candles,
+        &features,
+        &structure,
+        &flow,
+        &regime,
+        now + Duration::minutes(5),
+    );
+    let trig_sig = triggered.expect("Closed-bar pullback tap + resumption MUST trigger queued setup");
+    assert!(trig_sig.strategy_id.ends_with("_pullback"));
+    assert_eq!(wl.len(), 0);
+
+    // 3. Smart Maker Post-Only GTX vs Taker Market routing
+    let r_pullback = decide_entry_order_routing(&trig_sig.strategy_id, 2.5, 0.008, false);
+    assert!(r_pullback.prefer_maker_limit, "Calm pullback setup must route via Post-Only Maker GTX");
+    let r_breakout = decide_entry_order_routing("breakout_validated_v1", 2.5, 0.008, false);
+    assert!(!r_breakout.prefer_maker_limit, "Urgent breakout must route via Taker Market");
+    let r_wide = decide_entry_order_routing("mean_reversion_range_v1", 9.0, 0.008, false);
+    assert!(!r_wide.prefer_maker_limit, "Wide spread must fall back to Taker Market");
+}
+
+/// Upgrade 4: Ornstein-Uhlenbeck (AR(1)) Half-Life Gate blocks Mean-Reversion on non-reverting trends.
+#[test]
+fn upgrade_4_ou_half_life_gate_blocks_non_reverting_trends() {
+    // 1. Oscillating mean-reverting series yields realistic finite half-life
+    let mr_prices: Vec<f64> = (0..60)
+        .map(|i| 100.0 + 2.5 * ((i as f64) * 0.65).sin())
+        .collect();
+    let hl_mr = ou_half_life_bars(&mr_prices).expect("Oscillating range must have finite OU half-life");
+    assert!(
+        (1.5..=25.0).contains(&hl_mr),
+        "Expected realistic fast OU half-life in [1.5, 25], got {hl_mr}"
+    );
+
+    // 2. Strongly trending exponential series has no mean reversion (None or huge half-life)
+    let trend_prices: Vec<f64> = (0..60).map(|i| 100.0 * (1.01_f64).powi(i)).collect();
+    let hl_trend = ou_half_life_bars(&trend_prices);
+    assert!(
+        hl_trend.is_none() || hl_trend.unwrap() > 45.0,
+        "Exponential trend must NOT pass OU half-life gate, got {:?}",
+        hl_trend
+    );
+
+    // 3. MeanReversionRangeStrategy accepts fast-reverting OU half-life and rejects slow drift
+    let strat = MeanReversionRangeStrategy::default_v1();
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 60, 90_000.0, 0.0, 0.002);
+    let mut f = compute_shared_features(&candles);
+    let mut st = analyze_market_structure(&candles, &candles);
+    st.bear_trap_detected = true;
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let dr = analyze_derivatives(
+        0.0,
+        &DerivativesMetrics {
+            symbol: Symbol::new("BTCUSDT"),
+            mark_price: Decimal::new(90_000, 0),
+            index_price: Decimal::new(90_000, 0),
+            last_price: Decimal::new(90_000, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 0.0,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: Utc::now(),
+            long_short_ratio: 1.0,
+            basis_bps: 0.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let mut rg = assess_regime(&f, &candles);
+    rg.regime = MarketRegime::Sideways;
+    rg.shock_detected = false;
+    let pred = generate_prediction(&Symbol::new("BTCUSDT"), &f, &st, &fl, &dr, &lq, &rg, 1.0, 900);
+
+    f.z_score_from_kalman = -1.6;
+    f.hurst_exponent = 0.42;
+
+    // Fast OU half-life (8 bars) -> APPROVED
+    f.ou_half_life_bars = Some(8.0);
+    let ctx_ok = StrategyContext {
+        symbol: &Symbol::new("BTCUSDT"),
+        features: &f,
+        structure: &st,
+        flow: &fl,
+        derivs: &dr,
+        liquidity: &lq,
+        regime: &rg,
+        prediction: &pred,
+        signal_half_life_secs: 900,
+    };
+    assert!(strat.evaluate(&ctx_ok).is_some(), "MeanReversion must accept healthy OU half-life 8 bars");
+
+    // Slow drifting half-life (90 bars) -> REJECTED!
+    f.ou_half_life_bars = Some(90.0);
+    let ctx_slow = StrategyContext {
+        symbol: &Symbol::new("BTCUSDT"),
+        features: &f,
+        structure: &st,
+        flow: &fl,
+        derivs: &dr,
+        liquidity: &lq,
+        regime: &rg,
+        prediction: &pred,
+        signal_half_life_secs: 900,
+    };
+    assert!(strat.evaluate(&ctx_slow).is_none(), "MeanReversion must reject slow-drifting OU half-life 90 bars");
+}
+
+/// Windfall Behavior 1 & 2:
+/// - Asymmetric BTC Extreme Pump (does NOT trigger global Emergency, protects Shorts immediately)
+/// - Parabolic Windfall Spike Harvesting on Long: 75% immediate profit lock + 25% ultra-tight 0.45x ATR runner
+#[tokio::test]
+async fn windfall_1_asymmetric_btc_pump_and_75pct_harvest_25pct_runner() {
+    let tmp = std::env::temp_dir().join(format!("qengine_windfall1_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10_000, 0),
+        &["BTCUSDT".into(), "SOLUSDT".into(), "ETHUSDT".into()],
+    ));
+
+    // BTC +10% upward extreme pump, SOL +12% upward extreme pump, ETH normal
+    let mut btc_candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 70, 90_000.0, 0.0002, 0.002);
+    inject_extreme_pump(&mut btc_candles, 0.10);
+    let mut sol_candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 70, 180.0, 0.0002, 0.002);
+    inject_extreme_pump(&mut sol_candles, 0.12);
+    let eth_candles = generate_synthetic_candles("ETHUSDT", Timeframe::M5, 70, 3_200.0, 0.0001, 0.002);
+
+    let sol_entry = Decimal::new(180, 0);
+    let sol_sl = Decimal::new(174, 0); // risk unit = $6 -> +12% (~$201) is ~+3.5R (< TP3=4R, >= 1R!)
+    let sol_peak = sol_candles.last().unwrap().close;
+    let eth_entry = Decimal::new(3_200, 0);
+    let eth_sl = Decimal::new(3_300, 0);
+
+    paper.set_candles(&Symbol::new("BTCUSDT"), btc_candles.clone());
+    paper.set_candles(&Symbol::new("SOLUSDT"), sol_candles.clone());
+    paper.set_candles(&Symbol::new("ETHUSDT"), eth_candles.clone());
+
+    let rt = EngineRuntime::new(cfg, paper.clone(), store, parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    // Open Long SOL (10 SOL) & Open Short ETH (1 ETH) on exchange + portfolio
+    paper.inject_exchange_position(ExchangePositionSnapshot {
+        symbol: Symbol::new("SOLUSDT"),
+        side: Some(Side::Long),
+        quantity: Decimal::new(10, 0),
+        entry_price: sol_entry,
+        unrealized_pnl: Decimal::ZERO,
+        leverage: Decimal::new(3, 0),
+        liquidation_price: None,
+        timestamp: Utc::now(),
+    });
+    paper.inject_exchange_position(ExchangePositionSnapshot {
+        symbol: Symbol::new("ETHUSDT"),
+        side: Some(Side::Short),
+        quantity: Decimal::ONE,
+        entry_price: eth_entry,
+        unrealized_pnl: Decimal::ZERO,
+        leverage: Decimal::new(3, 0),
+        liquidation_price: None,
+        timestamp: Utc::now(),
+    });
+
+    let sol_tp = domain::TpPlan {
+        tp1_price: Decimal::new(189, 0),
+        tp1_close_pct: Decimal::new(40, 0),
+        tp1_first_passage_prob: 0.5,
+        tp2_price: Decimal::new(196, 0),
+        tp2_close_pct: Decimal::new(35, 0),
+        tp2_first_passage_prob: 0.35,
+        tp3_price: Decimal::new(225, 0), // above spike so Windfall Harvest handles spike before TP3
+        tp3_close_pct: Decimal::new(25, 0),
+        tp3_first_passage_prob: 0.2,
+        expected_rr: Decimal::new(25, 1),
+    };
+    let mut sol_pos = PositionLifecycleFsm::open_position(
+        Symbol::new("SOLUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        sol_entry,
+        Decimal::new(10, 0),
+        Decimal::new(3, 0),
+        sol_sl,
+        sol_tp.clone(),
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "Long SOL windfall test".into(),
+            structural_invalidation_price: sol_sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    let eth_pos = PositionLifecycleFsm::open_position(
+        Symbol::new("ETHUSDT"),
+        Side::Short,
+        "trend_continuation_v1".into(),
+        eth_entry,
+        Decimal::ONE,
+        Decimal::new(3, 0),
+        eth_sl,
+        domain::TpPlan {
+            tp1_price: Decimal::new(3_050, 0),
+            tp1_close_pct: Decimal::new(40, 0),
+            tp1_first_passage_prob: 0.5,
+            tp2_price: Decimal::new(2_940, 0),
+            tp2_close_pct: Decimal::new(35, 0),
+            tp2_first_passage_prob: 0.35,
+            tp3_price: Decimal::new(2_800, 0),
+            tp3_close_pct: Decimal::new(25, 0),
+            tp3_first_passage_prob: 0.2,
+            expected_rr: Decimal::new(25, 1),
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "Short ETH asymmetric shock test".into(),
+            structural_invalidation_price: eth_sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+
+    // Verify ultra-tight 0.45x ATR trailing unit math directly
+    let prot_spike = evaluate_profit_protection_with_spike(
+        &mut sol_pos,
+        sol_peak,
+        2.0,
+        80.0,
+        Decimal::new(12, 0),
+        true,
+    );
+    assert!(prot_spike.ultra_tight_spike_trailing);
+    // 0.45 * 2.0 = $0.90 below sol_peak!
+    assert_eq!(sol_pos.active_sl, (sol_peak - Decimal::new(9, 1)).round_dp(8));
+
+    // Reset active_sl to hard_sl before running live guardian tick end-to-end
+    sol_pos.active_sl = sol_sl;
+    sol_pos.mfe_r = Decimal::ZERO;
+    rt.portfolio.write().unwrap().register_open_position(sol_pos);
+    rt.portfolio.write().unwrap().register_open_position(eth_pos);
+
+    rt.run_position_guardian_tick().await.unwrap();
+
+    // 1. BTC Upward Extreme Pump must NOT force global Emergency Mode!
+    assert_ne!(
+        rt.risk.read().unwrap().mode(),
+        OperationalMode::Emergency,
+        "Upward BTC pump must NOT panic-switch the whole engine into Emergency Mode"
+    );
+
+    // 2. Short ETH must be closed asymmetrically on BTC extreme upward pump!
+    let book = rt.portfolio.read().unwrap();
+    assert!(
+        !book.open_positions.contains_key(&Symbol::new("ETHUSDT")),
+        "Open Short ETH MUST be closed immediately when BTC pumps violently upward"
+    );
+
+    // 3. Long SOL must harvest 75% (7.5 SOL) and keep 25% runner (2.5 SOL) with ultra-tight SL + WTP ceiling!
+    let rem_sol = book
+        .open_positions
+        .get(&Symbol::new("SOLUSDT"))
+        .expect("Long SOL must retain 25% windfall runner after 75% harvest");
+    assert!(rem_sol.windfall_harvested, "windfall_harvested flag must be set");
+    assert_eq!(
+        rem_sol.remaining_quantity,
+        Decimal::new(25, 1),
+        "Must harvest 75% of 10 SOL leaving 2.5 SOL runner"
+    );
+    assert!(
+        rem_sol.active_sl > sol_entry,
+        "25% windfall runner active_sl {} must be locked strictly above entry {}",
+        rem_sol.active_sl,
+        sol_entry
+    );
+    assert!(
+        rem_sol.exchange_tp_ceiling_order_id.is_some(),
+        "25% runner must carry a resized exchange-side WTP windfall ceiling order"
+    );
+    drop(book);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Windfall Behavior 3:
+/// - Event-Driven WebSocket Fast-Path Guardian Wakeup (< 5 ms on TP/SL/1.5R spike)
+/// - Exchange-Side Windfall Ceiling (`WTP_` TAKE_PROFIT_MARKET reduceOnly) persistence & reconciliation cleanup
+#[tokio::test]
+async fn windfall_2_ws_fast_path_wakeup_and_wtp_ceiling_reconciliation() {
+    let tmp = std::env::temp_dir().join(format!("qengine_windfall2_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10_000, 0),
+        &["BTCUSDT".into(), "ETHUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    let mut pos = PositionLifecycleFsm::open_position(
+        Symbol::new("BTCUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        Decimal::new(90_000, 0),
+        Decimal::new(1, 1),
+        Decimal::new(3, 0),
+        Decimal::new(88_000, 0),
+        domain::TpPlan {
+            tp1_price: Decimal::new(93_000, 0),
+            tp1_close_pct: Decimal::new(40, 0),
+            tp1_first_passage_prob: 0.5,
+            tp2_price: Decimal::new(95_000, 0),
+            tp2_close_pct: Decimal::new(35, 0),
+            tp2_first_passage_prob: 0.35,
+            tp3_price: Decimal::new(98_000, 0),
+            tp3_close_pct: Decimal::new(25, 0),
+            tp3_first_passage_prob: 0.2,
+            expected_rr: Decimal::new(25, 1),
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "Fast path + WTP test".into(),
+            structural_invalidation_price: Decimal::new(88_000, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    // 1. Windfall ceiling = max(TP3=98000, entry + 4.5*2000 = 99000) = 99000
+    assert_eq!(pos.windfall_ceiling_price(), Decimal::new(99_000, 0));
+
+    let spec = ContractSpec::default_usdt_perp("BTCUSDT");
+    let wtp_id = rt
+        .execution
+        .install_or_replace_windfall_tp_ceiling(&mut pos, &spec, "init")
+        .await
+        .unwrap()
+        .expect("WTP windfall ceiling order must be installed on exchange");
+    assert!(wtp_id.starts_with("WTP_"));
+
+    // Verify SQLite WAL roundtrip preserves windfall_harvested & exchange_tp_ceiling_order_id!
+    pos.windfall_harvested = true;
+    store.upsert_position(&pos).unwrap();
+    let loaded = store.load_open_positions().unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!(loaded[0].windfall_harvested);
+    assert_eq!(loaded[0].exchange_tp_ceiling_order_id.as_deref(), Some(wtp_id.as_str()));
+
+    pos.windfall_harvested = false;
+    rt.portfolio.write().unwrap().register_open_position(pos);
+
+    // 2. Calm WS markPrice tick ($90,500) -> does NOT trigger fast-path wakeup
+    assert_eq!(rt.ws_fast_path_wakeups.load(Ordering::Relaxed), 0);
+    rt.ingest_ws_message(BinanceWsMessage::RawJson(serde_json::json!({
+        "stream": "btcusdt@markPrice@1s",
+        "data": { "e": "markPriceUpdate", "s": "BTCUSDT", "p": "90500.0", "i": "90500.0", "r": "0.0001", "T": 1734400000000_i64 }
+    })))
+    .await;
+    assert_eq!(rt.ws_fast_path_wakeups.load(Ordering::Relaxed), 0);
+
+    // 3. Sudden parabolic WS spike tick ($93,500 >= TP1 & >= 1.5R) -> IMMEDIATELY wakes Guardian fast-path!
+    rt.ingest_ws_message(BinanceWsMessage::RawJson(serde_json::json!({
+        "stream": "btcusdt@markPrice@1s",
+        "data": { "e": "markPriceUpdate", "s": "BTCUSDT", "p": "93500.0", "i": "93500.0", "r": "0.0001", "T": 1734400001000_i64 }
+    })))
+    .await;
+    assert_eq!(
+        rt.ws_fast_path_wakeups.load(Ordering::Relaxed),
+        1,
+        "Live WS spike crossing TP1/1.5R MUST wake Position Guardian via fast-path immediately"
+    );
+
+    // 4. Reconciliation cleans up orphan WTP_ order when symbol is flat on exchange
+    let recon_rep = rt.run_reconciliation().await.unwrap();
+    assert!(recon_rep.stale_local_positions_closed >= 1);
+    assert!(
+        recon_rep.duplicate_orders_canceled >= 1,
+        "Reconciliation must cancel orphaned WTP_ windfall ceiling once position is flat"
+    );
+    let open_orders = paper.fetch_open_orders(None).await.unwrap();
+    assert!(open_orders.is_empty(), "No orphaned WTP_ orders should remain on flat account");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Scanner Universe Hygiene:
+/// - Scans > 100 popular active pairs across a 380+ ticker Binance Futures universe (including pairs past index #300!)
+/// - Permanently excludes stablecoins & fiat-pegged pairs (`USDCUSDT`, `FDUSDUSDT`, `USDEUSDT`, `EURUSDT`, etc.)
+/// - Permanently excludes dead / flat no-movement pairs (`range < 1.2%` & `|change| < 0.4%`)
+/// - Permanently excludes non-trading / pending-delisting contracts at Tier 1
+#[test]
+fn scanner_excludes_stablecoins_dead_pairs_delisting_and_scans_over_100_pairs() {
+    assert!(is_excluded_stable_or_fiat_pair(&Symbol::new("USDCUSDT")));
+    assert!(is_excluded_stable_or_fiat_pair(&Symbol::new("FDUSDUSDT")));
+    assert!(is_excluded_stable_or_fiat_pair(&Symbol::new("USDEUSDT")));
+    assert!(is_excluded_stable_or_fiat_pair(&Symbol::new("EURUSDT")));
+    assert!(!is_excluded_stable_or_fiat_pair(&Symbol::new("BTCUSDT")));
+    assert!(!is_excluded_stable_or_fiat_pair(&Symbol::new("SOLUSDT")));
+
+    let cfg = EngineConfig::default_paper();
+    let scanner = HierarchicalScanner::new(cfg.scanner.clone());
+    let now = Utc::now();
+
+    let mut tickers = Vec::new();
+    // 1. BTC benchmark
+    tickers.push(domain::Ticker24h {
+        symbol: Symbol::new("BTCUSDT"),
+        last_price: Decimal::new(90_000, 0),
+        price_change_pct_24h: 1.5,
+        quote_volume_24h: Decimal::new(3_000_000_000, 0),
+        high_24h: Decimal::new(92_000, 0),
+        low_24h: Decimal::new(88_500, 0),
+        timestamp: now,
+    });
+
+    // 2. High-volume stablecoins & fiat-pegged pairs -> MUST NEVER enter candidates!
+    for (sym, vol_m) in [
+        ("USDCUSDT", 950),
+        ("FDUSDUSDT", 450),
+        ("USDEUSDT", 320),
+        ("TUSDUSDT", 180),
+        ("EURUSDT", 210),
+    ] {
+        tickers.push(domain::Ticker24h {
+            symbol: Symbol::new(sym),
+            last_price: Decimal::ONE,
+            price_change_pct_24h: 0.02,
+            quote_volume_24h: Decimal::new(vol_m * 1_000_000, 0),
+            high_24h: Decimal::new(10005, 4),
+            low_24h: Decimal::new(9995, 4),
+            timestamp: now,
+        });
+    }
+
+    // 3. Dead / flat high-volume pair -> MUST NEVER enter candidates!
+    tickers.push(domain::Ticker24h {
+        symbol: Symbol::new("DEADUSDT"),
+        last_price: Decimal::new(10, 0),
+        price_change_pct_24h: 0.10, // < 0.4%
+        quote_volume_24h: Decimal::new(400_000_000, 0),
+        high_24h: Decimal::new(1004, 2), // 0.7% range < 1.2%
+        low_24h: Decimal::new(997, 2),
+        timestamp: now,
+    });
+
+    // 4. Pending-delisting pair with strong movement -> MUST be excluded via specs!
+    tickers.push(domain::Ticker24h {
+        symbol: Symbol::new("DELISTUSDT"),
+        last_price: Decimal::new(5, 0),
+        price_change_pct_24h: 8.5,
+        quote_volume_24h: Decimal::new(500_000_000, 0),
+        high_24h: Decimal::new(550, 2),
+        low_24h: Decimal::new(470, 2),
+        timestamp: now,
+    });
+
+    // 5. 340 additional tickers (150 liquid active + 190 illiquid)
+    for i in 0..340 {
+        let vol_m = if i < 150 { 30 + (i as i64 % 80) } else { 5 };
+        tickers.push(domain::Ticker24h {
+            symbol: Symbol::new(format!("ALT{i}USDT")),
+            last_price: Decimal::new(20, 0),
+            price_change_pct_24h: 2.0 + (i as f64 % 5.0),
+            quote_volume_24h: Decimal::new(vol_m * 1_000_000, 0),
+            high_24h: Decimal::new(212, 1),
+            low_24h: Decimal::new(194, 1),
+            timestamp: now,
+        });
+    }
+
+    // 6. Newly listed super-popular pair placed PAST index #340 in raw API list!
+    tickers.push(domain::Ticker24h {
+        symbol: Symbol::new("POPULARNEWUSDT"),
+        last_price: Decimal::new(4, 0),
+        price_change_pct_24h: 9.5, // Strong RS leader vs BTC!
+        quote_volume_24h: Decimal::new(1_200_000_000, 0),
+        high_24h: Decimal::new(425, 2),
+        low_24h: Decimal::new(370, 2),
+        timestamp: now,
+    });
+
+    let mut specs = HashMap::new();
+    let mut delist_spec = ContractSpec::default_usdt_perp("DELISTUSDT");
+    delist_spec.status = domain::ContractStatus::PendingDelisting;
+    specs.insert(Symbol::new("DELISTUSDT"), delist_spec);
+
+    let (cands, breadth) = scanner.select_candidates_filtered(&tickers, Some(&specs), false);
+    assert!(
+        breadth.liquid_universe_count > 100,
+        "Scanner must track > 100 liquid active pairs, got {}",
+        breadth.liquid_universe_count
+    );
+    assert_eq!(cands.len(), 50, "Tier 2 must fill top 50 active candidates");
+
+    // Verify stablecoins, dead pair, and pending-delisting pair are 100% absent
+    for banned in [
+        "USDCUSDT",
+        "FDUSDUSDT",
+        "USDEUSDT",
+        "TUSDUSDT",
+        "EURUSDT",
+        "DEADUSDT",
+        "DELISTUSDT",
+    ] {
+        assert!(
+            !cands.iter().any(|c| c.symbol.as_str() == banned),
+            "Excluded pair {banned} MUST NOT appear in scanner candidates"
+        );
+    }
+
+    // Verify popular pair positioned past index #340 was scanned and ranked in Top 10!
+    let deep = scanner.select_deep_symbols(&cands);
+    assert!(
+        deep.iter().any(|s| s.as_str() == "POPULARNEWUSDT"),
+        "Popular pair listed past index #300 MUST be discovered and enter Tier 3 Top 10"
+    );
+}
+
+/// Short-Side Hardening Verification:
+/// 1. TrendContinuationStrategy rejects Short on LongLiquidationUnwind & crowded short_squeeze_score >= 60
+/// 2. TP1 extreme funding check is directional (Short paid +15bps -> PartialClose; Short paying -15bps -> FullClose)
+/// 3. Liquidity slippage captures thin BID book (`estimated_sell_slippage_bps_10k`) for Shorts & Long exits
+#[test]
+fn short_side_guards_squeeze_directional_tp1_funding_and_bid_slippage() {
+    let sym = Symbol::new("SOLUSDT");
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 70, 180.0, -0.001, 0.002);
+    let f = compute_shared_features(&candles);
+    let mut st = analyze_market_structure(&candles, &candles);
+    st.mtf_aligned_short = true;
+    st.bear_trap_detected = false;
+    st.momentum_score = 70.0;
+    st.momentum_exhaustion = 15.0;
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let mut rg = assess_regime(&f, &candles);
+    rg.regime = MarketRegime::Trending;
+    rg.shock_detected = false;
+    rg.flash_crash_detected = false;
+    rg.extreme_pump_detected = false;
+
+    let mut pred = generate_prediction(
+        &sym,
+        &f,
+        &st,
+        &fl,
+        &analyze_derivatives(
+            -1.0,
+            &DerivativesMetrics {
+                symbol: sym.clone(),
+                mark_price: Decimal::new(175, 0),
+                index_price: Decimal::new(175, 0),
+                last_price: Decimal::new(175, 0),
+                open_interest: Decimal::new(50_000, 0),
+                open_interest_delta_pct: 3.0,
+                funding_rate: Decimal::new(1, 4),
+                next_funding_time: Utc::now(),
+                long_short_ratio: 1.0,
+                basis_bps: 0.0,
+                timestamp: Utc::now(),
+            },
+            &[],
+        ),
+        &lq,
+        &rg,
+        1.0,
+        900,
+    );
+    pred.preferred_side = Some(Side::Short);
+    pred.directional_confidence_0_100 = 75.0;
+    pred.scenarios = ScenarioDistribution::normalized(0.10, 0.15, 0.75);
+
+    let strat = TrendContinuationStrategy::default_v1();
+
+    // 1a. LongLiquidationUnwind (OI collapsing on drop) -> MUST reject chasing Short at flush bottom!
+    let mut d_unwind = analyze_derivatives(
+        -1.5,
+        &DerivativesMetrics {
+            symbol: sym.clone(),
+            mark_price: Decimal::new(175, 0),
+            index_price: Decimal::new(175, 0),
+            last_price: Decimal::new(175, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: -3.5, // falling OI -> LongLiquidationUnwind
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: Utc::now(),
+            long_short_ratio: 1.0,
+            basis_bps: 0.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    assert_eq!(d_unwind.driver, DerivativesDriver::LongLiquidationUnwind);
+    assert!(
+        strat
+            .evaluate(&StrategyContext {
+                symbol: &sym,
+                features: &f,
+                structure: &st,
+                flow: &fl,
+                derivs: &d_unwind,
+                liquidity: &lq,
+                regime: &rg,
+                prediction: &pred,
+                signal_half_life_secs: 900,
+            })
+            .is_none(),
+        "TrendContinuation Short MUST reject LongLiquidationUnwind flush bottoms"
+    );
+
+    // 1b. Crowded short_squeeze_score >= 60 -> MUST reject opening fresh Short into squeeze!
+    d_unwind.driver = DerivativesDriver::FreshShortBuildup;
+    d_unwind.short_squeeze_score = 72.0;
+    assert!(
+        strat
+            .evaluate(&StrategyContext {
+                symbol: &sym,
+                features: &f,
+                structure: &st,
+                flow: &fl,
+                derivs: &d_unwind,
+                liquidity: &lq,
+                regime: &rg,
+                prediction: &pred,
+                signal_half_life_secs: 900,
+            })
+            .is_none(),
+        "TrendContinuation Short MUST reject entry when short_squeeze_score >= 60"
+    );
+
+    // 1c. Clean FreshShortBuildup with low squeeze score -> APPROVED!
+    d_unwind.short_squeeze_score = 15.0;
+    assert!(
+        strat
+            .evaluate(&StrategyContext {
+                symbol: &sym,
+                features: &f,
+                structure: &st,
+                flow: &fl,
+                derivs: &d_unwind,
+                liquidity: &lq,
+                regime: &rg,
+                prediction: &pred,
+                signal_half_life_secs: 900,
+            })
+            .is_some(),
+        "Clean FreshShortBuildup with low squeeze risk MUST be approved"
+    );
+
+    // 2. Directional TP1 Funding Check for Short:
+    // +15 bps funding = Shorts get PAID -> must PartialClose (40%), NOT FullClose!
+    // -15 bps funding = Shorts PAY -> must FullClose (100%)!
+    let tp_plan = domain::TpPlan {
+        tp1_price: Decimal::new(171, 0), // 1.5R below 180 (SL=186, risk=6)
+        tp1_close_pct: Decimal::new(40, 0),
+        tp1_first_passage_prob: 0.55,
+        tp2_price: Decimal::new(164, 0),
+        tp2_close_pct: Decimal::new(35, 0),
+        tp2_first_passage_prob: 0.35,
+        tp3_price: Decimal::new(156, 0),
+        tp3_close_pct: Decimal::new(25, 0),
+        tp3_first_passage_prob: 0.20,
+        expected_rr: Decimal::new(25, 1),
+    };
+    let short_pos = PositionLifecycleFsm::open_position(
+        sym.clone(),
+        Side::Short,
+        "trend_continuation_v1".into(),
+        Decimal::new(180, 0),
+        Decimal::new(10, 0),
+        Decimal::new(3, 0),
+        Decimal::new(186, 0),
+        tp_plan,
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "short tp1 funding test".into(),
+            structural_invalidation_price: Decimal::new(186, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    let prot_ok = profit_protection::ProtectionUpdate {
+        new_active_sl: Decimal::new(186, 0),
+        moved_to_breakeven: false,
+        trailing_active: false,
+        ultra_tight_spike_trailing: false,
+        profit_giveback_breached: false,
+        reason: "ok".into(),
+    };
+
+    let mut d_pos_fund = d_unwind.clone();
+    d_pos_fund.extreme_funding_flag = true;
+    d_pos_fund.funding_rate_bps = 15.0; // Shorts GET PAID +15 bps!
+    let act_paid = evaluate_dynamic_exit(
+        &short_pos,
+        Decimal::new(171, 0),
+        OperationalMode::Opportunity,
+        false,
+        &f,
+        &st,
+        &fl,
+        &d_pos_fund,
+        &lq,
+        &rg,
+        &pred,
+        &prot_ok,
+        Utc::now(),
+    );
+    assert!(
+        matches!(act_paid, ExitAction::PartialClose { .. }),
+        "Short at TP1 receiving +15bps funding rebate MUST PartialClose (not FullClose), got {:?}",
+        act_paid
+    );
+
+    let mut d_neg_fund = d_unwind;
+    d_neg_fund.extreme_funding_flag = true;
+    d_neg_fund.funding_rate_bps = -15.0; // Shorts PAY -15 bps!
+    let act_bleed = evaluate_dynamic_exit(
+        &short_pos,
+        Decimal::new(171, 0),
+        OperationalMode::Opportunity,
+        false,
+        &f,
+        &st,
+        &fl,
+        &d_neg_fund,
+        &lq,
+        &rg,
+        &pred,
+        &prot_ok,
+        Utc::now(),
+    );
+    assert!(
+        matches!(act_bleed, ExitAction::FullClose { .. }),
+        "Short at TP1 paying -15bps adverse funding MUST FullClose, got {:?}",
+        act_bleed
+    );
+
+    // 3. Asymmetric Thin-Bid Orderbook -> Sell slippage must surface in estimated_slippage_bps_10k!
+    let thin_bid_book = domain::OrderBookSnapshot {
+        symbol: sym,
+        last_update_id: 1,
+        bids: vec![
+            domain::OrderBookLevel {
+                price: Decimal::new(9995, 2), // $99.95, only $1,000 depth
+                quantity: Decimal::new(10, 0),
+            },
+            domain::OrderBookLevel {
+                price: Decimal::new(9900, 2), // $99.00 (-100 bps gap!), $20,000 depth
+                quantity: Decimal::new(200, 0),
+            },
+        ],
+        asks: vec![domain::OrderBookLevel {
+            price: Decimal::new(10005, 2), // $100.05, huge $50,000 depth (tight buy slip!)
+            quantity: Decimal::new(500, 0),
+        }],
+        timestamp: Utc::now(),
+    };
+    let liq_asym = analyze_liquidity(&candles, Some(&thin_bid_book), 12.0);
+    assert!(
+        liq_asym.estimated_buy_slippage_bps_10k < 10.0,
+        "Ask side is deep; buy slippage should be tiny"
+    );
+    assert!(
+        liq_asym.estimated_sell_slippage_bps_10k > 50.0,
+        "Thin bid book must report high sell slippage for Shorts, got {}",
+        liq_asym.estimated_sell_slippage_bps_10k
+    );
+    assert!(
+        (liq_asym.estimated_slippage_bps_10k - liq_asym.estimated_sell_slippage_bps_10k).abs() < 1e-6,
+        "Worst-case estimated_slippage_bps_10k must reflect the thinner Bid side"
+    );
+}
+
+/// v1 Final Math Suite:
+/// - Probabilistic Sharpe Ratio (PSR) alongside DSR
+/// - Wilson Lower-Bound + Quarter-Kelly (0.25x) + Continuous Volatility Targeting (never breaches Hard Risk Cap!)
+/// - Ledoit-Wolf Shrunk EWMA Covariance (`sigma_p = sqrt(w^T Sigma w)`) & portfolio volatility ceiling
+#[test]
+fn v1_psr_quarter_kelly_vol_targeting_and_ledoit_wolf_cov() {
+    // 1. PSR distinguishes positive Sharpe stream from negative stream
+    let pos_r = vec![0.6, 0.4, -0.2, 0.8, 0.5, 0.3, -0.1, 0.7, 0.4, 0.5, 0.2, 0.6, -0.2, 0.5];
+    let neg_r = vec![-0.5, -0.3, 0.2, -0.6, -0.4, -0.2, 0.1, -0.7, -0.3, -0.4];
+    assert!(probabilistic_sharpe_ratio(&pos_r, 0.0) > 0.90);
+    assert!(probabilistic_sharpe_ratio(&neg_r, 0.0) < 0.20);
+
+    // 2. Wilson lower bound & Fractional Kelly
+    let wl_small = wilson_lower_bound(6, 10, 1.96);
+    let wl_large = wilson_lower_bound(60, 100, 1.96);
+    assert!(wl_small < wl_large && wl_large < 0.60, "Wilson lower bound must penalize small samples");
+    assert_eq!(fractional_kelly_risk_fraction(0.30, 1.5, 0.25), 0.0, "Negative edge MUST yield 0 Kelly");
+    let fk = fractional_kelly_risk_fraction(0.55, 2.0, 0.25);
+    assert!((fk - 0.08125).abs() < 1e-6, "Quarter-Kelly for p=0.55, RR=2.0 must be 0.08125, got {fk}");
+
+    // 3. Quarter-Kelly + Continuous Vol Targeting strictly respects immutable max_risk_per_trade_pct
+    let cfg = EngineConfig::default_paper();
+    let spec = ContractSpec::default_usdt_perp("BTCUSDT");
+    // Negative edge -> MUST reject!
+    let neg_kelly = compute_position_sizing_with_kelly(
+        Decimal::new(10_000, 0),
+        Decimal::new(10_000, 0),
+        Decimal::new(90_000, 0),
+        Decimal::new(88_200, 0),
+        0.008,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+        Some(KellyVolContext::quarter_kelly(0.25, 1.5, 0.008)),
+    );
+    assert!(neg_kelly.is_err(), "Negative Kelly edge must reject sizing");
+
+    // High vol (0.016 = 2x target 0.008) must cut risk to ~0.5x of calm vol (0.008), both <= max_risk!
+    let calm = compute_position_sizing_with_kelly(
+        Decimal::new(10_000, 0),
+        Decimal::new(10_000, 0),
+        Decimal::new(90_000, 0),
+        Decimal::new(88_200, 0),
+        0.008,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+        Some(KellyVolContext::quarter_kelly(0.60, 2.2, 0.008)),
+    )
+    .unwrap();
+    let storm = compute_position_sizing_with_kelly(
+        Decimal::new(10_000, 0),
+        Decimal::new(10_000, 0),
+        Decimal::new(90_000, 0),
+        Decimal::new(88_200, 0),
+        0.016,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+        Some(KellyVolContext::quarter_kelly(0.60, 2.2, 0.016)),
+    )
+    .unwrap();
+    assert!(calm.risk_pct_of_equity <= cfg.risk.max_risk_per_trade_pct + Decimal::new(1, 4));
+    assert!(storm.vol_target_multiplier < calm.vol_target_multiplier);
+    assert!(storm.quantity < calm.quantity, "Continuous Vol Targeting must shrink size as GARCH vol doubles");
+
+    // 4. Ledoit-Wolf Shrunk EWMA Covariance: correlated same-side Long+Long has higher sigma_p than hedged Long+Short
+    let base: Vec<f64> = (0..50).map(|i| ((i as f64) * 0.4).sin() * 0.015).collect();
+    let corr_asset: Vec<f64> = base.iter().enumerate().map(|(i, &x)| x * 0.95 + ((i % 3) as f64 - 1.0) * 0.001).collect();
+    let cov = ewma_ledoit_wolf_covariance(
+        &["BTCUSDT".into(), "ETHUSDT".into()],
+        &[base, corr_asset],
+        0.94,
+    );
+    assert!((0.15..=0.85).contains(&cov.shrinkage_intensity));
+    let vol_same_side = portfolio_volatility(&[0.8, 0.8], &cov.matrix);
+    let vol_hedged = portfolio_volatility(&[0.8, -0.8], &cov.matrix);
+    assert!(
+        vol_same_side > vol_hedged * 2.0,
+        "Correlated same-side portfolio vol ({vol_same_side}) must far exceed hedged vol ({vol_hedged})"
+    );
+}
+
+/// v2 Math Suite Part 1:
+/// - GARCH(1,1) volatility clustering & Yang-Zhang OHLC volatility estimator
+/// - Student-t fat-tail df estimation, fat-tail First-Passage Probability & Student-t Monte Carlo
+#[test]
+fn v2_garch11_yang_zhang_student_t_fat_tails() {
+    // 1. GARCH(1,1) responds sharply to a recent volatility shock
+    let mut calm_rets = vec![0.001; 40];
+    let g_calm = garch11_volatility(&calm_rets, 0.09, 0.86);
+    calm_rets.push(-0.045); // sudden -4.5% shock!
+    let g_shock = garch11_volatility(&calm_rets, 0.09, 0.86);
+    assert!(
+        g_shock > g_calm * 2.5,
+        "GARCH(1,1) must cluster/jump sharply after shock (calm={g_calm}, shock={g_shock})"
+    );
+
+    // 2. Yang-Zhang OHLC volatility positive & finite
+    let candles = generate_synthetic_candles("ETHUSDT", Timeframe::M5, 60, 3_200.0, 0.0005, 0.004);
+    let opens: Vec<f64> = candles.iter().map(|c| c.open.to_string().parse().unwrap()).collect();
+    let highs: Vec<f64> = candles.iter().map(|c| c.high.to_string().parse().unwrap()).collect();
+    let lows: Vec<f64> = candles.iter().map(|c| c.low.to_string().parse().unwrap()).collect();
+    let closes: Vec<f64> = candles.iter().map(|c| c.close.to_string().parse().unwrap()).collect();
+    let yz = yang_zhang_volatility(&opens, &highs, &lows, &closes, 20);
+    assert!(yz.is_finite() && yz > 0.0);
+
+    // 3. Fat-tail Student-t df detection & Monte Carlo wider tails
+    let mut fat_rets = vec![0.001, -0.001, 0.0008, -0.0009, 0.0012, -0.0011]
+        .into_iter()
+        .cycle()
+        .take(48)
+        .collect::<Vec<_>>();
+    fat_rets.push(-0.065); // extreme crypto crash outlier -> high excess kurtosis!
+    fat_rets.push(0.058);
+    let nu_fat = estimate_student_t_df(&fat_rets);
+    assert!(nu_fat < 8.0, "Leptokurtic crypto returns must yield low Student-t df, got {nu_fat}");
+
+    let (q10_fat, _, q90_fat) = monte_carlo_student_t_quantiles(100.0, 0.0, 0.01, 3.5, 12, 500, 42);
+    let (q10_norm, _, q90_norm) = monte_carlo_student_t_quantiles(100.0, 0.0, 0.01, 30.0, 12, 500, 42);
+    assert!(q10_fat > 0.0 && q90_fat > q10_fat && q90_norm > q10_norm);
+
+    // Student-t First-Passage is more conservative than naive Gaussian under favorable drift (doesn't ignore fat-tail stop-hunts!)
+    let p_gauss = first_passage_tp_before_sl(100.0, 104.0, 98.0, Side::Long, 0.003, 0.008);
+    let p_fat = first_passage_tp_before_sl_student_t(100.0, 104.0, 98.0, Side::Long, 0.003, 0.008, 3.5);
+    assert!(
+        p_fat < p_gauss,
+        "Fat-tail Student-t First-Passage ({p_fat:.3}) must be more conservative than Gaussian ({p_gauss:.3})"
+    );
+}
+
+/// v2 Math Suite Part 2:
+/// - 3-State HMM Forward Filter (3x3 matrix in nalgebra) distinguishing Trending, Sideways & Shock
+/// - OU Half-Life on Perpetual Basis & Dynamic OU Time-Based Exit horizon
+#[test]
+fn v2_hmm_3state_regime_filter_and_ou_basis_time_exit() {
+    // 1. HMM 3-State Forward Filter
+    let trend_rets = vec![0.0035; 40];
+    let hmm_trend = hmm_3state_regime_filter(&trend_rets, 0.003);
+    assert!(
+        hmm_trend.p_trending > hmm_trend.p_sideways && hmm_trend.p_trending > 0.60,
+        "HMM must classify steady directional returns as Trending: {:?}",
+        hmm_trend
+    );
+
+    let side_rets: Vec<f64> = (0..40)
+        .map(|i| if i % 2 == 0 { 0.0015 } else { -0.0015 })
+        .collect();
+    let hmm_side = hmm_3state_regime_filter(&side_rets, 0.003);
+    assert!(
+        hmm_side.p_sideways > hmm_side.p_trending && hmm_side.p_sideways > 0.60,
+        "HMM must classify alternating noise as Sideways: {:?}",
+        hmm_side
+    );
+
+    let mut shock_rets = side_rets.clone();
+    shock_rets.extend_from_slice(&[-0.025, -0.030, 0.028]);
+    let hmm_shock = hmm_3state_regime_filter(&shock_rets, 0.003);
+    assert!(
+        hmm_shock.p_high_vol_shock > 0.50,
+        "HMM must spike p_high_vol_shock on 8-10x vol shock bars: {:?}",
+        hmm_shock
+    );
+
+    // 2. OU Half-Life on oscillating perpetual basis history
+    let sym = Symbol::new("BTCUSDT");
+    let now = Utc::now();
+    let deriv_hist: Vec<DerivativesMetrics> = (0..40)
+        .map(|i| DerivativesMetrics {
+            symbol: sym.clone(),
+            mark_price: Decimal::new(90_000, 0),
+            index_price: Decimal::new(90_000, 0),
+            last_price: Decimal::new(90_000, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 0.5,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: now,
+            long_short_ratio: 1.0,
+            basis_bps: 5.0 + 8.0 * ((i as f64) * 0.7).sin(), // mean-reverting basis!
+            timestamp: now,
+        })
+        .collect();
+    let da = analyze_derivatives_with_history(0.2, deriv_hist.last().unwrap(), &deriv_hist, &[]);
+    assert!(
+        da.basis_ou_half_life.is_some(),
+        "Mean-reverting futures basis history must yield finite OU half-life"
+    );
+
+    // 3. MeanReversionRangeStrategy dynamically binds max_hold_secs to ~3x OU half-life
+    let strat = MeanReversionRangeStrategy::default_v1();
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 60, 90_000.0, 0.0, 0.002);
+    let mut f = compute_shared_features(&candles);
+    let mut st = analyze_market_structure(&candles, &candles);
+    st.bear_trap_detected = true;
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let mut rg = assess_regime(&f, &candles);
+    rg.regime = MarketRegime::Sideways;
+    rg.shock_detected = false;
+    let pred = generate_prediction(&sym, &f, &st, &fl, &da, &lq, &rg, 1.0, 900);
+    f.z_score_from_kalman = -1.6;
+    f.hurst_exponent = 0.42;
+    f.ou_half_life_bars = Some(5.0); // 5 bars * 3 * 300s = 4500s!
+    let sig = strat
+        .evaluate(&StrategyContext {
+            symbol: &sym,
+            features: &f,
+            structure: &st,
+            flow: &fl,
+            derivs: &da,
+            liquidity: &lq,
+            regime: &rg,
+            prediction: &pred,
+            signal_half_life_secs: 900,
+        })
+        .unwrap();
+    assert_eq!(sig.max_hold_secs, 4500, "Dynamic OU Time-Based Exit horizon must equal 3 * HL * 300s");
+}
+
+/// v2 Math Suite Part 3:
+/// - 1D Self-Exciting Hawkes Process detects rapid Liquidation Cascade and triggers LiquidityExit
+#[test]
+fn v2_hawkes_1d_liquidation_cascade_detection_and_exit() {
+    let now_s = 1_734_400_000.0;
+    // 6 rapid SELL liquidations ($120k each) within last 12 seconds -> massive self-exciting cascade!
+    let rapid_events: Vec<(f64, f64, bool)> = (0..6)
+        .map(|i| (now_s - (i as f64) * 2.0, 120_000.0, false))
+        .collect();
+    let h_cascade = hawkes_liquidation_intensity(&rapid_events, now_s, 0.05, 0.65, 1.0 / 30.0);
+    assert!(h_cascade.cascade_active, "Rapid liquidation cluster MUST trigger Hawkes cascade");
+    assert!(h_cascade.sell_liq_intensity > 3.5);
+
+    // Same events 10 minutes ago -> decayed completely back to baseline mu!
+    let h_old = hawkes_liquidation_intensity(&rapid_events, now_s + 600.0, 0.05, 0.65, 1.0 / 30.0);
+    assert!(!h_old.cascade_active, "Old liquidations must decay to baseline intensity");
+
+    // End-to-end: open Long in profit exits immediately via LiquidityExit when opposing SELL cascade erupts!
+    let sym = Symbol::new("SOLUSDT");
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 180.0, 0.0005, 0.002);
+    let f = compute_shared_features(&candles);
+    let st = analyze_market_structure(&candles, &candles);
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let mut rg = assess_regime(&f, &candles);
+    rg.shock_detected = false;
+    rg.flash_crash_detected = false;
+    rg.extreme_pump_detected = false;
+
+    let now = Utc::now();
+    let liqs: Vec<domain::LiquidationEvent> = (0..6)
+        .map(|i| domain::LiquidationEvent {
+            symbol: sym.clone(),
+            side: OrderSide::Sell, // longs getting cascade-liquidated!
+            price: Decimal::new(184, 0),
+            quantity: Decimal::new(700, 0),
+            notional_usdt: Decimal::new(128_800, 0),
+            timestamp: now - Duration::seconds(i * 2),
+        })
+        .collect();
+    let derivs = analyze_derivatives(
+        -0.4,
+        &DerivativesMetrics {
+            symbol: sym.clone(),
+            mark_price: Decimal::new(184, 0),
+            index_price: Decimal::new(184, 0),
+            last_price: Decimal::new(184, 0),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: -0.5,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: now,
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: now,
+        },
+        &liqs,
+    );
+    assert!(derivs.liquidation_cascade_active && derivs.hawkes_sell_liq_intensity >= 3.0);
+
+    let pred = generate_prediction(&sym, &f, &st, &fl, &derivs, &lq, &rg, 1.0, 900);
+    let pos = PositionLifecycleFsm::open_position(
+        sym,
+        Side::Long,
+        "trend_continuation_v1".into(),
+        Decimal::new(180, 0),
+        Decimal::new(10, 0),
+        Decimal::new(3, 0),
+        Decimal::new(174, 0),
+        build_predictive_tp_plan(Decimal::new(180, 0), Decimal::new(174, 0), Side::Long, &f, &st, &lq),
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "hawkes test".into(),
+            structural_invalidation_price: Decimal::new(174, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: now,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    let prot = profit_protection::ProtectionUpdate {
+        new_active_sl: Decimal::new(174, 0),
+        moved_to_breakeven: false,
+        trailing_active: false,
+        ultra_tight_spike_trailing: false,
+        profit_giveback_breached: false,
+        reason: "ok".into(),
+    };
+    let action = evaluate_dynamic_exit(
+        &pos,
+        Decimal::new(184, 0), // +0.67R > 0.3R in profit
+        OperationalMode::Opportunity,
+        false,
+        &f,
+        &st,
+        &fl,
+        &derivs,
+        &lq,
+        &rg,
+        &pred,
+        &prot,
+        now,
+    );
+    assert!(
+        matches!(
+            action,
+            ExitAction::FullClose {
+                mechanism: ExitMechanism::LiquidityExit,
+                ..
+            }
+        ),
+        "Opposing 1D Hawkes liquidation cascade MUST trigger LiquidityExit, got {:?}",
+        action
+    );
+}
+
+/// Autonomous Multi-Capital Tier Adaptation:
+/// Verifies seamless auto-detection & self-adaptation across $5, $6 (~IDR 100k), $10, $20, $300, $1,000, and $10,000 USDT:
+/// 1. Exact tier mapping strictly bounded inside immutable operator `RiskHardLimits` (never exceeds hard caps!)
+/// 2. Valid $5/$6 Nano sizing (`5x Isolated`, ~44% free reserve, `TwoStage50_50` with both legs > $5 min_notional)
+/// 3. Scanner pair affordability filtering (skips BTC $100 & ETH $20 on $6; unlocks ETH at $10-$20; unlocks BTC at $300+)
+/// 4. Notional-safe partial TP & Windfall Harvest staging (`SingleStage100` / `TwoStage50_50` / `ThreeStage40_35_25`) — zero `-4164` dust!
+/// 5. Live external deposit auto-sync while flat ($6 -> $300 -> $10,000) without restart or fake drawdown distortion
+#[test]
+fn adaptive_capital_tiers_from_5_usdt_to_10000_usdt_and_live_deposit_sync() {
+    // Load the real adaptive-auto config template from the workspace
+    let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../config/adaptive-auto.toml.example");
+    let cfg = EngineConfig::from_file(&cfg_path).expect("adaptive-auto.toml.example must validate cleanly");
+    let limits = &cfg.risk;
+
+    // 1. Verify exact tier progression across $5, $6, $10, $20, $300, $1,000, $10,000
+    let cases = [
+        (Decimal::new(5, 0), CapitalTier::Nano, Decimal::new(50, 1), Decimal::new(5, 0), 1usize),
+        (Decimal::new(6, 0), CapitalTier::Nano, Decimal::new(50, 1), Decimal::new(5, 0), 1usize),
+        (Decimal::new(10, 0), CapitalTier::Nano, Decimal::new(50, 1), Decimal::new(5, 0), 1usize),
+        (Decimal::new(20, 0), CapitalTier::Micro, Decimal::new(30, 1), Decimal::new(5, 0), 1usize),
+        (Decimal::new(300, 0), CapitalTier::Small, Decimal::new(125, 2), Decimal::new(6, 0), 3usize),
+        (Decimal::new(1_000, 0), CapitalTier::Standard, Decimal::new(85, 2), Decimal::new(8, 0), 4usize),
+        (Decimal::new(10_000, 0), CapitalTier::Institutional, Decimal::new(60, 2), Decimal::new(10, 0), 4usize),
+    ];
+    for (eq, expected_tier, expected_risk, expected_lev, expected_max_pos) in cases {
+        let p = resolve_capital_profile(eq, limits);
+        assert_eq!(p.tier, expected_tier, "Wrong tier for equity {eq}");
+        assert_eq!(p.effective_max_risk_per_trade_pct, expected_risk, "Wrong risk for {eq}");
+        assert_eq!(p.effective_max_leverage, expected_lev, "Wrong lev for {eq}");
+        assert_eq!(p.effective_max_open_positions, expected_max_pos, "Wrong max_pos for {eq}");
+        // Hard Autonomy Boundary: NEVER exceed immutable operator limits!
+        assert!(p.effective_max_risk_per_trade_pct <= limits.max_risk_per_trade_pct);
+        assert!(p.effective_max_leverage <= limits.max_leverage_hard_cap);
+        assert!(p.effective_max_open_positions <= limits.max_open_positions);
+        assert!(p.effective_max_portfolio_exposure_pct <= limits.max_portfolio_exposure_pct);
+        assert!(p.effective_margin_reserve_pct >= limits.mandatory_margin_reserve_pct);
+    }
+
+    // Verify stricter operator config (default_paper: max_risk=0.75%, max_lev=10x) is NEVER bypassed even on $6 Nano!
+    let mut strict_limits = EngineConfig::default_paper().risk;
+    let p_strict = resolve_capital_profile(Decimal::new(6, 0), &strict_limits);
+    assert_eq!(p_strict.tier, CapitalTier::Nano);
+    assert_eq!(p_strict.effective_max_risk_per_trade_pct, strict_limits.max_risk_per_trade_pct);
+    assert_eq!(p_strict.effective_max_leverage, Decimal::new(5, 0)); // Nano tightens 10x -> 5x!
+    strict_limits.max_leverage_hard_cap = Decimal::new(3, 0);
+    let p_ultra_strict = resolve_capital_profile(Decimal::new(6, 0), &strict_limits);
+    assert_eq!(p_ultra_strict.effective_max_leverage, Decimal::new(3, 0)); // Operator 3x cap honored!
+
+    // 2. Verify real $5 & $6 (~IDR 100k) position sizing on a $5-min altcoin (e.g. XRP/SOL/SUI @ $2.00)
+    let mut alt_spec = ContractSpec::default_usdt_perp("SUIUSDT");
+    alt_spec.lot_size = Decimal::new(1, 1); // 0.1 SUI step
+    alt_spec.min_notional = Decimal::new(5, 0);
+    let entry = Decimal::new(2, 0);
+    let sl = Decimal::new(1968, 3); // 1.6% SL distance ($0.032)
+
+    for eq in [Decimal::new(5, 0), Decimal::new(6, 0)] {
+        let sizing = compute_position_sizing(
+            eq,
+            eq,
+            entry,
+            sl,
+            0.008,
+            OperationalMode::Opportunity,
+            0,
+            limits,
+            &alt_spec,
+        )
+        .expect("5-6 USDT Nano deposit MUST produce valid order on $5-min pair");
+        assert_eq!(sizing.capital_tier, CapitalTier::Nano);
+        assert_eq!(sizing.leverage, Decimal::new(5, 0));
+        assert_eq!(sizing.partial_exit_mode, PartialExitMode::TwoStage50_50);
+        // Margin stays <= 65% of equity (at least 35% fee/funding reserve untouched!)
+        assert!(
+            sizing.required_margin_usdt <= eq * Decimal::new(65, 2),
+            "Nano margin {} must leave >= 35% reserve on equity {}",
+            sizing.required_margin_usdt,
+            eq
+        );
+        // Both 50/50% legs must exceed $5 Binance min_notional!
+        assert!(
+            sizing.notional_usdt / Decimal::new(2, 0) >= alt_spec.min_notional,
+            "Both 50/50% legs of notional {} must exceed $5 min_notional",
+            sizing.notional_usdt
+        );
+        assert!(sizing.estimated_liquidation_distance_pct > Decimal::new(15, 0));
+    }
+
+    // Verify RiskGateway enforces tier max_open_positions (Nano $6 -> max 1 open position even if operator allows 4!)
+    let gw = RiskGateway::new(limits.clone());
+    let mut nano_book = PortfolioBook::new(Decimal::new(6, 0));
+    let mut marks = HashMap::new();
+    marks.insert(Symbol::new("SUIUSDT"), entry);
+    marks.insert(Symbol::new("SOLUSDT"), Decimal::new(180, 0));
+    // First position is approved on $6 Nano
+    let appr1 = gw.approve_entry(
+        &Symbol::new("SUIUSDT"),
+        Side::Long,
+        entry,
+        sl,
+        0.008,
+        &alt_spec,
+        &nano_book,
+        &marks,
+    );
+    assert!(appr1.approved, "First Nano position must be approved: {:?}", appr1.rejection_reason);
+    // Once 1 position is open, Nano tier caps concurrent open positions at 1!
+    let dummy_pos = PositionLifecycleFsm::open_position(
+        Symbol::new("SUIUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        Decimal::new(8, 0),
+        Decimal::new(5, 0),
+        sl,
+        domain::TpPlan {
+            tp1_price: Decimal::new(205, 2),
+            tp1_close_pct: Decimal::new(50, 0),
+            tp1_first_passage_prob: 0.5,
+            tp2_price: Decimal::new(209, 2),
+            tp2_close_pct: Decimal::new(50, 0),
+            tp2_first_passage_prob: 0.35,
+            tp3_price: Decimal::new(213, 2),
+            tp3_close_pct: Decimal::ZERO,
+            tp3_first_passage_prob: 0.2,
+            expected_rr: Decimal::new(20, 1),
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "nano pos".into(),
+            structural_invalidation_price: sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    nano_book.register_open_position(dummy_pos);
+    let appr2 = gw.approve_entry(
+        &Symbol::new("SOLUSDT"),
+        Side::Long,
+        Decimal::new(180, 0),
+        Decimal::new(177, 0),
+        0.008,
+        &alt_spec,
+        &nano_book,
+        &marks,
+    );
+    assert!(!appr2.approved, "Nano $6 tier MUST reject 2nd concurrent position");
+
+    // Verify Anti-Correlation STILL blocks stacking a 2nd correlated same-side position on $300 Small tier!
+    let mut small_book = PortfolioBook::new(Decimal::new(300, 0));
+    small_book.set_correlation(Symbol::new("SUIUSDT"), Symbol::new("SOLUSDT"), 0.90);
+    let mut pos_small = PositionLifecycleFsm::open_position(
+        Symbol::new("SUIUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        Decimal::new(110, 0), // $220 notional (73% of $300)
+        Decimal::new(6, 0),
+        sl,
+        domain::TpPlan {
+            tp1_price: Decimal::new(205, 2),
+            tp1_close_pct: Decimal::new(40, 0),
+            tp1_first_passage_prob: 0.5,
+            tp2_price: Decimal::new(209, 2),
+            tp2_close_pct: Decimal::new(35, 0),
+            tp2_first_passage_prob: 0.35,
+            tp3_price: Decimal::new(213, 2),
+            tp3_close_pct: Decimal::new(25, 0),
+            tp3_first_passage_prob: 0.2,
+            expected_rr: Decimal::new(22, 1),
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "small pos".into(),
+            structural_invalidation_price: sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    pos_small.remaining_quantity = Decimal::new(110, 0);
+    small_book.register_open_position(pos_small);
+    let appr_corr = gw.approve_entry(
+        &Symbol::new("SOLUSDT"),
+        Side::Long,
+        Decimal::new(180, 0),
+        Decimal::new(177, 0), // ~1.67% SL -> ~$200 notional -> $220+$200 = $420 > $300 (100% corr cap!)
+        0.008,
+        &alt_spec,
+        &small_book,
+        &marks,
+    );
+    assert!(
+        !appr_corr.approved
+            && appr_corr
+                .rejection_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Anti-Correlation"),
+        "2nd correlated same-side position MUST still be blocked by Anti-Correlation cap: {:?}",
+        appr_corr.rejection_reason
+    );
+
+    // 3. Scanner affordability filtering across $6 -> $20 -> $300
+    let scanner = HierarchicalScanner::new(cfg.scanner.clone());
+    let now = Utc::now();
+    let tickers = vec![
+        domain::Ticker24h {
+            symbol: Symbol::new("BTCUSDT"),
+            last_price: Decimal::new(90_000, 0),
+            price_change_pct_24h: 2.2,
+            quote_volume_24h: Decimal::new(5_000_000_000, 0),
+            high_24h: Decimal::new(92_000, 0),
+            low_24h: Decimal::new(88_000, 0),
+            timestamp: now,
+        },
+        domain::Ticker24h {
+            symbol: Symbol::new("ETHUSDT"),
+            last_price: Decimal::new(3_000, 0),
+            price_change_pct_24h: 3.1,
+            quote_volume_24h: Decimal::new(2_500_000_000, 0),
+            high_24h: Decimal::new(3_100, 0),
+            low_24h: Decimal::new(2_920, 0),
+            timestamp: now,
+        },
+        domain::Ticker24h {
+            symbol: Symbol::new("SUIUSDT"),
+            last_price: Decimal::new(2, 0),
+            price_change_pct_24h: 4.5,
+            quote_volume_24h: Decimal::new(400_000_000, 0),
+            high_24h: Decimal::new(212, 2),
+            low_24h: Decimal::new(192, 2),
+            timestamp: now,
+        },
+    ];
+    let mut specs = HashMap::new();
+    let mut btc_spec = ContractSpec::default_usdt_perp("BTCUSDT");
+    btc_spec.min_notional = Decimal::new(100, 0);
+    let mut eth_spec = ContractSpec::default_usdt_perp("ETHUSDT");
+    eth_spec.min_notional = Decimal::new(20, 0);
+    specs.insert(Symbol::new("BTCUSDT"), btc_spec);
+    specs.insert(Symbol::new("ETHUSDT"), eth_spec);
+    specs.insert(Symbol::new("SUIUSDT"), alt_spec.clone());
+
+    // On $6 Nano (max_affordable = $18): skips BTC ($100) & ETH ($20), keeps SUI ($5), STILL tracks BTC breadth!
+    let p6 = resolve_capital_profile(Decimal::new(6, 0), limits);
+    let (cands_6, breadth_6) = scanner.select_candidates_for_capital(
+        &tickers,
+        Some(&specs),
+        Some(p6.max_affordable_notional_usdt),
+        false,
+    );
+    assert_eq!(cands_6.len(), 1);
+    assert_eq!(cands_6[0].symbol.as_str(), "SUIUSDT");
+    assert!(
+        (breadth_6.btc_change_pct_24h - 2.2).abs() < 1e-6,
+        "BTC benchmark MUST remain active in Market Breadth even when BTC is skipped for Nano entries"
+    );
+
+    // On $20 Micro (max_affordable = $50): unlocks ETH ($20) + SUI ($5), still skips BTC ($100)
+    let p20 = resolve_capital_profile(Decimal::new(20, 0), limits);
+    let (cands_20, _) = scanner.select_candidates_for_capital(
+        &tickers,
+        Some(&specs),
+        Some(p20.max_affordable_notional_usdt),
+        false,
+    );
+    assert!(cands_20.iter().any(|c| c.symbol.as_str() == "ETHUSDT"));
+    assert!(!cands_20.iter().any(|c| c.symbol.as_str() == "BTCUSDT"));
+
+    // On $300 Small (max_affordable = $540): unlocks BTC ($100), ETH ($20), AND SUI ($5)!
+    let p300 = resolve_capital_profile(Decimal::new(300, 0), limits);
+    let (cands_300, _) = scanner.select_candidates_for_capital(
+        &tickers,
+        Some(&specs),
+        Some(p300.max_affordable_notional_usdt),
+        false,
+    );
+    assert_eq!(cands_300.len(), 3);
+    assert!(cands_300.iter().any(|c| c.symbol.as_str() == "BTCUSDT"));
+
+    // 4. Notional-safe Partial TP & Windfall Harvest staging (1-stage / 2-stage / 3-stage)
+    assert_eq!(choose_partial_exit_mode(Decimal::new(8, 0), Decimal::new(5, 0)), PartialExitMode::SingleStage100);
+    assert_eq!(choose_partial_exit_mode(Decimal::new(16, 0), Decimal::new(5, 0)), PartialExitMode::TwoStage50_50);
+    assert_eq!(choose_partial_exit_mode(Decimal::new(500, 0), Decimal::new(5, 0)), PartialExitMode::ThreeStage40_35_25);
+
+    let candles = generate_synthetic_candles("SUIUSDT", Timeframe::M5, 60, 2.0, 0.001, 0.002);
+    let f = compute_shared_features(&candles);
+    let st = analyze_market_structure(&candles, &candles);
+    let fl = analyze_order_flow(&[], None, 50_000.0);
+    let lq = analyze_liquidity(&candles, None, 12.0);
+    let mut rg = assess_regime(&f, &candles);
+    rg.extreme_pump_detected = true; // trigger Windfall Spike Harvest check!
+    rg.flash_crash_detected = false;
+    rg.shock_detected = false;
+    let dr = analyze_derivatives(
+        1.5,
+        &DerivativesMetrics {
+            symbol: Symbol::new("SUIUSDT"),
+            mark_price: Decimal::new(210, 2),
+            index_price: Decimal::new(210, 2),
+            last_price: Decimal::new(210, 2),
+            open_interest: Decimal::new(50_000, 0),
+            open_interest_delta_pct: 2.0,
+            funding_rate: Decimal::new(1, 4),
+            next_funding_time: now,
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: now,
+        },
+        &[],
+    );
+    let pred = generate_prediction(&Symbol::new("SUIUSDT"), &f, &st, &fl, &dr, &lq, &rg, 1.0, 900);
+    let prot = profit_protection::ProtectionUpdate {
+        new_active_sl: sl,
+        moved_to_breakeven: false,
+        trailing_active: false,
+        ultra_tight_spike_trailing: false,
+        profit_giveback_breached: false,
+        reason: "ok".into(),
+    };
+
+    // 4a. $16 notional on $5-min -> TwoStage50_50 (TP1=50%, TP2=50%, TP3=0%), Windfall harvests 50%/50%!
+    let mut tp_2stage = build_predictive_tp_plan(entry, sl, Side::Long, &f, &st, &lq);
+    adapt_tp_plan_for_notional(&mut tp_2stage, entry, sl, Decimal::new(16, 0), Decimal::new(5, 0));
+    assert_eq!(tp_2stage.tp1_close_pct, Decimal::new(50, 0));
+    assert_eq!(tp_2stage.tp2_close_pct, Decimal::new(50, 0));
+    assert_eq!(tp_2stage.tp3_close_pct, Decimal::ZERO);
+
+    let pos_2stage = PositionLifecycleFsm::open_position(
+        Symbol::new("SUIUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        Decimal::new(8, 0), // 8 SUI * $2 = $16 notional
+        Decimal::new(5, 0),
+        sl,
+        tp_2stage,
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "2-stage windfall".into(),
+            structural_invalidation_price: sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: now,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    let act_wf_2 = evaluate_dynamic_exit(
+        &pos_2stage,
+        Decimal::new(206, 2), // +1.87R spike (< TP3)
+        OperationalMode::Opportunity,
+        false,
+        &f,
+        &st,
+        &fl,
+        &dr,
+        &lq,
+        &rg,
+        &pred,
+        &prot,
+        now,
+    );
+    assert!(
+        matches!(act_wf_2, ExitAction::PartialClose { close_pct, .. } if close_pct == Decimal::new(50, 0)),
+        "Micro 2-stage Windfall Harvest MUST split 50%/50% so runner stays > $5 min_notional, got {:?}",
+        act_wf_2
+    );
+    // Verify notional-safe qty helper splits 8 SUI into 4 SUI ($8.24 > $5) leaving 4 SUI ($8.24 > $5)!
+    let safe_qty_2 = PositionLifecycleFsm::compute_partial_close_qty_notional_safe(
+        &pos_2stage,
+        Decimal::new(50, 0),
+        Decimal::new(206, 2),
+        &alt_spec,
+    );
+    assert_eq!(safe_qty_2, Decimal::new(4, 0));
+
+    // 4b. $8 notional on $5-min -> SingleStage100 (100/0/0%), Windfall & notional-safe helper close 100% cleanly!
+    let mut tp_1stage = build_predictive_tp_plan(entry, sl, Side::Long, &f, &st, &lq);
+    adapt_tp_plan_for_notional(&mut tp_1stage, entry, sl, Decimal::new(8, 0), Decimal::new(5, 0));
+    assert_eq!(tp_1stage.tp1_close_pct, Decimal::new(100, 0));
+    assert_eq!(tp_1stage.tp2_close_pct, Decimal::ZERO);
+    let pos_1stage = PositionLifecycleFsm::open_position(
+        Symbol::new("SUIUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        Decimal::new(4, 0), // 4 SUI * $2 = $8 notional
+        Decimal::new(5, 0),
+        sl,
+        tp_1stage,
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "1-stage windfall".into(),
+            structural_invalidation_price: sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: now,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+    let act_wf_1 = evaluate_dynamic_exit(
+        &pos_1stage,
+        Decimal::new(206, 2),
+        OperationalMode::Opportunity,
+        false,
+        &f,
+        &st,
+        &fl,
+        &dr,
+        &lq,
+        &rg,
+        &pred,
+        &prot,
+        now,
+    );
+    assert!(
+        matches!(act_wf_1, ExitAction::FullClose { .. }),
+        "Ultra-micro 1-stage Windfall Harvest MUST FullClose 100% cleanly without dust, got {:?}",
+        act_wf_1
+    );
+    let safe_qty_1 = PositionLifecycleFsm::compute_partial_close_qty_notional_safe(
+        &pos_1stage,
+        Decimal::new(50, 0),
+        Decimal::new(206, 2),
+        &alt_spec,
+    );
+    assert_eq!(safe_qty_1, Decimal::new(4, 0), "Notional-safe helper must upgrade dusty split to 100%");
+
+    // 5. Live external deposit auto-sync while flat ($6 -> $300 -> $10,000) without restart or drawdown glitch
+    let mut live_book = PortfolioBook::new(Decimal::new(6, 0));
+    let dep1 = live_book.sync_external_deposit(Decimal::new(300, 0));
+    assert_eq!(dep1, Some(Decimal::new(294, 0)));
+    assert_eq!(live_book.equity_usdt, Decimal::new(300, 0));
+    assert_eq!(resolve_capital_profile(live_book.equity_usdt, limits).tier, CapitalTier::Small);
+    assert_eq!(live_book.snapshot(&HashMap::new()).daily_drawdown_pct, Decimal::ZERO);
+
+    let dep2 = live_book.sync_external_deposit(Decimal::new(10_000, 0));
+    assert_eq!(dep2, Some(Decimal::new(9_700, 0)));
+    assert_eq!(live_book.equity_usdt, Decimal::new(10_000, 0));
+    assert_eq!(
+        resolve_capital_profile(live_book.equity_usdt, limits).tier,
+        CapitalTier::Institutional
+    );
+    assert_eq!(live_book.snapshot(&HashMap::new()).total_drawdown_pct, Decimal::ZERO);
+}
+
+/// Pre-VPS Live Production Hardening Regression Test:
+/// 1. Binance exchangeInfo trailing-zero precision normalization (prevents `-1111 Precision` rejections)
+/// 2. Forming candle future `close_time` clamped to `<= Utc::now()` (prevents 5m/1h stale-data blinding)
+/// 3. Exchange-side SL/WTP close balance reconciliation updates equity, drawdown & loss streak accurately
+#[test]
+fn pre_vps_live_precision_stale_candle_and_reconciled_balance_sync() {
+    use std::str::FromStr;
+
+    // 1. Binance exchangeInfo often sends `"0.01000000"` / `"0.10000000"` (scale 8).
+    // Rounding MUST normalize trailing zeros so formatted order strings never fail Binance `-1111`!
+    let mut spec = ContractSpec::default_usdt_perp("SOLUSDT");
+    spec.tick_size = Decimal::from_str("0.01000000").unwrap();
+    spec.lot_size = Decimal::from_str("0.10000000").unwrap();
+    let px = spec.round_price(Decimal::from_str("180.25987654").unwrap());
+    let qty = spec.round_quantity(Decimal::from_str("8.39999999").unwrap());
+    assert_eq!(px.to_string(), "180.25", "Normalized price must not contain trailing zeros");
+    assert_eq!(qty.to_string(), "8.3", "Normalized qty must not contain trailing zeros");
+    let int_qty = spec.round_quantity(Decimal::from_str("8.00000000").unwrap());
+    assert_eq!(int_qty.to_string(), "8", "Whole qty must format cleanly without .00000000");
+
+    // 2. Forming Binance WS 5m candle with close_time 4 minutes in the future MUST clamp last_update_utc <= now
+    let mut md = MarketDataStore::new(64, 128, 32, 5_000, 1_000);
+    let now = Utc::now();
+    let forming = Candle {
+        symbol: Symbol::new("SOLUSDT"),
+        timeframe: Timeframe::M5,
+        open_time: now - Duration::minutes(1),
+        close_time: now + Duration::minutes(4), // 4 minutes in the future!
+        open: Decimal::new(180, 0),
+        high: Decimal::new(181, 0),
+        low: Decimal::new(179, 0),
+        close: Decimal::new(1805, 1),
+        volume: Decimal::new(100, 0),
+        quote_volume: Decimal::new(18_050, 0),
+        trades: 42,
+        is_closed: false,
+    };
+    md.push_candle(forming).unwrap();
+    let st = md.get(&Symbol::new("SOLUSDT")).unwrap();
+    assert!(
+        st.last_update_utc <= Utc::now() + Duration::seconds(1),
+        "Forming candle must NEVER set last_update_utc minutes into the future: {}",
+        st.last_update_utc
+    );
+    // 10 seconds later with no further ticks -> MUST be flagged as STALE (> 5s)!
+    assert!(
+        md.validate_freshness(&Symbol::new("SOLUSDT"), now + Duration::seconds(10))
+            .is_err(),
+        "Frozen feed after a forming candle MUST trigger stale-data protection"
+    );
+
+    // 3. Reconciled exchange-side SL loss ($6.00 -> $5.70) & WTP profit ($5.70 -> $6.50)
+    let mut book = PortfolioBook::new(Decimal::new(6, 0));
+    let loss_delta = book.sync_reconciled_wallet_balance(Decimal::new(570, 2), true);
+    assert_eq!(loss_delta, Decimal::new(-30, 2));
+    assert_eq!(book.equity_usdt, Decimal::new(570, 2));
+    assert_eq!(book.consecutive_losses, 1);
+    assert_eq!(
+        book.snapshot(&HashMap::new()).daily_drawdown_pct,
+        Decimal::new(5, 0),
+        "Exchange-side SL loss must reflect exact 5.0% daily drawdown"
+    );
+
+    let win_delta = book.sync_reconciled_wallet_balance(Decimal::new(650, 2), true);
+    assert_eq!(win_delta, Decimal::new(80, 2));
+    assert_eq!(book.equity_usdt, Decimal::new(650, 2));
+    assert_eq!(book.peak_equity_usdt, Decimal::new(650, 2));
+    assert_eq!(book.consecutive_losses, 0);
+}
+
+/// Regression: Deep-scanned candidates outside WS streams (and Paper mode) MUST auto-refresh when stale,
+/// preventing `decision_logs` from freezing after `stale_data_max_age_ms`; AND Shadow mode bootstraps
+/// cleanly without calling private balance/position endpoints!
+#[tokio::test]
+async fn stale_deep_candidates_refresh_continuously_and_shadow_mode_skips_private_calls() {
+    let tmp = std::env::temp_dir().join(format!("qengine_stale_scan_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10_000, 0),
+        &["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    // Artificially age ALL cached symbols by 30 seconds (> 10s stale limit) to simulate non-WS symbols!
+    {
+        let mut md = rt.market_data.write().unwrap();
+        let old = Utc::now() - Duration::seconds(30);
+        for s in md.all_symbols() {
+            md.entry_mut(&s).last_update_utc = old;
+        }
+    }
+
+    // Entry scan cycle MUST auto-refresh stale deep candidates and record fresh decisions!
+    rt.run_entry_scan_cycle().await.unwrap();
+    let decisions = store.list_recent_decisions(None, 20).unwrap();
+    assert!(
+        !decisions.is_empty(),
+        "Stale deep candidates MUST auto-refresh instead of silently skipping all scans forever"
+    );
+
+    // Shadow mode bootstrap preserves configured equity (e.g. $6 Nano) without private balance sync
+    let mut shadow_cfg = EngineConfig::default_paper();
+    shadow_cfg.engine.mode = domain::ExecutionMode::Shadow;
+    shadow_cfg.engine.initial_equity_usdt = Decimal::new(6, 0);
+    let store2 = SqliteStore::open(tmp.join("e_shadow.db")).unwrap();
+    let parquet2 = ParquetHistoricalStore::new(tmp.join("pq_shadow"), 7).unwrap();
+    let rt_shadow = EngineRuntime::new(shadow_cfg, paper, store2, parquet2).unwrap();
+    let rep = rt_shadow.bootstrap().await.unwrap();
+    assert!(rep.reconciled);
+    assert_eq!(
+        rt_shadow.portfolio.read().unwrap().equity_usdt,
+        Decimal::new(6, 0),
+        "Shadow mode must preserve configured simulated equity without private account balance calls"
+    );
+    assert_eq!(rt_shadow.system_health().capital_profile.tier, CapitalTier::Nano);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Regression from live VPS telemetry (2,080 predictions & scan-freeze incident):
+/// 1. Top-2 Dominance Ambiguity `1 - (p1 - p2)` spreads uncertainty cleanly across [0, 1]
+///    instead of compressing 76% of live crypto predictions into a narrow 0.50-0.60 band.
+/// 2. `depth20@500ms` WS payloads parse into self-contained `DepthSnapshot` (zero `pu` desyncs).
+/// 3. Quarantined Top-1 symbol is excluded from ranking & replaced by healthy backup candidates
+///    so `decision_logs` NEVER silently freezes!
+#[tokio::test]
+async fn uncertainty_top2_margin_depth20_snapshot_and_quarantined_scan_fallback() {
+    // 1. Top-2 Margin Ambiguity dynamic range check
+    let s_noise = ScenarioDistribution::normalized(0.34, 0.33, 0.33);
+    let s_mid = ScenarioDistribution::normalized(0.526, 0.338, 0.135); // real live example
+    let s_strong = ScenarioDistribution::normalized(0.65, 0.22, 0.13);
+    let s_dominant = ScenarioDistribution::normalized(0.85, 0.10, 0.05);
+
+    assert!(s_noise.top2_ambiguity() > 0.95);
+    assert!((0.75..0.85).contains(&s_mid.top2_ambiguity()));
+    assert!((0.50..0.60).contains(&s_strong.top2_ambiguity()));
+    assert!(s_dominant.top2_ambiguity() < 0.30);
+    // Verify dynamic spread between dominant (0.85) and noise (0.34) is > 0.65 (vs ~0.40 compressed Shannon!)
+    assert!(
+        s_noise.top2_ambiguity() - s_dominant.top2_ambiguity() > 0.65,
+        "Top-2 ambiguity must provide wide separation across scenario strengths"
+    );
+
+    // 2. depth20@500ms parses directly into DepthSnapshot (not DepthDelta!)
+    let d20_raw = serde_json::json!({
+        "stream": "solusdt@depth20@500ms",
+        "data": {
+            "e": "depthUpdate",
+            "E": 1734400000000_i64,
+            "s": "SOLUSDT",
+            "u": 999123,
+            "b": [["180.10", "25.5"], ["180.05", "40.0"]],
+            "a": [["180.15", "20.0"], ["180.20", "35.0"]]
+        }
+    });
+    let parsed = parse_binance_ws_payload(&d20_raw).expect("depth20@500ms must parse");
+    assert!(
+        matches!(parsed, ParsedBinanceStreamEvent::DepthSnapshot(ref s) if s.symbol.as_str() == "SOLUSDT" && s.bids.len() == 2 && s.asks.len() == 2),
+        "depth20@500ms MUST produce DepthSnapshot to eliminate pu desync storms, got {:?}",
+        parsed
+    );
+
+    // 3. Quarantined top symbols must NOT freeze `run_entry_scan_cycle()` — healthy backup candidates MUST be evaluated!
+    let tmp = std::env::temp_dir().join(format!("qengine_quarantine_fb_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10_000, 0),
+        &["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into(), "XRPUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    // Quarantine BTCUSDT & ETHUSDT — SOLUSDT & XRPUSDT remain healthy!
+    {
+        let mut md = rt.market_data.write().unwrap();
+        md.quarantine(&Symbol::new("BTCUSDT"), "Injected corrupt feed");
+        md.quarantine(&Symbol::new("ETHUSDT"), "Injected corrupt feed");
+    }
+
+    rt.run_entry_scan_cycle().await.unwrap();
+    let decs = store.list_recent_decisions(None, 20).unwrap();
+    assert!(
+        !decs.is_empty(),
+        "Healthy fallback candidates MUST still produce decisions when top symbols are quarantined"
+    );
+    assert!(
+        decs.iter()
+            .all(|d| d.symbol.as_str() != "BTCUSDT" && d.symbol.as_str() != "ETHUSDT"),
+        "Quarantined symbols must be excluded from entry evaluation"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -1,0 +1,14 @@
+[package]
+name = "accountability"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+domain.workspace = true
+prediction.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+statistics.workspace = true
+utoipa.workspace = true
+uuid.workspace = true

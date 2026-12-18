@@ -1,0 +1,11 @@
+/target/
+*.db
+*.db-wal
+*.db-shm
+/data/
+/logs/
+*.env
+.env*
+config/production.toml
+*.pem
+*.key

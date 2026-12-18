@@ -1,0 +1,13 @@
+[package]
+name = "validation"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+backtesting.workspace = true
+domain.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+statistics.workspace = true
+statrs.workspace = true
+utoipa.workspace = true

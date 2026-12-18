@@ -1,0 +1,19 @@
+[package]
+name = "reconciliation"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+domain.workspace = true
+exchange-adapter.workspace = true
+execution.workspace = true
+observability.workspace = true
+persistence.workspace = true
+portfolio.workspace = true
+position.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+tracing.workspace = true
+utoipa.workspace = true
+uuid.workspace = true

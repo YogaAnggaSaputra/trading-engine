@@ -1,0 +1,10 @@
+[package]
+name = "liquidity"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+utoipa.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "research-worker"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "trading-engine-research"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+backtesting.workspace = true
+clap.workspace = true
+domain.workspace = true
+persistence.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+simulation.workspace = true
+strategy-evolution.workspace = true
+validation.workspace = true

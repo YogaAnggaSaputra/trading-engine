@@ -1,0 +1,484 @@
+use domain::{ContractSpec, DomainError, OperationalMode, RiskHardLimits};
+use rust_decimal::prelude::FromPrimitive;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use statistics::fractional_kelly_risk_fraction;
+use utoipa::ToSchema;
+
+/// Autonomous account equity tier detected live from Binance wallet balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CapitalTier {
+    /// $5 .. $14.99 (e.g. IDR 100k ~ 6 USDT, 10 USDT): 1 pos, 5x isolated, 50/50% or 100% exits, $5-min alts.
+    Nano,
+    /// $15 .. $49.99 (e.g. 20 USDT): 1 pos, 5x isolated, 50/50% -> 3-stage when notional allows.
+    Micro,
+    /// $50 .. $199.99: up to 2 pos, 5x isolated, 200% exposure.
+    Mini,
+    /// $200 .. $749.99 (e.g. 300 USDT): up to 3 pos, 6x isolated, BTC/ETH unlocked.
+    Small,
+    /// $750 .. $4,999.99 (e.g. 1,000 USDT): up to 4 pos, 8x isolated, full 3-stage exits.
+    Standard,
+    /// >= $5,000 (e.g. 10,000+ USDT): up to 4 pos, institutional preservation risk (0.60%).
+    Institutional,
+}
+
+/// Notional-aware partial take-profit schedule guaranteeing every split respects Binance `min_notional`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PartialExitMode {
+    /// Position notional < 2.1x min_notional -> close 100% in 1 clean exit (zero `-4164` dust rejections).
+    SingleStage100,
+    /// Position notional in [2.1x, 4.2x) min_notional (e.g. $11..$21 on $5 pair) -> 2 stages (50% / 50%).
+    TwoStage50_50,
+    /// Position notional >= 4.2x min_notional (e.g. >= $21 on $5 pair) -> full 3 stages (40% / 35% / 25%).
+    ThreeStage40_35_25,
+}
+
+/// Self-adapting trading parameters computed strictly INSIDE operator immutable `RiskHardLimits`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct AdaptiveCapitalProfile {
+    pub tier: CapitalTier,
+    pub equity_usdt: Decimal,
+    pub effective_max_risk_per_trade_pct: Decimal,
+    pub effective_max_leverage: Decimal,
+    pub effective_max_open_positions: usize,
+    pub effective_max_portfolio_exposure_pct: Decimal,
+    pub effective_margin_reserve_pct: Decimal,
+    pub max_affordable_notional_usdt: Decimal,
+    pub default_partial_exit_mode: PartialExitMode,
+    pub summary: String,
+}
+
+/// Selects the safe partial-close schedule given actual position notional and contract `min_notional`.
+pub fn choose_partial_exit_mode(
+    position_notional_usdt: Decimal,
+    min_notional_usdt: Decimal,
+) -> PartialExitMode {
+    let min_n = min_notional_usdt.max(Decimal::ONE);
+    if position_notional_usdt >= min_n * Decimal::new(42, 1) {
+        PartialExitMode::ThreeStage40_35_25
+    } else if position_notional_usdt >= min_n * Decimal::new(21, 1) {
+        PartialExitMode::TwoStage50_50
+    } else {
+        PartialExitMode::SingleStage100
+    }
+}
+
+/// Automatically adapts position count, leverage ceiling, risk budget, margin reserve, affordable pair
+/// threshold, and partial-close staging to live account equity ($5 -> $10 -> $20 -> $300 -> $1k -> $10k+).
+/// HARD AUTONOMY INVARIANT: Never raises risk, leverage, exposure, or open positions above `limits`!
+pub fn resolve_capital_profile(
+    equity_usdt: Decimal,
+    limits: &RiskHardLimits,
+) -> AdaptiveCapitalProfile {
+    let eq = equity_usdt.max(Decimal::ZERO);
+    let (tier, raw_risk, raw_lev, raw_pos, raw_exp, raw_res) = if eq < Decimal::new(15, 0) {
+        (
+            CapitalTier::Nano,
+            Decimal::new(50, 1),  // 5.0% (~$0.25-$0.50 risk on $5-$10)
+            Decimal::new(5, 0),   // 5x isolated
+            1usize,
+            Decimal::new(300, 0), // 300% exposure -> $15-$30 notional on $5-$10
+            Decimal::new(35, 0),  // 35% untouched fee/funding buffer
+        )
+    } else if eq < Decimal::new(50, 0) {
+        (
+            CapitalTier::Micro,
+            Decimal::new(30, 1),  // 3.0% (~$0.60 on $20)
+            Decimal::new(5, 0),   // 5x isolated
+            1usize,
+            Decimal::new(250, 0),
+            Decimal::new(35, 0),
+        )
+    } else if eq < Decimal::new(200, 0) {
+        (
+            CapitalTier::Mini,
+            Decimal::new(20, 1),  // 2.0%
+            Decimal::new(5, 0),
+            2usize,
+            Decimal::new(200, 0),
+            Decimal::new(30, 0),
+        )
+    } else if eq < Decimal::new(750, 0) {
+        (
+            CapitalTier::Small,
+            Decimal::new(125, 2), // 1.25% (~$3.75 on $300 -> BTC/ETH unlocked!)
+            Decimal::new(6, 0),
+            3usize,
+            Decimal::new(180, 0),
+            Decimal::new(30, 0),
+        )
+    } else if eq < Decimal::new(5_000, 0) {
+        (
+            CapitalTier::Standard,
+            Decimal::new(85, 2),  // 0.85% (~$8.50 on $1,000)
+            Decimal::new(8, 0),
+            4usize,
+            Decimal::new(150, 0),
+            Decimal::new(30, 0),
+        )
+    } else {
+        (
+            CapitalTier::Institutional,
+            Decimal::new(60, 2),  // 0.60% ($60 on $10,000 -> capital preservation)
+            Decimal::new(10, 0),
+            4usize,
+            Decimal::new(150, 0),
+            Decimal::new(30, 0),
+        )
+    };
+
+    // Enforce immutable operator Hard Risk Limits (can ONLY tighten, NEVER exceed!)
+    let eff_risk = raw_risk.min(limits.max_risk_per_trade_pct);
+    let eff_lev = raw_lev
+        .min(limits.max_leverage_hard_cap)
+        .max(limits.min_leverage_policy);
+    let eff_pos = raw_pos.min(limits.max_open_positions).max(1);
+    let eff_exp = raw_exp.min(limits.max_portfolio_exposure_pct);
+    let eff_res = raw_res.max(limits.mandatory_margin_reserve_pct).min(Decimal::new(80, 0));
+
+    let allocatable_frac = (Decimal::new(100, 0) - eff_res) / Decimal::new(100, 0);
+    let max_by_margin = eq * allocatable_frac * eff_lev;
+    let max_by_exp = eq * eff_exp / Decimal::new(100, 0);
+    // Estimate typical single-position notional ceiling for pair affordability screening
+    let max_affordable_notional = max_by_margin.min(max_by_exp).round_dp(2);
+    let default_partial = choose_partial_exit_mode(max_affordable_notional, Decimal::new(5, 0));
+
+    AdaptiveCapitalProfile {
+        tier,
+        equity_usdt: eq.round_dp(4),
+        effective_max_risk_per_trade_pct: eff_risk,
+        effective_max_leverage: eff_lev,
+        effective_max_open_positions: eff_pos,
+        effective_max_portfolio_exposure_pct: eff_exp,
+        effective_margin_reserve_pct: eff_res,
+        max_affordable_notional_usdt: max_affordable_notional,
+        default_partial_exit_mode: default_partial,
+        summary: format!(
+            "Tier={:?} (equity={} USDT): risk<={}%, lev<={}x, max_pos={}, exp<={}%, reserve>={}%, max_notional={} USDT, partial={:?}",
+            tier,
+            eq.round_dp(2),
+            eff_risk,
+            eff_lev,
+            eff_pos,
+            eff_exp,
+            eff_res,
+            max_affordable_notional,
+            default_partial
+        ),
+    }
+}
+
+/// Optional Fractional Kelly + Continuous Volatility Targeting inputs for precision sizing.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+pub struct KellyVolContext {
+    /// Calibrated win probability `p` in (0, 1) (ideally Wilson-lower-bounded or accountability-calibrated).
+    pub calibrated_win_prob: f64,
+    /// Expected net payoff ratio `b` (R:R).
+    pub expected_rr: f64,
+    /// Fractional Kelly multiplier (default 0.25 = Quarter-Kelly; bounded in [0.05, 0.50]).
+    pub kelly_fraction_mult: f64,
+    /// Target per-bar volatility for continuous Volatility Targeting (default 0.008 = 0.8%/5m bar).
+    pub target_bar_vol: f64,
+    /// Current conditional forecast volatility (e.g. max(GARCH(1,1), EWMA, Yang-Zhang)).
+    pub current_forecast_vol: f64,
+}
+
+impl KellyVolContext {
+    pub fn quarter_kelly(win_prob: f64, expected_rr: f64, forecast_vol: f64) -> Self {
+        Self {
+            calibrated_win_prob: win_prob,
+            expected_rr,
+            kelly_fraction_mult: 0.25,
+            target_bar_vol: 0.008,
+            current_forecast_vol: forecast_vol,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SizingPlan {
+    pub quantity: Decimal,
+    pub notional_usdt: Decimal,
+    pub required_margin_usdt: Decimal,
+    pub leverage: Decimal,
+    pub risk_usdt: Decimal,
+    pub risk_pct_of_equity: Decimal,
+    pub estimated_liquidation_distance_pct: Decimal,
+    #[serde(default)]
+    pub kelly_risk_pct_suggested: Option<Decimal>,
+    #[serde(default)]
+    pub vol_target_multiplier: Decimal,
+    #[serde(default = "default_tier")]
+    pub capital_tier: CapitalTier,
+    #[serde(default = "default_partial_mode")]
+    pub partial_exit_mode: PartialExitMode,
+    pub notes: String,
+}
+
+fn default_tier() -> CapitalTier {
+    CapitalTier::Standard
+}
+
+fn default_partial_mode() -> PartialExitMode {
+    PartialExitMode::ThreeStage40_35_25
+}
+
+/// Intelligent Capital Management (PRD Doc 05 Sec 1):
+/// - Dynamic Position Sizing from equity, risk budget, SL distance, volatility & mode multiplier.
+/// - Adaptive Leverage calculated strictly from SL distance, volatility & liquidation safety buffer
+///   (NEVER simply from high prediction confidence!).
+/// - Mandatory Margin Reservation (e.g. 30% equity untouched).
+/// - Anti-Revenge Trading: losing streaks strictly REDUCE risk, never increase it.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_position_sizing(
+    equity_usdt: Decimal,
+    available_margin_usdt: Decimal,
+    entry_price: Decimal,
+    hard_sl: Decimal,
+    atr_pct: f64,
+    mode: OperationalMode,
+    losing_streak: u32,
+    limits: &RiskHardLimits,
+    spec: &ContractSpec,
+) -> Result<SizingPlan, DomainError> {
+    compute_position_sizing_with_kelly(
+        equity_usdt,
+        available_margin_usdt,
+        entry_price,
+        hard_sl,
+        atr_pct,
+        mode,
+        losing_streak,
+        limits,
+        spec,
+        None,
+    )
+}
+
+/// Intelligent Capital Management with Quarter-Kelly (`0.25x`) & Continuous Volatility Targeting.
+/// HARD INVARIANT: Kelly & Vol Targeting may ONLY optimize/compress risk within `(0, max_risk_per_trade_pct]` —
+/// they can NEVER raise risk above the immutable `limits.max_risk_per_trade_pct`!
+#[allow(clippy::too_many_arguments)]
+pub fn compute_position_sizing_with_kelly(
+    equity_usdt: Decimal,
+    available_margin_usdt: Decimal,
+    entry_price: Decimal,
+    hard_sl: Decimal,
+    atr_pct: f64,
+    mode: OperationalMode,
+    losing_streak: u32,
+    limits: &RiskHardLimits,
+    spec: &ContractSpec,
+    kelly_ctx: Option<KellyVolContext>,
+) -> Result<SizingPlan, DomainError> {
+    if equity_usdt <= Decimal::ZERO || entry_price <= Decimal::ZERO {
+        return Err(DomainError::RiskViolation("Equity and entry price must be positive".into()));
+    }
+    let sl_dist = (entry_price - hard_sl).abs();
+    let sl_dist_pct = sl_dist / entry_price;
+    if sl_dist_pct < Decimal::new(15, 4) {
+        return Err(DomainError::RiskViolation(format!(
+            "Stop loss distance {:.3}% is dangerously tight (< 0.15%)",
+            sl_dist_pct * Decimal::new(100, 0)
+        )));
+    }
+
+    let profile = resolve_capital_profile(equity_usdt, limits);
+
+    let mode_mult = mode.risk_multiplier();
+    if mode_mult <= Decimal::ZERO {
+        return Err(DomainError::RiskViolation(format!(
+            "Operational mode {:?} forbids allocating new risk capital",
+            mode
+        )));
+    }
+
+    // Anti-Revenge Trading: every consecutive loss cuts risk further (never increases!)
+    let streak_mult = match losing_streak {
+        0 => Decimal::ONE,
+        1 => Decimal::new(85, 2),
+        2 => Decimal::new(65, 2),
+        3 => Decimal::new(45, 2),
+        _ => Decimal::new(25, 2),
+    };
+
+    // Continuous Volatility Targeting (when KellyVolContext supplies GARCH/EWMA vol) or tiered fallback
+    let (vol_mult, kelly_risk_suggested) = if let Some(kctx) = kelly_ctx {
+        let f_kelly = fractional_kelly_risk_fraction(
+            kctx.calibrated_win_prob,
+            kctx.expected_rr,
+            kctx.kelly_fraction_mult,
+        );
+        if f_kelly <= 0.0 {
+            return Err(DomainError::RiskViolation(format!(
+                "Fractional Kelly rejected trade: non-positive mathematical edge (p={:.2}, RR={:.2})",
+                kctx.calibrated_win_prob, kctx.expected_rr
+            )));
+        }
+        let target_v = kctx.target_bar_vol.max(0.002);
+        let cur_v = kctx.current_forecast_vol.max(atr_pct * 0.5).max(0.002);
+        let cont_vol_mult = (target_v / cur_v).clamp(0.35, 1.0);
+        let vm = Decimal::from_f64(cont_vol_mult)
+            .unwrap_or(Decimal::ONE)
+            .round_dp(3);
+        let k_pct = Decimal::from_f64((f_kelly * 100.0).min(25.0))
+            .unwrap_or(profile.effective_max_risk_per_trade_pct)
+            .round_dp(4);
+        (vm, Some(k_pct))
+    } else {
+        let vm = if atr_pct > 0.02 {
+            Decimal::new(60, 2)
+        } else if atr_pct > 0.012 {
+            Decimal::new(80, 2)
+        } else {
+            Decimal::ONE
+        };
+        (vm, None)
+    };
+
+    let base_effective_risk_pct =
+        (profile.effective_max_risk_per_trade_pct * mode_mult * streak_mult * vol_mult)
+            .min(profile.effective_max_risk_per_trade_pct)
+            .min(limits.max_risk_per_trade_pct);
+    // Modulate by Fractional Kelly strictly INSIDE the tier & immutable Hard Risk cap!
+    let effective_risk_pct = match kelly_risk_suggested {
+        Some(k_pct) => base_effective_risk_pct
+            .min(k_pct)
+            .min(limits.max_risk_per_trade_pct),
+        None => base_effective_risk_pct,
+    };
+    let risk_usdt = equity_usdt * effective_risk_pct / Decimal::new(100, 0);
+
+    // Include conservative round-trip taker fee + stop-slippage friction buffer (20 bps)
+    // in per-unit risk so realized stop-out loss never silently breaches max_risk_per_trade_pct!
+    let friction_per_unit = entry_price * Decimal::new(20, 4); // 20 bps
+    let effective_sl_dist = sl_dist + friction_per_unit;
+
+    // Raw position quantity from fixed risk budget: qty * (sl_dist + friction) = risk_usdt
+    let raw_qty = risk_usdt / effective_sl_dist;
+
+    // Adaptive Leverage: ensure liquidation price is at least 2.5x further than Hard SL
+    // plus maintenance margin cushion, capped by BOTH CapitalTier and Hard Limits!
+    let safety_liq_buffer = (sl_dist_pct * Decimal::new(25, 1)) + spec.maintenance_margin_rate;
+    let safe_lev_from_sl = if safety_liq_buffer > Decimal::ZERO {
+        (Decimal::ONE / safety_liq_buffer).floor()
+    } else {
+        limits.min_leverage_policy
+    };
+    let vol_lev_cap = Decimal::from_f64((0.06 / atr_pct.max(0.004)).floor())
+        .unwrap_or(limits.min_leverage_policy)
+        .max(limits.min_leverage_policy);
+
+    let leverage = safe_lev_from_sl
+        .min(vol_lev_cap)
+        .min(profile.effective_max_leverage)
+        .min(limits.max_leverage_hard_cap)
+        .min(spec.max_leverage)
+        .max(limits.min_leverage_policy);
+
+    // Enforce Tier-Aware Capital Reservation (keep mandatory reserve untouched for fee & funding!)
+    let reserve_usdt =
+        equity_usdt * profile.effective_margin_reserve_pct / Decimal::new(100, 0);
+    let allocatable_margin = (available_margin_usdt - reserve_usdt).max(Decimal::ZERO);
+    if allocatable_margin <= Decimal::ZERO {
+        return Err(DomainError::RiskViolation(
+            "Insufficient free margin above mandatory capital reservation".into(),
+        ));
+    }
+
+    let max_notional_by_margin = allocatable_margin * leverage;
+    let max_notional_by_exposure =
+        equity_usdt * profile.effective_max_portfolio_exposure_pct / Decimal::new(100, 0);
+    let max_notional = max_notional_by_margin.min(max_notional_by_exposure);
+
+    let capped_qty = raw_qty.min(max_notional / entry_price);
+    let mut rounded_qty = spec.round_quantity(capped_qty);
+    // Min-notional floor (operator decision 2026-12-18): when risk-based
+    // sizing lands just below the contract minimum, bump quantity up to the
+    // minimum provided the resulting actual risk stays <= 1% of equity and
+    // the minimum fits the tier notional ceiling. Otherwise reject as before.
+    let mut bumped_to_min_notional = false;
+    if rounded_qty * entry_price < spec.min_notional
+        && spec.min_notional <= max_notional
+        && spec.lot_size > Decimal::ZERO
+    {
+        let qty_needed = spec.min_notional / entry_price;
+        let steps = (qty_needed / spec.lot_size).ceil();
+        let bumped_qty = steps * spec.lot_size;
+        let bumped_risk_pct =
+            (bumped_qty * effective_sl_dist / equity_usdt) * Decimal::new(100, 0);
+        if bumped_risk_pct <= Decimal::ONE {
+            rounded_qty = bumped_qty;
+            bumped_to_min_notional = true;
+        }
+    }
+    let final_notional = rounded_qty * entry_price;
+
+    if !spec.is_valid_order(entry_price, rounded_qty) {
+        return Err(DomainError::RiskViolation(format!(
+            "Calculated order size (qty={}, notional={}) violates contract spec min_notional {} or status {:?}",
+            rounded_qty,
+            final_notional.round_dp(2),
+            spec.min_notional,
+            spec.status
+        )));
+    }
+
+    let actual_risk_usdt = rounded_qty * effective_sl_dist;
+    let actual_risk_pct = (actual_risk_usdt / equity_usdt) * Decimal::new(100, 0);
+    // Double-check hard risk cap invariant
+    let hard_risk_cap = if bumped_to_min_notional {
+        limits.max_risk_per_trade_pct.max(Decimal::ONE)
+    } else {
+        limits.max_risk_per_trade_pct
+    };
+    if actual_risk_pct > hard_risk_cap + Decimal::new(1, 4) {
+        return Err(DomainError::RiskViolation(format!(
+            "Actual trade risk (incl. fee/slippage friction) {:.3}% exceeded hard cap {:.3}%",
+            actual_risk_pct, hard_risk_cap
+        )));
+    }
+
+    let required_margin_usdt = (final_notional / leverage).round_dp(4);
+    let est_liq_dist_pct = ((Decimal::ONE / leverage) - spec.maintenance_margin_rate)
+        .max(Decimal::ZERO)
+        * Decimal::new(100, 0);
+    // Liquidation awareness check: stop loss MUST trigger strictly before estimated liquidation price!
+    if est_liq_dist_pct <= sl_dist_pct * Decimal::new(125, 0) {
+        return Err(DomainError::RiskViolation(format!(
+            "Unsafe liquidation distance {:.2}% too close to SL distance {:.2}% at {}x leverage",
+            est_liq_dist_pct,
+            sl_dist_pct * Decimal::new(100, 0),
+            leverage
+        )));
+    }
+
+    let partial_exit_mode = choose_partial_exit_mode(final_notional, spec.min_notional);
+
+    Ok(SizingPlan {
+        quantity: rounded_qty,
+        notional_usdt: final_notional.round_dp(4),
+        required_margin_usdt,
+        leverage,
+        risk_usdt: actual_risk_usdt.round_dp(4),
+        risk_pct_of_equity: actual_risk_pct.round_dp(4),
+        estimated_liquidation_distance_pct: est_liq_dist_pct.round_dp(2),
+        kelly_risk_pct_suggested: kelly_risk_suggested,
+        vol_target_multiplier: vol_mult,
+        capital_tier: profile.tier,
+        partial_exit_mode,
+        notes: format!(
+            "Tier={:?} Mode={:?} streak={} lev={}x vol_mult={} partial={:?} (SL dist {:.2}%, liq buffer {:.1}%)",
+            profile.tier,
+            mode,
+            losing_streak,
+            leverage,
+            vol_mult,
+            partial_exit_mode,
+            sl_dist_pct * Decimal::new(100, 0),
+            est_liq_dist_pct
+        ),
+    })
+}

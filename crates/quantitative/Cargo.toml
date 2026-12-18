@@ -1,0 +1,16 @@
+[package]
+name = "quantitative"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+domain.workspace = true
+nalgebra.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+statistics.workspace = true
+statrs.workspace = true
+utoipa.workspace = true

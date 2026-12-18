@@ -1,0 +1,496 @@
+use domain::{ContractSpec, ContractStatus, MarketRegime, ScannerSection, Side, Symbol, Ticker24h};
+use liquidity::LiquidityAnalysis;
+use prediction::MultiScenarioPrediction;
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use utoipa::ToSchema;
+
+/// Pegged stablecoin & fiat-pegged base assets permanently excluded from directional futures scanning.
+const EXCLUDED_STABLE_OR_FIAT_BASES: &[&str] = &[
+    "USDC", "FDUSD", "USDE", "BUSD", "TUSD", "USDP", "DAI", "PYUSD", "RLUSD", "USD1", "BFUSD",
+    "USDS", "USDD", "GUSD", "FRAX", "LUSD", "CRVUSD", "GHO", "VAI", "SUSD", "USDT", "EUR", "AEUR",
+    "EURI", "EURC", "GBP", "AUD", "CAD", "CHF", "JPY", "TRY", "BRL", "IDRT", "BIDR", "NGN", "RUB",
+    "UAH", "ZAR",
+];
+
+/// Returns `true` if `symbol` is a USD/fiat-pegged stablecoin pair (e.g. `USDCUSDT`, `FDUSDUSDT`, `EURUSDT`).
+pub fn is_excluded_stable_or_fiat_pair(symbol: &Symbol) -> bool {
+    let raw = symbol.as_str();
+    let base = raw.strip_suffix("USDT").unwrap_or(raw);
+    EXCLUDED_STABLE_OR_FIAT_BASES.contains(&base)
+}
+
+/// Minimum 24h intraday high-low range (%) required to consider a pair actively moving.
+const MIN_MOVING_RANGE_PCT_24H: f64 = 1.2;
+/// Minimum absolute 24h price change (%) alternative threshold so directional drift isn't discarded.
+const MIN_MOVING_ABS_CHANGE_PCT_24H: f64 = 0.4;
+
+/// Cross-market breadth regime derived from the liquid Binance USDT-M Futures universe
+/// (altcoin-rotation & market-regime-analysis skills).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BreadthRegime {
+    /// Broad participation (>60% advancing, no BTC stress).
+    RiskOnBroad,
+    /// Selective altcoin rotation (35%..60% advancing or mixed RS vs BTC).
+    SelectiveRotation,
+    /// BTC outperforming most alts (<35% outperforming BTC without crash).
+    BtcDominance,
+    /// BTC stress selloff or broad market flush (<25% advancing or BTC shock).
+    RiskOffStress,
+}
+
+/// Real-time market breadth & BTC stress snapshot computed from 24h futures tickers (zero extra API weight).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MarketBreadthContext {
+    pub btc_change_pct_24h: f64,
+    pub btc_range_pct_24h: f64,
+    pub btc_stress_active: bool,
+    pub liquid_universe_count: usize,
+    pub advancing_pct: f64,
+    pub outperforming_btc_pct: f64,
+    pub breadth_regime: BreadthRegime,
+}
+
+impl Default for MarketBreadthContext {
+    fn default() -> Self {
+        Self {
+            btc_change_pct_24h: 0.0,
+            btc_range_pct_24h: 2.0,
+            btc_stress_active: false,
+            liquid_universe_count: 0,
+            advancing_pct: 50.0,
+            outperforming_btc_pct: 50.0,
+            breadth_regime: BreadthRegime::SelectiveRotation,
+        }
+    }
+}
+
+/// Tier 1 Broad Scanner output (~300 -> ~50 candidates) enriched with Relative Strength vs BTC.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BroadScanCandidate {
+    pub symbol: Symbol,
+    pub last_price: Decimal,
+    pub price_change_pct_24h: f64,
+    pub quote_volume_24h: Decimal,
+    /// 24h excess return relative to BTCUSDT (positive = RS leader, negative = RS laggard).
+    pub relative_strength_vs_btc: f64,
+    /// Liquidity stability metric favoring sustained volume over erratic pump-and-dump wicks.
+    pub volume_to_range_efficiency: f64,
+    pub broad_activity_score: f64,
+}
+
+/// Structured input for smart opportunity-cost ranking.
+#[derive(Debug, Clone)]
+pub struct OpportunityInput {
+    pub prediction: MultiScenarioPrediction,
+    pub liquidity: LiquidityAnalysis,
+    pub max_corr_with_open: f64,
+    pub est_rr: f64,
+    pub relative_strength_vs_btc: f64,
+}
+
+/// Tier 3 Opportunity Cost Ranked Setup (PRD Doc 04 Sec 7.1 + altcoin-rotation & correlation deduplication).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RankedOpportunity {
+    pub symbol: Symbol,
+    pub side: Side,
+    pub regime: MarketRegime,
+    pub calibrated_win_prob: f64,
+    pub expected_net_return_r: f64,
+    pub estimated_cost_bps: f64,
+    pub correlation_penalty: f64,
+    pub liquidity_quality_0_100: f64,
+    pub relative_strength_vs_btc: f64,
+    pub breadth_regime: BreadthRegime,
+    pub cluster_deduplicated: bool,
+    pub opportunity_cost_score: f64,
+    pub rationale: String,
+}
+
+/// Hierarchical Market Scanner & Opportunity Cost Ranking Engine (PRD Doc 02 Sec 5.1 & Doc 04 Sec 7.1).
+pub struct HierarchicalScanner {
+    cfg: ScannerSection,
+}
+
+impl HierarchicalScanner {
+    pub fn new(cfg: ScannerSection) -> Self {
+        Self { cfg }
+    }
+
+    /// Computes universe-wide Market Breadth & BTC Stress Gate from 24h tickers.
+    pub fn compute_market_breadth(
+        &self,
+        tickers: &[Ticker24h],
+        btc_live_shock: bool,
+    ) -> MarketBreadthContext {
+        let btc = tickers.iter().find(|t| t.symbol.as_str() == "BTCUSDT");
+        let btc_change = btc.map(|t| t.price_change_pct_24h).unwrap_or(0.0);
+        let btc_range = btc
+            .map(|t| {
+                if t.low_24h > Decimal::ZERO {
+                    ((t.high_24h - t.low_24h) / t.low_24h)
+                        .to_f64()
+                        .unwrap_or(0.0)
+                        * 100.0
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(2.0);
+
+        let liquid: Vec<&Ticker24h> = tickers
+            .iter()
+            .filter(|t| {
+                !is_excluded_stable_or_fiat_pair(&t.symbol)
+                    && t.quote_volume_24h >= self.cfg.min_24h_quote_volume_usdt
+                    && t.last_price > Decimal::ZERO
+            })
+            .collect();
+        let n = liquid.len();
+        let advancing_pct = if n > 0 {
+            (liquid.iter().filter(|t| t.price_change_pct_24h > 0.0).count() as f64 / n as f64)
+                * 100.0
+        } else {
+            50.0
+        };
+        let outperforming_btc_pct = if n > 0 {
+            (liquid
+                .iter()
+                .filter(|t| t.price_change_pct_24h > btc_change)
+                .count() as f64
+                / n as f64)
+                * 100.0
+        } else {
+            50.0
+        };
+
+        let btc_stress_active = btc_live_shock || btc_change <= -5.0 || btc_range >= 10.0;
+        let breadth_regime = if btc_stress_active || advancing_pct < 25.0 {
+            BreadthRegime::RiskOffStress
+        } else if advancing_pct >= 60.0 && outperforming_btc_pct >= 45.0 {
+            BreadthRegime::RiskOnBroad
+        } else if outperforming_btc_pct < 35.0 {
+            BreadthRegime::BtcDominance
+        } else {
+            BreadthRegime::SelectiveRotation
+        };
+
+        MarketBreadthContext {
+            btc_change_pct_24h: btc_change,
+            btc_range_pct_24h: btc_range,
+            btc_stress_active,
+            liquid_universe_count: n,
+            advancing_pct,
+            outperforming_btc_pct,
+            breadth_regime,
+        }
+    }
+
+    /// Tier 1 (All Binance USDT-M Futures -> Top Liquid Broad) -> Tier 2 (Candidate ~50):
+    /// - Scans ALL qualifying USDT perpetuals BEFORE truncating by `broad_limit` (never misses newer popular pairs #301+!)
+    /// - Permanently excludes stablecoin & fiat-pegged pairs (`USDCUSDT`, `FDUSDUSDT`, `USDEUSDT`, `EURUSDT`, etc.)
+    /// - Permanently excludes dead/flat pairs with negligible movement (`range_24h < 1.2%` AND `|change_24h| < 0.4%`)
+    /// - Excludes halted / maintenance / pending-delisting contracts when `active_specs` is provided
+    /// - Filters out pairs whose `min_notional` exceeds the account's `max_affordable_notional` (e.g. skips BTC $100 min on $6 accounts while still using BTC for Breadth/RS!)
+    /// - Filters extreme vertical pump-and-dump blowoffs (`|change| > 45%` & `range > 55%`)
+    pub fn select_candidates_for_capital(
+        &self,
+        tickers: &[Ticker24h],
+        active_specs: Option<&HashMap<Symbol, ContractSpec>>,
+        max_affordable_notional: Option<Decimal>,
+        btc_live_shock: bool,
+    ) -> (Vec<BroadScanCandidate>, MarketBreadthContext) {
+        let breadth = self.compute_market_breadth(tickers, btc_live_shock);
+
+        // 1. Pre-filter ALL tickers first (hygiene + liquidity + tradability + affordability + movement)
+        let mut eligible: Vec<(&Ticker24h, f64)> = tickers
+            .iter()
+            .filter_map(|t| {
+                if is_excluded_stable_or_fiat_pair(&t.symbol) {
+                    return None;
+                }
+                if let Some(specs) = active_specs {
+                    if let Some(sp) = specs.get(&t.symbol) {
+                        if sp.status != ContractStatus::Trading {
+                            return None;
+                        }
+                        if let Some(max_aff) = max_affordable_notional {
+                            if sp.min_notional > max_aff {
+                                return None;
+                            }
+                        }
+                    }
+                }
+                if t.quote_volume_24h < self.cfg.min_24h_quote_volume_usdt
+                    || t.last_price <= Decimal::ZERO
+                    || t.low_24h <= Decimal::ZERO
+                    || t.high_24h < t.low_24h
+                {
+                    return None;
+                }
+                let range_pct = ((t.high_24h - t.low_24h) / t.low_24h)
+                    .to_f64()
+                    .unwrap_or(0.0)
+                    * 100.0;
+                let abs_chg = t.price_change_pct_24h.abs();
+
+                // Dead / flat pair exclusion: discard pairs without tradable volatility/movement
+                if range_pct < MIN_MOVING_RANGE_PCT_24H && abs_chg < MIN_MOVING_ABS_CHANGE_PCT_24H {
+                    return None;
+                }
+                // Pump-and-dump vertical blowoff exclusion
+                if abs_chg > 45.0 && range_pct > 55.0 {
+                    return None;
+                }
+                Some((t, range_pct))
+            })
+            .collect();
+
+        // 2. Sort ALL qualifying pairs by 24h liquidity descending BEFORE applying broad_limit
+        // so the top `broad_limit` (e.g. 500) ALWAYS captures the most popular active pairs!
+        eligible.sort_by_key(|a| std::cmp::Reverse(a.0.quote_volume_24h));
+        eligible.truncate(self.cfg.broad_limit);
+
+        // 3. Score broad universe by liquidity, directional movement, RS vs BTC, & volume/range efficiency
+        let mut candidates: Vec<BroadScanCandidate> = eligible
+            .into_iter()
+            .map(|(t, range_pct)| {
+                let vol_log = t
+                    .quote_volume_24h
+                    .to_f64()
+                    .unwrap_or(1.0)
+                    .max(1.0)
+                    .log10();
+                let rs_vs_btc = t.price_change_pct_24h - breadth.btc_change_pct_24h;
+                let vol_range_eff = vol_log / (1.0 + range_pct * 0.08);
+
+                let movement_score = (t.price_change_pct_24h.abs().min(15.0) * 0.50)
+                    + (range_pct.min(20.0) * 0.30)
+                    + (rs_vs_btc.abs().min(12.0) * 0.45);
+                let mut score = vol_log * 4.0 + movement_score + vol_range_eff * 0.6;
+                if breadth.btc_stress_active && t.symbol.as_str() != "BTCUSDT" && rs_vs_btc > 3.0 {
+                    score *= 0.85;
+                }
+
+                BroadScanCandidate {
+                    symbol: t.symbol.clone(),
+                    last_price: t.last_price,
+                    price_change_pct_24h: t.price_change_pct_24h,
+                    quote_volume_24h: t.quote_volume_24h,
+                    relative_strength_vs_btc: rs_vs_btc,
+                    volume_to_range_efficiency: vol_range_eff,
+                    broad_activity_score: score,
+                }
+            })
+            .collect();
+
+        candidates.sort_by(|a, b| {
+            b.broad_activity_score
+                .partial_cmp(&a.broad_activity_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        candidates.truncate(self.cfg.candidate_limit);
+        (candidates, breadth)
+    }
+
+    /// Backward-compatible Tier 1 -> Tier 2 selector with active contract filtering.
+    pub fn select_candidates_filtered(
+        &self,
+        tickers: &[Ticker24h],
+        active_specs: Option<&HashMap<Symbol, ContractSpec>>,
+        btc_live_shock: bool,
+    ) -> (Vec<BroadScanCandidate>, MarketBreadthContext) {
+        self.select_candidates_for_capital(tickers, active_specs, None, btc_live_shock)
+    }
+
+    /// Tier 1 (Broad) -> Tier 2 (Candidate ~50) with RS vs BTC, Breadth & Stablecoin/Dead-Pair Hygiene.
+    pub fn select_candidates_with_context(
+        &self,
+        tickers: &[Ticker24h],
+        btc_live_shock: bool,
+    ) -> (Vec<BroadScanCandidate>, MarketBreadthContext) {
+        self.select_candidates_filtered(tickers, None, btc_live_shock)
+    }
+
+    /// Backward-compatible Tier 1 -> Tier 2 selector.
+    pub fn select_candidates(&self, tickers: &[Ticker24h]) -> Vec<BroadScanCandidate> {
+        self.select_candidates_with_context(tickers, false).0
+    }
+
+    /// Tier 2 (~50) -> Tier 3 Deep Intelligence (~10): selects highest-scoring setups.
+    pub fn select_deep_symbols(&self, candidates: &[BroadScanCandidate]) -> Vec<Symbol> {
+        candidates
+            .iter()
+            .take(self.cfg.deep_limit)
+            .map(|c| c.symbol.clone())
+            .collect()
+    }
+
+    /// Smart Opportunity Cost Intelligence with:
+    /// - Relative Strength vs BTC alignment (leaders for Long, laggards for Short)
+    /// - Market Breadth & BTC Stress Gate (protects against catching falling alt knives)
+    /// - Pairwise Stress / Lower-Tail Dependence Cluster Deduplication (eliminates redundant correlated setups)
+    pub fn rank_opportunities_smart(
+        &self,
+        inputs: &[OpportunityInput],
+        breadth: &MarketBreadthContext,
+        pairwise_stress_corr: &HashMap<(Symbol, Symbol), f64>,
+        taker_fee_bps: f64,
+    ) -> Vec<RankedOpportunity> {
+        let mut ranked = Vec::new();
+        for item in inputs {
+            let pred = &item.prediction;
+            let liq = &item.liquidity;
+            let Some(side) = pred.preferred_side else {
+                continue;
+            };
+            let p_win = match side {
+                Side::Long => pred.scenarios.bullish_continuation,
+                Side::Short => pred.scenarios.bearish_reversal,
+            };
+            let est_cost_bps = taker_fee_bps * 2.0 + liq.spread_bps + liq.estimated_slippage_bps_10k;
+            let cost_r = (est_cost_bps / 100.0) * 0.25;
+            let expected_net_r = (p_win * item.est_rr) - (1.0 - p_win) - cost_r;
+
+            let liq_quality = (100.0 - liq.spread_bps * 4.0 - liq.estimated_slippage_bps_10k * 2.5)
+                .clamp(0.0, 100.0);
+            let corr_penalty = item.max_corr_with_open.abs().clamp(0.0, 1.0) * 0.40;
+            let uncertainty_penalty = pred.uncertainty_score * 0.50;
+
+            // Relative Strength alignment: Long favors RS leaders vs BTC; Short favors RS laggards vs BTC
+            let signed_rs = match side {
+                Side::Long => item.relative_strength_vs_btc,
+                Side::Short => -item.relative_strength_vs_btc,
+            };
+            let rs_mult = (1.0 + (signed_rs.clamp(-8.0, 8.0) * 0.022)).clamp(0.80, 1.18);
+
+            // Market Breadth & BTC Stress Gate
+            let breadth_mult = if breadth.btc_stress_active
+                && side == Side::Long
+                && pred.symbol.as_str() != "BTCUSDT"
+            {
+                0.55
+            } else {
+                match (breadth.breadth_regime, side) {
+                    (BreadthRegime::RiskOnBroad, Side::Long) => 1.06,
+                    (BreadthRegime::RiskOffStress, Side::Short) => 1.06,
+                    (BreadthRegime::BtcDominance, Side::Long)
+                        if pred.symbol.as_str() != "BTCUSDT" =>
+                    {
+                        0.90
+                    }
+                    _ => 1.0,
+                }
+            };
+
+            let base_score = (expected_net_r * (liq_quality / 100.0))
+                * (1.0 - corr_penalty)
+                * (1.0 - uncertainty_penalty);
+            // Apply alignment multipliers strictly to positive expectancy setups; deepen negative ones gently
+            let score = if base_score > 0.0 {
+                base_score * rs_mult * breadth_mult
+            } else {
+                base_score / (rs_mult * breadth_mult).max(0.5)
+            };
+
+            ranked.push(RankedOpportunity {
+                symbol: pred.symbol.clone(),
+                side,
+                regime: pred.regime,
+                calibrated_win_prob: p_win,
+                expected_net_return_r: expected_net_r,
+                estimated_cost_bps: est_cost_bps,
+                correlation_penalty: corr_penalty,
+                liquidity_quality_0_100: liq_quality,
+                relative_strength_vs_btc: item.relative_strength_vs_btc,
+                breadth_regime: breadth.breadth_regime,
+                cluster_deduplicated: false,
+                opportunity_cost_score: score,
+                rationale: format!(
+                    "E[R]={:+.2} (p={:.0}%, RR={:.2}, cost={:.1}bps, RS_BTC={:+.1}%, breadth={:?}, corr_pen={:.2})",
+                    expected_net_r,
+                    p_win * 100.0,
+                    item.est_rr,
+                    est_cost_bps,
+                    item.relative_strength_vs_btc,
+                    breadth.breadth_regime,
+                    corr_penalty,
+                ),
+            });
+        }
+
+        ranked.sort_by(|a, b| {
+            b.opportunity_cost_score
+                .partial_cmp(&a.opportunity_cost_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // Pairwise Tail-Dependence / Stress-Correlation Cluster Deduplication (watchlist-review & correlation-analysis)
+        let mut accepted: Vec<(Symbol, Side)> = Vec::new();
+        for opp in &mut ranked {
+            let mut redundant_with: Option<(Symbol, f64)> = None;
+            for (acc_sym, acc_side) in &accepted {
+                if *acc_side != opp.side {
+                    continue;
+                }
+                let pair_corr = pairwise_stress_corr
+                    .get(&(opp.symbol.clone(), acc_sym.clone()))
+                    .or_else(|| pairwise_stress_corr.get(&(acc_sym.clone(), opp.symbol.clone())))
+                    .copied()
+                    .unwrap_or(0.0);
+                if pair_corr >= 0.80 {
+                    redundant_with = Some((acc_sym.clone(), pair_corr));
+                    break;
+                }
+            }
+            if let Some((leader, c)) = redundant_with {
+                opp.cluster_deduplicated = true;
+                opp.opportunity_cost_score = if opp.opportunity_cost_score > 0.0 {
+                    opp.opportunity_cost_score * 0.35
+                } else {
+                    opp.opportunity_cost_score * 1.35
+                };
+                opp.rationale.push_str(&format!(
+                    " [cluster-dedup: stress_corr={:.2} with {}]",
+                    c, leader
+                ));
+            } else {
+                accepted.push((opp.symbol.clone(), opp.side));
+            }
+        }
+
+        ranked.sort_by(|a, b| {
+            b.opportunity_cost_score
+                .partial_cmp(&a.opportunity_cost_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        ranked
+    }
+
+    /// Backward-compatible Opportunity Cost ranking wrapper.
+    pub fn rank_opportunities(
+        &self,
+        inputs: &[(MultiScenarioPrediction, LiquidityAnalysis, f64, f64)],
+        taker_fee_bps: f64,
+    ) -> Vec<RankedOpportunity> {
+        let converted: Vec<OpportunityInput> = inputs
+            .iter()
+            .map(|(pred, liq, corr, rr)| OpportunityInput {
+                prediction: pred.clone(),
+                liquidity: liq.clone(),
+                max_corr_with_open: *corr,
+                est_rr: *rr,
+                relative_strength_vs_btc: 0.0,
+            })
+            .collect();
+        self.rank_opportunities_smart(
+            &converted,
+            &MarketBreadthContext::default(),
+            &HashMap::new(),
+            taker_fee_bps,
+        )
+    }
+}

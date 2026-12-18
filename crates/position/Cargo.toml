@@ -1,0 +1,11 @@
+[package]
+name = "position"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+domain.workspace = true
+rust_decimal.workspace = true
+serde_json.workspace = true
+uuid.workspace = true

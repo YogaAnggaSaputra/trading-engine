@@ -1,0 +1,18 @@
+[package]
+name = "prediction"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+derivatives.workspace = true
+domain.workspace = true
+liquidity.workspace = true
+market-structure.workspace = true
+order-flow.workspace = true
+quantitative.workspace = true
+regime.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+utoipa.workspace = true
+uuid.workspace = true

@@ -1,0 +1,21 @@
+[Unit]
+Description=Autonomous Trading Engine On-Demand Research Worker (P6-P7 Bounded)
+After=trading-engine.service
+
+[Service]
+Type=oneshot
+User=trader
+Group=trader
+WorkingDirectory=/opt/trading-engine
+ExecStart=/opt/trading-engine/bin/trading-engine-research --config /etc/trading-engine/production.toml --symbol BTCUSDT --folds 4
+
+# Strict P6-P7 Resource Caps: NEVER starve P0-P2 live trading daemon!
+Nice=15
+IOSchedulingClass=idle
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=55%
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/trading-engine /var/log/trading-engine

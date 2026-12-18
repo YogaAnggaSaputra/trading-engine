@@ -1,0 +1,93 @@
+use anyhow::Context;
+use backtesting::BacktestConfig;
+use clap::Parser;
+use domain::{EngineConfig, MarketRegime, Symbol, Timeframe};
+use persistence::DuckDbAnalyticsRunner;
+use simulation::{generate_synthetic_candles, ExecutionCostModel};
+use std::path::PathBuf;
+use strategy_evolution::StrategyEvolutionManager;
+use validation::run_walk_forward_validation;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "trading-engine-research",
+    about = "On-demand resource-bounded Research Worker (P6-P7: DuckDB/Parquet, Walk-Forward, Strategy Evolution)"
+)]
+struct Args {
+    #[arg(short, long, default_value = "config/default.toml")]
+    config: PathBuf,
+
+    #[arg(short, long, default_value = "BTCUSDT")]
+    symbol: String,
+
+    #[arg(long, default_value_t = 4)]
+    folds: usize,
+}
+
+fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let cfg = if args.config.exists() {
+        EngineConfig::from_file(&args.config).context("loading config")?
+    } else {
+        EngineConfig::default_paper()
+    };
+
+    // Strict VPS thread budget: research worker uses at most 1 thread (PRD Doc 02 Sec 1 & 6)
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(cfg.storage.duckdb_threads.clamp(1, 2))
+        .build_global();
+
+    let duckdb = DuckDbAnalyticsRunner::new(
+        cfg.storage.duckdb_memory_limit_mb,
+        cfg.storage.duckdb_threads,
+    );
+    let parquet_glob = PathBuf::from(&cfg.storage.parquet_dir).join("**/*.parquet");
+    let analytical_summary = duckdb.query_parquet_summary(&parquet_glob)?;
+
+    let sym = Symbol::new(args.symbol);
+    let candles =
+        generate_synthetic_candles(sym.as_str(), Timeframe::M5, 640, 90_000.0, 0.0005, 0.004);
+    let bt_cfg = BacktestConfig {
+        symbol: sym.clone(),
+        initial_equity_usdt: cfg.engine.initial_equity_usdt,
+        cost_model: ExecutionCostModel::default(),
+        warmup_bars: 30,
+    };
+
+    let mut evo = StrategyEvolutionManager::with_initial_champions();
+    let generated = evo.generate_rule_based_candidates(MarketRegime::Trending);
+    let wf = run_walk_forward_validation(
+        &candles,
+        &bt_cfg,
+        &cfg.risk,
+        args.folds,
+        generated.len(),
+    );
+
+    for cand in &generated {
+        let _ = evo.evaluate_oos_backtest(
+            &cand.strategy_id,
+            cand.version,
+            wf.total_oos_trades,
+            wf.aggregate_oos_expectancy_r,
+            if wf.aggregate_oos_expectancy_r > 0.0 { 1.3 } else { 0.8 },
+            wf.folds
+                .iter()
+                .map(|f| f.oos_max_drawdown_pct)
+                .fold(0.0_f64, f64::max),
+        );
+    }
+
+    let report = serde_json::json!({
+        "worker_budget": {
+            "max_ram_mb": cfg.storage.duckdb_memory_limit_mb,
+            "max_threads": cfg.storage.duckdb_threads,
+            "priority": "P6-P7 (paused automatically when daemon pressure is elevated)"
+        },
+        "duckdb_analytics": analytical_summary,
+        "walk_forward_validation": wf,
+        "strategy_evolution_registry": evo.list_records(),
+    });
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}

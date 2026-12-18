@@ -1,0 +1,91 @@
+# Production configuration template (copy to config/production.toml, never commit secrets)
+# Requires passing all 15 Crisis Simulations and Paper Trading validation gates.
+
+[engine]
+name = "autonomous-quant-futures-engine-prod"
+mode = "paper" # Flip to "live" ONLY after Gate 1-5 validation passes
+initial_equity_usdt = "1000"
+scan_interval_ms = 5000
+position_guardian_interval_ms = 250
+reconciliation_interval_secs = 15
+stale_data_max_age_ms = 5000
+max_clock_drift_ms = 500
+max_network_latency_ms = 1000
+rayon_threads = 1
+
+[exchange]
+name = "binance_futures"
+rest_base_url = "https://fapi.binance.com"
+ws_base_url = "wss://fstream.binance.com"
+testnet = false
+testnet_rest_base_url = "https://testnet.binancefuture.com"
+testnet_ws_base_url = "wss://stream.binancefuture.com"
+recv_window_ms = 5000
+max_weight_per_minute = 2400
+reserved_p0_weight = 600
+maker_fee_bps = "2.0"
+taker_fee_bps = "5.0"
+default_margin_type = "ISOLATED"
+use_exchange_side_hard_sl = true
+default_trigger_type = "MARK_PRICE"
+universe = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT"]
+
+[scanner]
+broad_limit = 500
+candidate_limit = 50
+deep_limit = 10
+min_24h_quote_volume_usdt = "50000000"
+max_spread_bps = "8.0"
+ring_buffer_candles = 512
+ring_buffer_trades = 2048
+ring_buffer_snapshots = 256
+
+[risk]
+max_risk_per_trade_pct = "0.50"
+max_daily_drawdown_pct = "2.5"
+max_weekly_drawdown_pct = "6.0"
+max_total_drawdown_pct = "12.0"
+max_leverage_hard_cap = "5"
+min_leverage_policy = "1"
+max_open_positions = 3
+max_portfolio_exposure_pct = "100.0"
+mandatory_margin_reserve_pct = "40.0"
+max_correlated_exposure_pct = "50.0"
+correlation_threshold = 0.70
+max_trades_per_day = 8
+losing_streak_defensive_threshold = 2
+losing_streak_preservation_threshold = 4
+max_uncertainty_for_entry = 0.40
+min_net_rr_ratio = "1.8"
+signal_half_life_secs = 900
+kill_switch_enabled = false
+
+[storage]
+sqlite_path = "/var/lib/trading-engine/engine.db"
+parquet_dir = "/var/lib/trading-engine/parquet"
+logs_dir = "/var/log/trading-engine"
+retention_days = 60
+max_storage_gb = 42.0
+min_free_storage_gb = 15.0
+duckdb_memory_limit_mb = 512
+duckdb_threads = 1
+
+[resources]
+total_vps_ram_mb = 4096
+app_ram_budget_mb = 1024
+worker_ram_budget_mb = 512
+cpu_throttle_threshold_pct = 70.0
+cpu_critical_threshold_pct = 88.0
+ram_throttle_threshold_pct = 78.0
+ram_critical_threshold_pct = 90.0
+
+[api]
+bind_addr = "127.0.0.1:8080"
+enable_openapi = true
+hmac_window_secs = 30
+rate_limit_rpm = 60
+
+[notification]
+enabled = true
+webhook_url = ""
+store_in_db = true

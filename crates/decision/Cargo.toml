@@ -1,0 +1,18 @@
+[package]
+name = "decision"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+adaptive-learning.workspace = true
+chrono.workspace = true
+domain.workspace = true
+entry-intelligence.workspace = true
+liquidity.workspace = true
+prediction.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strategy.workspace = true
+utoipa.workspace = true
+uuid.workspace = true

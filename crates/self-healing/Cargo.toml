@@ -1,0 +1,16 @@
+[package]
+name = "self-healing"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+domain.workspace = true
+market-data.workspace = true
+observability.workspace = true
+persistence.workspace = true
+resource-guardian.workspace = true
+risk.workspace = true
+serde.workspace = true
+tracing.workspace = true
+utoipa.workspace = true

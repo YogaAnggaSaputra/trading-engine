@@ -1,0 +1,14 @@
+[package]
+name = "security"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+domain.workspace = true
+hex.workspace = true
+hmac.workspace = true
+serde.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+utoipa.workspace = true
