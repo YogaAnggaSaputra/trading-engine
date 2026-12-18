@@ -1,7 +1,11 @@
 import React from 'react';
 import { ShieldCheck, Wrench } from 'lucide-react';
 import type { LifecycleStage, ObservatorySnapshot } from '../types/observatory';
+import { InfoTip } from '../components/InfoTip';
+import { MeterBar } from '../components/MeterBar';
+import { PriceLadder } from '../components/PriceLadder';
 import {
+  fmtDuration,
   fmtPrice,
   fmtSigned,
   fmtTime,
@@ -9,28 +13,36 @@ import {
   humanizeCode,
   toNum,
 } from '../lib/format';
+import {
+  fmtCountdown,
+  tr,
+  translateLifecycleStage,
+  type Lang,
+} from '../lib/i18n';
 
-const FSM_STAGES: Array<{ id: LifecycleStage; short: string }> = [
-  { id: 'pre_entry', short: 'PRE_ENT' },
-  { id: 'entry_timing', short: 'TIMING' },
-  { id: 'execution', short: 'EXEC' },
-  { id: 'post_entry', short: 'POST_ENT' },
-  { id: 'pre_tp', short: 'PRE_TP' },
-  { id: 'at_tp', short: 'AT_TP' },
-  { id: 'post_tp', short: 'POST_TP' },
-  { id: 'pre_sl', short: 'PRE_SL' },
-  { id: 'exit', short: 'EXIT' },
-  { id: 'post_exit', short: 'POST_EX' },
-  { id: 'post_trade', short: 'LEARN' },
+const FSM_STAGES: LifecycleStage[] = [
+  'pre_entry',
+  'entry_timing',
+  'execution',
+  'post_entry',
+  'pre_tp',
+  'at_tp',
+  'post_tp',
+  'pre_sl',
+  'exit',
+  'post_exit',
+  'post_trade',
 ];
 
 interface Props {
   snapshot: ObservatorySnapshot;
   onInspectMarket: (symbol: string) => void;
+  lang: Lang;
 }
 
-export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket }) => {
+export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket, lang }) => {
   const positions = snapshot.active_positions;
+  const liveMeta = snapshot.position_live_meta ?? {};
   const recon = snapshot.last_reconciliation;
 
   return (
@@ -40,49 +52,49 @@ export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket
         <div className="section-header">
           <h1 className="section-title">
             <ShieldCheck size={16} strokeWidth={1.65} />
-            Active Positions &amp; 11-Stage Lifecycle Guardian
+            {tr(lang, 'Posisi Aktif & Lifecycle Guardian', 'Active Positions & Lifecycle Guardian')}
           </h1>
           <span className="mono ink-muted" style={{ fontSize: '0.78rem' }}>
-            {positions.length} open · Unrealized{' '}
+            {positions.length} {tr(lang, 'terbuka', 'open')} · uPnL{' '}
             <span className={toNum(snapshot.portfolio.total_unrealized_pnl) >= 0 ? 'ink-emerald' : 'ink-scarlet'}>
               {fmtUsdt(snapshot.portfolio.total_unrealized_pnl, true)}
             </span>{' '}
-            · Exposure {snapshot.portfolio.exposure_pct_of_equity}%
+            · {tr(lang, 'Eksposur', 'Exposure')} {snapshot.portfolio.exposure_pct_of_equity}%
           </span>
         </div>
 
         {positions.length === 0 ? (
           <div className="empty-state">
-            <strong>No open positions right now</strong>
-            The engine enforces Hard Stop Loss invariance (monotonically tightening, never widening)
-            and mandatory reduce-only exits on every position opened by Station 10.
+            <strong>{tr(lang, 'Tidak ada posisi aktif sekarang', 'No open positions right now')}</strong>
+            {tr(
+              lang,
+              'Setiap posisi yang dibuka otomatis dilengkapi Hard Stop Loss di server Binance (hanya boleh makin ketat, tidak pernah dilebarkan) dan exit reduce-only wajib.',
+              'The engine enforces Hard Stop Loss invariance (monotonically tightening, never widening) and mandatory reduce-only exits on every position.',
+            )}
           </div>
         ) : (
           <div>
             {positions.map((pos) => {
-              const currentIdx = FSM_STAGES.findIndex((s) => s.id === pos.stage);
+              const currentIdx = FSM_STAGES.findIndex((s) => s === pos.stage);
+              const meta = liveMeta[pos.symbol];
+              const stageInfo = translateLifecycleStage(pos.stage, lang);
               const thesisTone =
                 pos.thesis.current_health === 'intact'
                   ? 'emerald'
                   : pos.thesis.current_health === 'weakening'
                     ? 'amber'
                     : 'scarlet';
+              const upnl = meta ? toNum(meta.unrealized_pnl_usdt) : 0;
+              const roe = meta ? toNum(meta.unrealized_roe_pct) : 0;
+              const ur = meta ? toNum(meta.unrealized_r) : 0;
               return (
                 <div
                   key={pos.position_id}
                   style={{ padding: '16px 18px', borderBottom: '1px solid var(--seam)' }}
                 >
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 12,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                      <span className="mono" style={{ fontSize: '1.05rem', fontWeight: 700 }}>
+                  <div className="pos-head-row">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      <span className="mono" style={{ fontSize: '1.06rem', fontWeight: 700 }}>
                         {pos.symbol}
                       </span>
                       <span className={`tag ${pos.side === 'LONG' ? 'emerald' : 'scarlet'}`}>
@@ -90,57 +102,74 @@ export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket
                       </span>
                       <span className="tag cobalt mono">{pos.strategy_id}</span>
                       <span className={`tag ${thesisTone}`}>
-                        Thesis: {humanizeCode(pos.thesis.current_health)}
+                        {tr(lang, 'Tesis', 'Thesis')}: {humanizeCode(pos.thesis.current_health)}
                       </span>
                       {pos.tp1_hit && <span className="tag emerald">TP1 Hit</span>}
                       {pos.tp2_hit && <span className="tag emerald">TP2 Hit</span>}
                       {pos.windfall_harvested && <span className="tag amber">Windfall</span>}
                     </div>
-                    <button
-                      type="button"
-                      className="btn"
-                      onClick={() => onInspectMarket(pos.symbol)}
-                    >
-                      Inspect Chart &amp; SL/TP Lines
-                    </button>
-                  </div>
-
-                  {/* 11-Stage Lifecycle FSM Strip */}
-                  <div className="fsm-strip" aria-label="11-stage position lifecycle">
-                    {FSM_STAGES.map((st, idx) => (
-                      <div
-                        key={st.id}
-                        className={`fsm-cell ${
-                          idx === currentIdx ? 'current' : idx < currentIdx ? 'passed' : ''
-                        }`}
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      {meta && (
+                        <span
+                          className={`mono ${upnl >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}
+                          style={{ fontWeight: 700, fontSize: '0.96rem' }}
+                        >
+                          {fmtUsdt(upnl, true)} ({fmtSigned(roe, 1, '%')} · {fmtSigned(ur, 2, 'R')})
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => onInspectMarket(pos.symbol)}
                       >
-                        {st.short}
-                      </div>
-                    ))}
+                        {tr(lang, 'Buka Chart & SL/TP', 'Inspect Chart & SL/TP')}
+                      </button>
+                    </div>
                   </div>
 
-                  <div
-                    className="mono"
-                    style={{
-                      display: 'grid',
-                      gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
-                      gap: 12,
-                      fontSize: '0.78rem',
-                      marginTop: 10,
-                    }}
-                  >
+                  {/* Visual Price Ladder (Hard SL <-> Active SL/BE <-> Entry <-> Live Mark <-> TP1/TP2) */}
+                  <PriceLadder pos={pos} meta={meta} lang={lang} />
+
+                  {/* Scrollable Human-Readable 11-Stage Lifecycle FSM Strip */}
+                  <div className="fsm-scroll-wrap">
+                    <div className="fsm-strip" aria-label="11-stage position lifecycle">
+                      {FSM_STAGES.map((st, idx) => {
+                        const info = translateLifecycleStage(st, lang);
+                        return (
+                          <div
+                            key={st}
+                            className={`fsm-cell ${
+                              idx === currentIdx ? 'current' : idx < currentIdx ? 'passed' : ''
+                            }`}
+                            title={info.desc}
+                          >
+                            {info.short}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: '0.76rem', color: 'var(--ink-secondary)', marginBottom: 10 }}>
+                    <strong>{tr(lang, 'Tahap Sekarang', 'Current Stage')}:</strong> {stageInfo.short} — {stageInfo.desc}
+                  </div>
+
+                  {/* Complete Per-Position Live Telemetry Grid */}
+                  <div className="grid-auto-4 mono" style={{ fontSize: '0.78rem', marginTop: 10 }}>
                     <div>
-                      <div className="kv-label">Entry / Qty Rem</div>
+                      <div className="kv-label">{tr(lang, 'Entry / Sisa Qty', 'Entry / Qty Rem')}</div>
                       <div>
                         {fmtPrice(pos.entry_price)} · {pos.remaining_quantity}/{pos.quantity}
                       </div>
                     </div>
                     <div>
-                      <div className="kv-label">Hard SL (Immutable Floor)</div>
+                      <div className="kv-label">
+                        {tr(lang, 'Hard SL (Mutlak)', 'Hard SL (Immutable)')}
+                        <InfoTip tipKey="hard_sl" lang={lang} />
+                      </div>
                       <div className="ink-scarlet">{fmtPrice(pos.hard_sl)}</div>
                     </div>
                     <div>
-                      <div className="kv-label">Active SL (Trailing/BE)</div>
+                      <div className="kv-label">{tr(lang, 'SL Aktif (BE/Trail)', 'Active SL (BE/Trail)')}</div>
                       <div className="ink-amber">{fmtPrice(pos.active_sl)}</div>
                     </div>
                     <div>
@@ -150,6 +179,42 @@ export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket
                         {fmtPrice(pos.tp_plan.tp3_price)}
                       </div>
                     </div>
+                    {meta && (
+                      <>
+                        <div>
+                          <div className="kv-label">{tr(lang, 'Notional / Margin', 'Notional / Margin')}</div>
+                          <div>
+                            {fmtUsdt(meta.notional_usdt)} / {fmtUsdt(meta.margin_used_usdt)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="kv-label">
+                            {tr(lang, 'Est. Likuidasi', 'Est. Liquidation')}
+                            <InfoTip tipKey="liquidation" lang={lang} />
+                          </div>
+                          <div className="ink-amber">
+                            {fmtPrice(meta.estimated_liquidation_price)} ({meta.liquidation_distance_pct}%)
+                          </div>
+                        </div>
+                        <div>
+                          <div className="kv-label">
+                            {tr(lang, 'Funding Berikutnya', 'Next Funding')}
+                            <InfoTip tipKey="funding" lang={lang} />
+                          </div>
+                          <div>
+                            {fmtCountdown(meta.next_funding_time, lang)} · Est {fmtUsdt(meta.estimated_next_funding_usdt, true)}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="kv-label">{tr(lang, 'Proteksi Exchange', 'Exchange Orders')}</div>
+                          <div style={{ fontSize: '0.72rem' }}>
+                            SL: <span className={pos.exchange_sl_order_id ? 'ink-emerald' : 'ink-scarlet'}>{pos.exchange_sl_order_id ? 'AKTIF' : 'NONE'}</span>
+                            {' · '}
+                            WTP: <span className={pos.exchange_tp_ceiling_order_id ? 'ink-cobalt' : 'ink-muted'}>{pos.exchange_tp_ceiling_order_id ? 'AKTIF' : '—'}</span>
+                          </div>
+                        </div>
+                      </>
+                    )}
                     <div>
                       <div className="kv-label">MFE / MAE (R)</div>
                       <div>
@@ -158,12 +223,25 @@ export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket
                       </div>
                     </div>
                     <div>
-                      <div className="kv-label">Realized / Fees</div>
+                      <div className="kv-label">{tr(lang, 'Realized / Fee / Funding', 'Realized / Fees / Fund')}</div>
                       <div>
-                        {fmtUsdt(pos.realized_pnl, true)} / {fmtUsdt(pos.fees_paid)}
+                        {fmtUsdt(pos.realized_pnl, true)} / {fmtUsdt(pos.fees_paid)} / {fmtUsdt(pos.funding_paid)}
                       </div>
                     </div>
                   </div>
+
+                  {/* Hold Time vs max_hold_secs progress meter */}
+                  {meta && meta.hold_max_secs > 0 && (
+                    <div style={{ marginTop: 10, maxWidth: 420 }}>
+                      <MeterBar
+                        label={tr(lang, 'Durasi Hold (Batas Time-Based Exit)', 'Hold Duration (Time-Based Exit Cap)')}
+                        value={meta.hold_elapsed_secs}
+                        max={meta.hold_max_secs}
+                        rightText={`${fmtDuration(meta.hold_elapsed_secs)} / ${fmtDuration(meta.hold_max_secs)}`}
+                        compact
+                      />
+                    </div>
+                  )}
 
                   {pos.thesis.invalidation_reasons.length > 0 && (
                     <div className="ink-amber" style={{ fontSize: '0.76rem', marginTop: 8 }}>
@@ -269,10 +347,7 @@ export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket
           <div className="pane-body" style={{ borderBottom: '1px solid var(--seam)' }}>
             {recon ? (
               <>
-                <div
-                  className="mono"
-                  style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10, fontSize: '0.78rem' }}
-                >
+                <div className="grid-auto-3 mono" style={{ fontSize: '0.78rem' }}>
                   <div>
                     <div className="kv-label">Local / Exchange</div>
                     <div>

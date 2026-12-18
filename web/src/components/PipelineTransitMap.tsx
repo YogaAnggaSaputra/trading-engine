@@ -146,10 +146,10 @@ export const PipelineTransitMap: React.FC<Props> = ({
     selectedCandidate.timing_verdict?.toLowerCase().includes('pullback');
 
   const routeColor = candSuccess
-    ? '#2ebe7b'
+    ? '#2ec486'
     : candPullback
-      ? '#e6a33e'
-      : '#e8544e';
+      ? '#eab34b'
+      : '#f0645e';
 
   return (
     <div className="transit-stage-wrap">
@@ -189,15 +189,15 @@ export const PipelineTransitMap: React.FC<Props> = ({
           width="94"
           height="20"
           rx="2"
-          fill="#121e30"
-          stroke="rgba(230,163,62,0.45)"
+          fill="#141b26"
+          stroke="rgba(234,179,75,0.45)"
           strokeWidth="1"
         />
         <text
           x="639"
           y="30"
           textAnchor="middle"
-          fill="#f3c16e"
+          fill="#f2c978"
           fontFamily="JetBrains Mono, monospace"
           fontSize="10"
           fontWeight="600"
@@ -329,7 +329,7 @@ export const PipelineTransitMap: React.FC<Props> = ({
           y1={mainY}
           x2={PIPELINE_STATIONS[PIPELINE_STATIONS.length - 1].x}
           y2={mainY}
-          stroke={selectedCandidate ? 'rgba(74,148,236,0.28)' : '#4a94ec'}
+          stroke={selectedCandidate ? 'rgba(91,164,245,0.28)' : '#5ba4f5'}
           strokeWidth={selectedCandidate ? 3 : 4}
           strokeLinecap="round"
         />
@@ -341,7 +341,7 @@ export const PipelineTransitMap: React.FC<Props> = ({
             y1={mainY}
             x2={PIPELINE_STATIONS[9].x}
             y2={mainY}
-            stroke="#2ebe7b"
+            stroke="#2ec486"
             strokeWidth="4.5"
           />
         )}
@@ -366,15 +366,15 @@ export const PipelineTransitMap: React.FC<Props> = ({
           const isOnCandidateRoute = selectedCandidate ? idx <= candMaxIdx : false;
           const isCandidateStop = selectedCandidate ? idx === candMaxIdx : false;
 
-          let ringColor = '#4a94ec';
+          let ringColor = '#5ba4f5';
           if (selectedCandidate) {
             if (isCandidateStop) ringColor = routeColor;
-            else if (isOnCandidateRoute) ringColor = '#4a94ec';
-            else ringColor = 'rgba(180,198,220,0.25)';
+            else if (isOnCandidateRoute) ringColor = '#5ba4f5';
+            else ringColor = 'rgba(193,205,220,0.25)';
           } else if (st.id === 's10_exec' && count > 0) {
-            ringColor = '#2ebe7b';
+            ringColor = '#2ec486';
           } else if (st.id === 's07_timing' && pullbackAddedCount > 0) {
-            ringColor = '#e6a33e';
+            ringColor = '#eab34b';
           }
 
           return (
@@ -399,15 +399,15 @@ export const PipelineTransitMap: React.FC<Props> = ({
                 width="44"
                 height="20"
                 rx="3"
-                fill={isSelected ? '#18273e' : '#0e1725'}
-                stroke={isSelected ? ringColor : 'rgba(224,236,250,0.16)'}
+                fill={isSelected ? '#1b2432' : '#10151e'}
+                stroke={isSelected ? ringColor : 'rgba(214,224,238,0.16)'}
                 strokeWidth={isSelected ? 1.5 : 1}
               />
               <text
                 x="0"
                 y="-26"
                 textAnchor="middle"
-                fill="#eff4fa"
+                fill="#f2f5f9"
                 fontFamily="JetBrains Mono, monospace"
                 fontSize="11"
                 fontWeight="600"
@@ -430,7 +430,7 @@ export const PipelineTransitMap: React.FC<Props> = ({
               <circle
                 className="station-ring"
                 r="10"
-                fill={isCandidateStop ? ringColor : '#0b1420'}
+                fill={isCandidateStop ? ringColor : '#090c11'}
                 stroke={ringColor}
                 strokeWidth="2.5"
               />
@@ -438,7 +438,7 @@ export const PipelineTransitMap: React.FC<Props> = ({
                 x="0"
                 y="3.5"
                 textAnchor="middle"
-                fill={isCandidateStop ? '#0a111b' : '#eff4fa'}
+                fill={isCandidateStop ? '#090c11' : '#f2f5f9'}
                 fontFamily="JetBrains Mono, monospace"
                 fontSize="8.5"
                 fontWeight="700"
@@ -451,7 +451,7 @@ export const PipelineTransitMap: React.FC<Props> = ({
                 x="0"
                 y="26"
                 textAnchor="middle"
-                fill={isSelected ? '#ffffff' : '#d5e3f4'}
+                fill={isSelected ? '#ffffff' : '#d5e0ee'}
                 fontFamily="Public Sans, sans-serif"
                 fontSize="11"
                 fontWeight="600"
@@ -462,7 +462,7 @@ export const PipelineTransitMap: React.FC<Props> = ({
                 x="0"
                 y="40"
                 textAnchor="middle"
-                fill="#849bb6"
+                fill="#8e9fb5"
                 fontFamily="Public Sans, sans-serif"
                 fontSize="9.5"
               >

@@ -80,4 +80,45 @@ pub trait ExchangeAdapter: Send + Sync {
 
     /// Measures recent observed network RTT latency in ms.
     fn last_latency_ms(&self) -> u64;
+
+    /// Returns currently observed exchange API rate-limit weight used in the rolling 1-minute window.
+    fn rate_limit_used_weight(&self) -> u32 {
+        0
+    }
+
+    /// Fetches recent realized fills (`userTrades`) for `symbol` since `since_ms` (for exact
+    /// reconciliation of exchange-side Hard SL, Trailing SL, and Windfall TP Ceiling closes).
+    async fn fetch_recent_symbol_fills(
+        &self,
+        _symbol: &Symbol,
+        _since_ms: i64,
+    ) -> Result<Vec<OrderFill>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches net funding income (`FUNDING_FEE` — positive = rebate earned, negative = fee paid)
+    /// for `symbol` since `since_ms`.
+    async fn fetch_funding_income(
+        &self,
+        _symbol: &Symbol,
+        _since_ms: i64,
+    ) -> Result<Decimal, DomainError> {
+        Ok(Decimal::ZERO)
+    }
+
+    /// Fetches net external account transfers (`TRANSFER` — positive = deposit, negative = withdrawal)
+    /// since `since_ms` so withdrawals while flat never trigger false drawdown breaches.
+    async fn fetch_recent_transfers(&self, _since_ms: i64) -> Result<Decimal, DomainError> {
+        Ok(Decimal::ZERO)
+    }
+
+    /// Creates a Binance Futures User Data Stream `listenKey` (None in Paper/Shadow mode).
+    async fn create_user_data_listen_key(&self) -> Result<Option<String>, DomainError> {
+        Ok(None)
+    }
+
+    /// Extends validity of the active User Data Stream `listenKey` (Binance requires keepalive < 60m).
+    async fn keepalive_user_data_listen_key(&self) -> Result<(), DomainError> {
+        Ok(())
+    }
 }

@@ -1,7 +1,8 @@
 use anyhow::Context;
 use backtesting::{run_backtest, BacktestConfig};
 use clap::{Parser, Subcommand};
-use domain::{EngineConfig, Symbol, Timeframe};
+use domain::{EngineConfig, ExecutionMode, PriorityLevel, Symbol, Timeframe};
+use exchange_adapter::{BinanceFuturesAdapter, ExchangeAdapter};
 use persistence::{ParquetHistoricalStore, SqliteStore};
 use simulation::{generate_synthetic_candles, ExecutionCostModel};
 use std::path::PathBuf;
@@ -53,9 +54,29 @@ enum Commands {
     },
     /// Generate a fresh bearer token & HMAC secret pair for Muse OpenAPI connector
     GenerateMuseCredentials,
+    /// Show concise local engine status from SQLite WAL (equity, open positions, kill switch, recent trades)
+    Status,
+    /// Activate local operator Kill Switch (daemon halts all new entries immediately)
+    TriggerKillSwitch {
+        #[arg(long, default_value = "Local operator CLI kill switch")]
+        reason: String,
+    },
+    /// Reset local operator Kill Switch to safe Recovery posture
+    ResetKillSwitch,
+    /// Emergency panic button: cancel all open orders & close all open Binance Futures positions via reduceOnly
+    EmergencyCloseAll {
+        #[arg(long, default_value_t = false)]
+        confirm: bool,
+    },
+    /// Create a consistent online WAL-safe backup of the SQLite database (`VACUUM INTO`)
+    BackupDb {
+        #[arg(short, long)]
+        out: PathBuf,
+    },
 }
 
-fn main() -> anyhow::Result<()> {
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let cfg = if cli.config.exists() {
         EngineConfig::from_file(&cli.config).context("loading config")?
@@ -178,6 +199,117 @@ fn main() -> anyhow::Result<()> {
             println!("TOKEN_SHA256_HASH={hash}");
             println!("# Scopes allowed: read_market, run_analysis, run_backtest, paper_trading, read_performance, propose_strategy_change");
             println!("# Permanently blocked: live_order_execution, reset_kill_switch, ssh_access, read_exchange_secrets, withdrawal");
+        }
+        Commands::Status => {
+            let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
+            let open_pos = store.load_open_positions()?;
+            let recent_trades = store.list_recent_trades(20)?;
+            let ks = store
+                .get_system_state("kill_switch_override")?
+                .unwrap_or_else(|| "none".into());
+            let risk_state = store
+                .get_system_state("portfolio_risk_state")?
+                .unwrap_or_else(|| "{}".into());
+            let op_mode = store
+                .load_operational_mode()?
+                .map(|m| format!("{m:?}"))
+                .unwrap_or_else(|| "Unknown".into());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "engine_name": cfg.engine.name,
+                    "execution_mode": cfg.engine.mode,
+                    "testnet": cfg.exchange.testnet,
+                    "operational_mode": op_mode,
+                    "kill_switch_override": ks,
+                    "open_positions": open_pos.len(),
+                    "open_symbols": open_pos.iter().map(|p| p.symbol.as_str()).collect::<Vec<_>>(),
+                    "recent_closed_trades": recent_trades.len(),
+                    "persisted_risk_state": serde_json::from_str::<serde_json::Value>(&risk_state).unwrap_or(serde_json::Value::Null),
+                }))?
+            );
+        }
+        Commands::TriggerKillSwitch { reason } => {
+            let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
+            let payload = serde_json::json!({
+                "active": true,
+                "reason": reason,
+                "updated_at": chrono::Utc::now().to_rfc3339(),
+            });
+            store.set_system_state("kill_switch_override", &payload.to_string())?;
+            println!("KILL SWITCH ACTIVATED in SQLite state ({reason}). Daemon will halt all new entries on next tick.");
+        }
+        Commands::ResetKillSwitch => {
+            let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
+            let payload = serde_json::json!({
+                "active": false,
+                "reason": "operator_reset_to_recovery",
+                "updated_at": chrono::Utc::now().to_rfc3339(),
+            });
+            store.set_system_state("kill_switch_override", &payload.to_string())?;
+            println!("KILL SWITCH RESET recorded in SQLite. Daemon will transition to Recovery posture on next tick.");
+        }
+        Commands::EmergencyCloseAll { confirm } => {
+            if !confirm {
+                anyhow::bail!(
+                    "Safety guard: pass `--confirm` explicitly to cancel all open orders and market-close all live positions."
+                );
+            }
+            if cfg.engine.mode != ExecutionMode::Live {
+                println!("Config mode is {:?} (not live); no live Binance positions touched.", cfg.engine.mode);
+                return Ok(());
+            }
+            let api_key = std::env::var("BINANCE_FUTURES_API_KEY")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .context("BINANCE_FUTURES_API_KEY required for emergency-close-all")?;
+            let api_secret = std::env::var("BINANCE_FUTURES_API_SECRET")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .context("BINANCE_FUTURES_API_SECRET required for emergency-close-all")?;
+            let adapter = BinanceFuturesAdapter::new(&cfg.exchange, Some(api_key), Some(api_secret))?;
+            let _ = adapter.sync_clock_offset().await;
+            let positions = adapter.fetch_open_positions().await?;
+            println!("Found {} open Binance Futures positions.", positions.len());
+            for pos in positions {
+                if pos.quantity <= rust_decimal::Decimal::ZERO {
+                    continue;
+                }
+                let _ = adapter.cancel_all_orders(&pos.symbol, PriorityLevel::P0).await;
+                let Some(side) = pos.side else { continue };
+                let cid = format!("EMG_{}", &Uuid::new_v4().simple().to_string()[..24]);
+                let req = domain::OrderRequest {
+                    client_order_id: cid.clone(),
+                    idempotency_key: cid,
+                    position_id: None,
+                    symbol: pos.symbol.clone(),
+                    side: side.exit_order_side(),
+                    order_type: domain::OrderType::Market,
+                    quantity: pos.quantity,
+                    price: None,
+                    stop_price: None,
+                    reduce_only: true,
+                    time_in_force: domain::TimeInForce::Ioc,
+                    trigger_type: domain::TriggerType::MarkPrice,
+                };
+                match adapter.place_order(&req, PriorityLevel::P0).await {
+                    Ok(fill) => println!("CLOSED {} {:?} qty={} @ {}", pos.symbol, side, fill.filled_qty, fill.avg_price),
+                    Err(e) => eprintln!("FAILED closing {}: {e}", pos.symbol),
+                }
+            }
+            let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
+            let payload = serde_json::json!({
+                "active": true,
+                "reason": "emergency_close_all_cli",
+                "updated_at": chrono::Utc::now().to_rfc3339(),
+            });
+            let _ = store.set_system_state("kill_switch_override", &payload.to_string());
+            println!("Emergency close complete; Kill Switch engaged to prevent immediate re-entry.");
+        }
+        Commands::BackupDb { out } => {
+            let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
+            store.backup_to_file(&out)?;
+            println!("Backed up SQLite WAL database cleanly to {}", out.display());
         }
     }
     Ok(())

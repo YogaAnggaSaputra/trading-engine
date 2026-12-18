@@ -45,6 +45,36 @@ pub enum BinanceWsMessage {
     Disconnected { reason: String },
 }
 
+/// Dynamic live control commands sent to the active Binance Futures Combined WebSocket stream
+/// so Top-500 scanner-discovered open positions & PullbackWatchlist pairs get <5ms Fast-Path feeds!
+#[derive(Debug, Clone)]
+pub enum WsControlCmd {
+    Subscribe(Vec<String>),
+    Unsubscribe(Vec<String>),
+}
+
+/// Parsed Binance Futures Private User Data Stream (`listenKey`) events for <100ms fill/SL/TP sync.
+#[derive(Debug, Clone)]
+pub enum BinanceUserDataEvent {
+    OrderTradeUpdate {
+        symbol: Symbol,
+        client_order_id: String,
+        order_status: String,
+        order_type: String,
+        avg_price: Decimal,
+        filled_qty: Decimal,
+        realized_profit: Decimal,
+        commission: Decimal,
+    },
+    AccountUpdate {
+        wallet_balance: Option<Decimal>,
+        reason: String,
+    },
+    ListenKeyExpired,
+    Connected,
+    Disconnected { reason: String },
+}
+
 #[derive(Debug, Clone)]
 pub enum ParsedBinanceStreamEvent {
     Candle(Candle),
@@ -265,79 +295,147 @@ impl BinanceFuturesAdapter {
         streams: Vec<String>,
         tx: mpsc::Sender<BinanceWsMessage>,
     ) -> tokio::task::JoinHandle<()> {
+        let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+        Self::spawn_combined_stream_dynamic(ws_base, streams, tx, cmd_rx)
+    }
+
+    /// Spawns a self-healing Binance Futures combined WebSocket stream supporting live
+    /// `SUBSCRIBE` / `UNSUBSCRIBE` commands (e.g. dynamically attaching Top-500 open positions
+    /// and PullbackWatchlist symbols for <5ms Fast-Path protection) and automatically
+    /// re-subscribing all active streams across reconnects!
+    pub fn spawn_combined_stream_dynamic(
+        ws_base: String,
+        initial_streams: Vec<String>,
+        tx: mpsc::Sender<BinanceWsMessage>,
+        mut cmd_rx: mpsc::Receiver<WsControlCmd>,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let stream_path = streams.join("/");
-            let url = format!("{}/stream?streams={}", ws_base.trim_end_matches('/'), stream_path);
+            let mut active_streams: std::collections::BTreeSet<String> =
+                initial_streams.into_iter().collect();
             let mut attempt: u32 = 0;
+            let mut req_id: u64 = 1;
 
             loop {
+                let stream_path = active_streams
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let url = format!("{}/stream?streams={}", ws_base.trim_end_matches('/'), stream_path);
                 match connect_async(&url).await {
                     Ok((ws_stream, _)) => {
                         if attempt > 0 {
                             let _ = tx.send(BinanceWsMessage::Reconnected { attempt }).await;
                         }
                         attempt = 0;
-                        info!(url = %url, "Connected to Binance Futures WebSocket stream");
+                        info!(url = %url, count = active_streams.len(), "Connected to Binance Futures WebSocket stream");
                         let (mut write, mut read) = ws_stream.split();
                         loop {
-                            match tokio::time::timeout(Duration::from_secs(60), read.next()).await {
-                                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
-                                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                                        if tx.send(BinanceWsMessage::RawJson(val)).await.is_err() {
-                                            return;
+                            tokio::select! {
+                                maybe_cmd = cmd_rx.recv() => {
+                                    if let Some(cmd) = maybe_cmd {
+                                        let (method, params): (&str, Vec<String>) = match cmd {
+                                            WsControlCmd::Subscribe(list) => {
+                                                let mut added = Vec::new();
+                                                for s in list {
+                                                    if active_streams.insert(s.clone()) {
+                                                        added.push(s);
+                                                    }
+                                                }
+                                                ("SUBSCRIBE", added)
+                                            }
+                                            WsControlCmd::Unsubscribe(list) => {
+                                                let mut removed = Vec::new();
+                                                for s in list {
+                                                    if active_streams.remove(&s) {
+                                                        removed.push(s);
+                                                    }
+                                                }
+                                                ("UNSUBSCRIBE", removed)
+                                            }
+                                        };
+                                        if !params.is_empty() {
+                                            req_id = req_id.wrapping_add(1);
+                                            let frame = serde_json::json!({
+                                                "method": method,
+                                                "params": params,
+                                                "id": req_id
+                                            });
+                                            if let Err(e) = write
+                                                .send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string()))
+                                                .await
+                                            {
+                                                warn!(error = %e, method, "Dynamic WS control frame failed; reconnecting");
+                                                let _ = tx
+                                                    .send(BinanceWsMessage::Disconnected {
+                                                        reason: format!("ws {method} failed: {e}"),
+                                                    })
+                                                    .await;
+                                                break;
+                                            }
                                         }
                                     }
                                 }
-                                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload)))) => {
-                                    // Binance Futures WS drops idle/un-ponged clients; reply immediately!
-                                    if let Err(e) = write
-                                        .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
-                                        .await
-                                    {
-                                        warn!(error = %e, "Binance WS pong send failed");
-                                        let _ = tx
-                                            .send(BinanceWsMessage::Disconnected {
-                                                reason: format!("pong failed: {e}"),
-                                            })
-                                            .await;
-                                        break;
+                                frame = tokio::time::timeout(Duration::from_secs(60), read.next()) => {
+                                    match frame {
+                                        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                                            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                                if tx.send(BinanceWsMessage::RawJson(val)).await.is_err() {
+                                                    return;
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(payload)))) => {
+                                            if let Err(e) = write
+                                                .send(tokio_tungstenite::tungstenite::Message::Pong(payload))
+                                                .await
+                                            {
+                                                warn!(error = %e, "Binance WS pong send failed");
+                                                let _ = tx
+                                                    .send(BinanceWsMessage::Disconnected {
+                                                        reason: format!("pong failed: {e}"),
+                                                    })
+                                                    .await;
+                                                break;
+                                            }
+                                        }
+                                        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(reason)))) => {
+                                            let _ = tx
+                                                .send(BinanceWsMessage::Disconnected {
+                                                    reason: format!("{reason:?}"),
+                                                })
+                                                .await;
+                                            break;
+                                        }
+                                        Ok(Some(Err(e))) => {
+                                            warn!(error = %e, "Binance WS read error");
+                                            let _ = tx
+                                                .send(BinanceWsMessage::Disconnected {
+                                                    reason: e.to_string(),
+                                                })
+                                                .await;
+                                            break;
+                                        }
+                                        Ok(None) => {
+                                            let _ = tx
+                                                .send(BinanceWsMessage::Disconnected {
+                                                    reason: "stream ended cleanly (e.g. 24h Binance rotation)".into(),
+                                                })
+                                                .await;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            warn!("Binance WS silent timeout (60s with no frame/ping) -> reconnecting");
+                                            let _ = tx
+                                                .send(BinanceWsMessage::Disconnected {
+                                                    reason: "60s silent TCP blackhole timeout".into(),
+                                                })
+                                                .await;
+                                            break;
+                                        }
+                                        _ => {}
                                     }
                                 }
-                                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(reason)))) => {
-                                    let _ = tx
-                                        .send(BinanceWsMessage::Disconnected {
-                                            reason: format!("{reason:?}"),
-                                        })
-                                        .await;
-                                    break;
-                                }
-                                Ok(Some(Err(e))) => {
-                                    warn!(error = %e, "Binance WS read error");
-                                    let _ = tx
-                                        .send(BinanceWsMessage::Disconnected {
-                                            reason: e.to_string(),
-                                        })
-                                        .await;
-                                    break;
-                                }
-                                Ok(None) => {
-                                    let _ = tx
-                                        .send(BinanceWsMessage::Disconnected {
-                                            reason: "stream ended cleanly (e.g. 24h Binance rotation)".into(),
-                                        })
-                                        .await;
-                                    break;
-                                }
-                                Err(_) => {
-                                    warn!("Binance WS silent timeout (60s with no frame/ping) -> reconnecting");
-                                    let _ = tx
-                                        .send(BinanceWsMessage::Disconnected {
-                                            reason: "60s silent TCP blackhole timeout".into(),
-                                        })
-                                        .await;
-                                    break;
-                                }
-                                _ => {}
                             }
                         }
                     }
@@ -349,6 +447,98 @@ impl BinanceFuturesAdapter {
                 let base_backoff_ms = (500u64 << attempt.min(6)).min(30_000);
                 let jitter_ms = rand::random::<u64>() % 500;
                 tokio::time::sleep(Duration::from_millis(base_backoff_ms + jitter_ms)).await;
+            }
+        })
+    }
+
+    /// Spawns a self-healing Binance Futures Private User Data Stream (`listenKey`) receiving
+    /// <100ms `ORDER_TRADE_UPDATE` & `ACCOUNT_UPDATE` notifications (Hard SL, Windfall TP, fills).
+    pub fn spawn_user_data_stream(
+        ws_base: String,
+        exchange: std::sync::Arc<dyn ExchangeAdapter>,
+        tx: mpsc::Sender<BinanceUserDataEvent>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut attempt: u32 = 0;
+            loop {
+                let listen_key = match exchange.create_user_data_listen_key().await {
+                    Ok(Some(k)) if !k.is_empty() => k,
+                    Ok(_) => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed creating Binance User Data listenKey; retrying");
+                        attempt = attempt.saturating_add(1);
+                        let backoff = (2_000u64 << attempt.min(4)).min(30_000);
+                        tokio::time::sleep(Duration::from_millis(backoff)).await;
+                        continue;
+                    }
+                };
+                let url = format!("{}/ws/{}", ws_base.trim_end_matches('/'), listen_key);
+                match connect_async(&url).await {
+                    Ok((ws_stream, _)) => {
+                        attempt = 0;
+                        info!("Connected to Binance Futures Private User Data Stream");
+                        let _ = tx.send(BinanceUserDataEvent::Connected).await;
+                        let (mut write, mut read) = ws_stream.split();
+                        let mut keepalive = tokio::time::interval(Duration::from_secs(25 * 60));
+                        keepalive.tick().await; // skip immediate first tick
+                        loop {
+                            tokio::select! {
+                                _ = keepalive.tick() => {
+                                    if let Err(e) = exchange.keepalive_user_data_listen_key().await {
+                                        warn!(error = %e, "User Data listenKey keepalive failed; reconnecting");
+                                        break;
+                                    }
+                                }
+                                frame = tokio::time::timeout(Duration::from_secs(90), read.next()) => {
+                                    match frame {
+                                        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                                            if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                                if let Some(ev) = parse_binance_user_data_payload(&val) {
+                                                    let expired = matches!(ev, BinanceUserDataEvent::ListenKeyExpired);
+                                                    if tx.send(ev).await.is_err() {
+                                                        return;
+                                                    }
+                                                    if expired {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Ping(p)))) => {
+                                            if write.send(tokio_tungstenite::tungstenite::Message::Pong(p)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))))
+                                        | Ok(Some(Err(_)))
+                                        | Ok(None) => {
+                                            let _ = tx.send(BinanceUserDataEvent::Disconnected {
+                                                reason: "user data stream closed".into(),
+                                            }).await;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            // Quiet private stream is normal when no orders fire; send client ping
+                                            if write.send(tokio_tungstenite::tungstenite::Message::Ping(vec![])).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        warn!(attempt, error = %e, "Binance User Data Stream connect failed");
+                    }
+                }
+                attempt = attempt.saturating_add(1);
+                let backoff = (1_000u64 << attempt.min(5)).min(30_000);
+                tokio::time::sleep(Duration::from_millis(backoff)).await;
             }
         })
     }
@@ -1002,6 +1192,168 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
     fn last_latency_ms(&self) -> u64 {
         self.last_latency_ms.load(Ordering::Relaxed)
     }
+
+    fn rate_limit_used_weight(&self) -> u32 {
+        self.rate_limiter.used_weight()
+    }
+
+    async fn fetch_recent_symbol_fills(
+        &self,
+        symbol: &Symbol,
+        since_ms: i64,
+    ) -> Result<Vec<OrderFill>, DomainError> {
+        let mut params = vec![
+            ("symbol".into(), symbol.as_str().to_string()),
+            ("limit".into(), "50".into()),
+        ];
+        if since_ms > 0 {
+            params.push(("startTime".into(), since_ms.to_string()));
+        }
+        let v = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/userTrades",
+                params,
+                5,
+                PriorityLevel::P1,
+            )
+            .await?;
+        let arr = v.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::with_capacity(arr.len());
+        for item in &arr {
+            let side = if item["side"].as_str() == Some("SELL") {
+                OrderSide::Sell
+            } else {
+                OrderSide::Buy
+            };
+            let qty = parse_dec_val(&item["qty"]);
+            let px = parse_dec_val(&item["price"]);
+            let fee = parse_dec_val(&item["commission"]).abs();
+            let ts_ms = item["time"].as_i64().unwrap_or(0);
+            out.push(OrderFill {
+                client_order_id: item["orderId"].to_string().trim_matches('"').to_string(),
+                exchange_order_id: item["id"].to_string().trim_matches('"').to_string(),
+                symbol: symbol.clone(),
+                side,
+                requested_qty: qty,
+                filled_qty: qty,
+                avg_price: px,
+                fee_usdt: fee,
+                status: OrderStatus::Filled,
+                timestamp: Utc
+                    .timestamp_millis_opt(ts_ms)
+                    .single()
+                    .unwrap_or_else(Utc::now),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_funding_income(
+        &self,
+        symbol: &Symbol,
+        since_ms: i64,
+    ) -> Result<Decimal, DomainError> {
+        let mut params = vec![
+            ("symbol".into(), symbol.as_str().to_string()),
+            ("incomeType".into(), "FUNDING_FEE".into()),
+            ("limit".into(), "100".into()),
+        ];
+        if since_ms > 0 {
+            params.push(("startTime".into(), since_ms.to_string()));
+        }
+        let v = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/income",
+                params,
+                30,
+                PriorityLevel::P2,
+            )
+            .await?;
+        let sum = v
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|row| parse_dec_val(&row["income"]))
+                    .sum::<Decimal>()
+            })
+            .unwrap_or(Decimal::ZERO);
+        Ok(sum)
+    }
+
+    async fn fetch_recent_transfers(&self, since_ms: i64) -> Result<Decimal, DomainError> {
+        let mut params = vec![
+            ("incomeType".into(), "TRANSFER".into()),
+            ("limit".into(), "50".into()),
+        ];
+        if since_ms > 0 {
+            params.push(("startTime".into(), since_ms.to_string()));
+        }
+        let v = self
+            .signed_request(
+                reqwest::Method::GET,
+                "/fapi/v1/income",
+                params,
+                30,
+                PriorityLevel::P2,
+            )
+            .await?;
+        let sum = v
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|row| parse_dec_val(&row["income"]))
+                    .sum::<Decimal>()
+            })
+            .unwrap_or(Decimal::ZERO);
+        Ok(sum)
+    }
+
+    async fn create_user_data_listen_key(&self) -> Result<Option<String>, DomainError> {
+        if self.api_key.is_none() {
+            return Ok(None);
+        }
+        let api_key = self.api_key.as_ref().unwrap();
+        self.rate_limiter.try_acquire(1, PriorityLevel::P1)?;
+        let url = format!("{}/fapi/v1/listenKey", self.rest_base);
+        let resp = self
+            .client
+            .post(&url)
+            .header("X-MBX-APIKEY", api_key.expose())
+            .send()
+            .await
+            .map_err(|e| DomainError::Exchange(format!("POST listenKey failed: {e}")))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| DomainError::Exchange(format!("read listenKey: {e}")))?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|e| DomainError::Exchange(format!("parse listenKey: {e}")))?;
+        Ok(v["listenKey"].as_str().map(|s| s.to_string()))
+    }
+
+    async fn keepalive_user_data_listen_key(&self) -> Result<(), DomainError> {
+        let Some(api_key) = self.api_key.as_ref() else {
+            return Ok(());
+        };
+        self.rate_limiter.try_acquire(1, PriorityLevel::P1)?;
+        let url = format!("{}/fapi/v1/listenKey", self.rest_base);
+        let resp = self
+            .client
+            .put(&url)
+            .header("X-MBX-APIKEY", api_key.expose())
+            .send()
+            .await
+            .map_err(|e| DomainError::Exchange(format!("PUT listenKey failed: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(DomainError::Exchange(format!(
+                "keepalive listenKey HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn parse_dec_val(v: &Value) -> Decimal {
@@ -1206,6 +1558,43 @@ pub fn parse_binance_ws_payload(raw: &Value) -> Option<ParsedBinanceStreamEvent>
                 timestamp: Utc.timestamp_millis_opt(ts_ms).single().unwrap_or_else(Utc::now),
             }))
         }
+        _ => None,
+    }
+}
+
+/// Parses Binance Futures Private User Data Stream payloads (`ORDER_TRADE_UPDATE`,
+/// `ACCOUNT_UPDATE`, `listenKeyExpired`).
+pub fn parse_binance_user_data_payload(raw: &Value) -> Option<BinanceUserDataEvent> {
+    let ev = raw.get("e")?.as_str()?;
+    match ev {
+        "ORDER_TRADE_UPDATE" => {
+            let o = raw.get("o")?;
+            let sym = Symbol::new(o.get("s")?.as_str()?);
+            Some(BinanceUserDataEvent::OrderTradeUpdate {
+                symbol: sym,
+                client_order_id: o["c"].as_str().unwrap_or_default().to_string(),
+                order_status: o["X"].as_str().unwrap_or_default().to_string(),
+                order_type: o["o"].as_str().unwrap_or_default().to_string(),
+                avg_price: parse_dec_val(&o["ap"]),
+                filled_qty: parse_dec_val(&o["z"]),
+                realized_profit: parse_dec_val(&o["rp"]),
+                commission: parse_dec_val(&o["n"]).abs(),
+            })
+        }
+        "ACCOUNT_UPDATE" => {
+            let a = raw.get("a")?;
+            let reason = a["m"].as_str().unwrap_or("UPDATE").to_string();
+            let wallet = a["B"].as_array().and_then(|arr| {
+                arr.iter()
+                    .find(|b| b["a"].as_str() == Some("USDT"))
+                    .map(|b| parse_dec_val(&b["wb"]))
+            });
+            Some(BinanceUserDataEvent::AccountUpdate {
+                wallet_balance: wallet,
+                reason,
+            })
+        }
+        "listenKeyExpired" => Some(BinanceUserDataEvent::ListenKeyExpired),
         _ => None,
     }
 }

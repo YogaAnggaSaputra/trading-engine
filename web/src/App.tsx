@@ -4,31 +4,34 @@ import {
   CandlestickChart as ChartIcon,
   FileText,
   FlaskConical,
+  LayoutDashboard,
   Lock,
   Pause,
   Play,
   RefreshCw,
+  Server,
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
 import { useObservatoryStream } from './hooks/useObservatoryStream';
+import { useUiPrefs } from './hooks/useUiPrefs';
+import { OverviewView } from './views/OverviewView';
 import { PipelineLiveView } from './views/PipelineLiveView';
 import { MarketChartView } from './views/MarketChartView';
 import { PositionsOrdersView } from './views/PositionsOrdersView';
 import { DecisionsTradesView } from './views/DecisionsTradesView';
 import { LearningRiskView } from './views/LearningRiskView';
 import { ResearchLabView } from './views/ResearchLabView';
-import { fmtUsdt, humanizeCode } from './lib/format';
-
-type WorkspaceTab =
-  | 'pipeline'
-  | 'market'
-  | 'positions'
-  | 'decisions'
-  | 'learning'
-  | 'research';
+import { MobileBottomNav, type WorkspaceTab } from './components/MobileBottomNav';
+import { SystemHealthDrawer } from './components/SystemHealthDrawer';
+import { AlertToasts } from './components/AlertToasts';
+import { fmtUsdt } from './lib/format';
+import { tr, translateOperationalMode } from './lib/i18n';
 
 export const App: React.FC = () => {
+  const prefs = useUiPrefs();
+  const { lang, density } = prefs;
+
   const {
     snapshot,
     viewer,
@@ -36,12 +39,15 @@ export const App: React.FC = () => {
     error,
     tickCount,
     paused,
+    toasts,
+    dismissToast,
     togglePause,
     refreshNow,
-  } = useObservatoryStream();
+  } = useObservatoryStream(prefs.soundAlerts);
 
-  const [tab, setTab] = useState<WorkspaceTab>('pipeline');
+  const [tab, setTab] = useState<WorkspaceTab>('overview');
   const [selectedMarketSymbol, setSelectedMarketSymbol] = useState<string>('BTCUSDT');
+  const [drawerOpen, setDrawerOpen] = useState(false);
 
   const handleInspectMarket = (sym: string) => {
     setSelectedMarketSymbol(sym);
@@ -75,6 +81,9 @@ export const App: React.FC = () => {
           ? 'scarlet'
           : 'cobalt';
 
+  const usedW = snapshot?.rate_limit_used_weight ?? 0;
+  const maxW = snapshot?.rate_limit_max_weight ?? 2400;
+
   return (
     <div className="app-shell">
       {/* Persistent Top Operational Rail */}
@@ -86,30 +95,51 @@ export const App: React.FC = () => {
             fill="none"
             aria-hidden="true"
           >
-            <rect x="1.5" y="1.5" width="21" height="21" rx="4" fill="#121e30" stroke="rgba(224,236,250,0.22)" />
-            <path d="M5 12H10L13 8H19" stroke="#4a94ec" strokeWidth="2.1" strokeLinecap="round" strokeLinejoin="round" />
-            <path d="M10 12L13 16H19" stroke="#2ebe7b" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" />
-            <circle cx="5" cy="12" r="2" fill="#eff4fa" />
-            <circle cx="19" cy="8" r="2" fill="#4a94ec" />
-            <circle cx="19" cy="16" r="2" fill="#2ebe7b" />
+            <rect
+              x="1.5"
+              y="1.5"
+              width="21"
+              height="21"
+              rx="4"
+              fill="#141b26"
+              stroke="rgba(214,224,238,0.22)"
+            />
+            <path
+              d="M5 12H10L13 8H19"
+              stroke="#5ba4f5"
+              strokeWidth="2.1"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <path
+              d="M10 12L13 16H19"
+              stroke="#2ec486"
+              strokeWidth="1.9"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+            <circle cx="5" cy="12" r="2" fill="#f2f5f9" />
+            <circle cx="19" cy="8" r="2" fill="#5ba4f5" />
+            <circle cx="19" cy="16" r="2" fill="#2ec486" />
           </svg>
-          <span className="brand-title">Trading Engine Observatory</span>
+          <span className="brand-title">Trading Observatory</span>
           {health && (
             <>
               <span className={`tag ${execTone} mono`}>
                 {health.execution_mode.toUpperCase()}
               </span>
-              <span className={`tag ${modeTone}`}>
-                {humanizeCode(health.operational_mode)}
+              <span className={`tag ${modeTone} desktop-only-inline`}>
+                {translateOperationalMode(health.operational_mode, lang)}
               </span>
             </>
           )}
         </div>
 
+        {/* Desktop Telemetry Strip */}
         {health && portfolio && (
           <div className="topbar-metrics" aria-label="Key live telemetry">
             <div className="top-kv">
-              <span className="top-kv-label">Equity</span>
+              <span className="top-kv-label">{tr(lang, 'Saldo', 'Equity')}</span>
               <span className="top-kv-value">{fmtUsdt(portfolio.equity_usdt)}</span>
             </div>
             <div className="top-kv">
@@ -117,59 +147,134 @@ export const App: React.FC = () => {
               <span className="top-kv-value">{health.capital_profile.tier.toUpperCase()}</span>
             </div>
             <div className="top-kv">
-              <span className="top-kv-label">Daily DD</span>
+              <span className="top-kv-label">DD</span>
               <span className="top-kv-value">{portfolio.daily_drawdown_pct}%</span>
             </div>
             <div className="top-kv">
               <span className="top-kv-label">VPS</span>
               <span className="top-kv-value">
-                {health.resources.cpu_usage_pct.toFixed(0)}% CPU · {health.resources.process_ram_mb} MB
+                {health.resources.cpu_usage_pct.toFixed(0)}% · {health.resources.process_ram_mb}MB
+              </span>
+            </div>
+            <div className="top-kv">
+              <span className="top-kv-label">API</span>
+              <span className="top-kv-value">
+                {usedW}/{maxW}
               </span>
             </div>
           </div>
         )}
 
+        {/* Mobile/Tablet Compact Persistent KPI (always visible on small viewports) */}
+        {portfolio && (
+          <div className="topbar-mobile-kpi mono" aria-label="Compact mobile telemetry">
+            <strong>{fmtUsdt(portfolio.equity_usdt)}</strong>
+            <span className="ink-muted">DD {portfolio.daily_drawdown_pct}%</span>
+          </div>
+        )}
+
         <div className="topbar-actions">
+          {/* Desktop Language & Detail Quick Toggle */}
+          <div className="tab-bar desktop-only-flex" aria-label={tr(lang, 'Bahasa', 'Language')}>
+            <button
+              type="button"
+              className={`tab-btn ${lang === 'id' ? 'active' : ''}`}
+              onClick={() => prefs.setLang('id')}
+            >
+              ID
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${lang === 'en' ? 'active' : ''}`}
+              onClick={() => prefs.setLang('en')}
+            >
+              EN
+            </button>
+          </div>
+
+          <div className="tab-bar desktop-only-flex" aria-label={tr(lang, 'Mode tampilan', 'Detail mode')}>
+            <button
+              type="button"
+              className={`tab-btn ${density === 'simple' ? 'active' : ''}`}
+              onClick={() => prefs.setDensity('simple')}
+            >
+              {tr(lang, 'Ringkas', 'Simple')}
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${density === 'pro' ? 'active' : ''}`}
+              onClick={() => prefs.setDensity('pro')}
+            >
+              Pro
+            </button>
+          </div>
+
           {viewer && (
-            <span className="tag cobalt mono" title={`Peer: ${viewer.peer_ip}`}>
+            <span className="tag cobalt mono desktop-only-inline" title={`Peer: ${viewer.peer_ip}`}>
               <Lock size={11} strokeWidth={1.8} />
               {viewer.tailscale_user ?? viewer.network}
             </span>
           )}
+
           <span className={`tag ${streamTone} mono`}>
             {status.toUpperCase()} {tickCount > 0 ? `#${tickCount}` : ''}
           </span>
+
           <button
             type="button"
-            className="btn"
+            className="btn desktop-only-flex"
             onClick={togglePause}
-            aria-label={paused ? 'Resume live stream' : 'Pause live stream'}
+            aria-label={paused ? tr(lang, 'Lanjutkan stream', 'Resume live stream') : tr(lang, 'Jeda stream', 'Pause live stream')}
           >
             {paused ? <Play size={13} /> : <Pause size={13} />}
-            {paused ? 'Resume' : 'Pause'}
           </button>
+
           <button
             type="button"
-            className="btn"
+            className="btn desktop-only-flex"
             onClick={() => void refreshNow()}
-            aria-label="Force snapshot refresh"
+            aria-label={tr(lang, 'Sinkronkan sekarang', 'Force snapshot refresh')}
           >
             <RefreshCw size={13} />
+          </button>
+
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => setDrawerOpen(true)}
+            aria-label={tr(lang, 'Buka status sistem & pengaturan', 'Open system health and controls')}
+          >
+            <Server size={14} />
+            <span className="desktop-only-inline">{tr(lang, 'Sistem', 'System')}</span>
           </button>
         </div>
       </header>
 
-      {/* Persistent Left Navigation Rail */}
+      {/* Persistent Left Navigation Rail (Desktop > 860px) */}
       <nav className="sidebar" aria-label="Observatory Workspaces">
         <div className="nav-list">
+          <button
+            type="button"
+            className={`nav-item ${tab === 'overview' ? 'active' : ''}`}
+            onClick={() => setTab('overview')}
+          >
+            <span className="nav-item-left">
+              <LayoutDashboard size={15} strokeWidth={1.7} />
+              {tr(lang, 'Beranda', 'Overview')}
+            </span>
+            {(snapshot?.active_positions.length ?? 0) > 0 && (
+              <span className="nav-badge emerald">{snapshot?.active_positions.length}</span>
+            )}
+          </button>
+
           <button
             type="button"
             className={`nav-item ${tab === 'pipeline' ? 'active' : ''}`}
             onClick={() => setTab('pipeline')}
           >
             <span className="nav-item-left">
-              <Activity size={15} strokeWidth={1.65} />
-              Pipeline Live
+              <Activity size={15} strokeWidth={1.7} />
+              {tr(lang, 'Alur Scan', 'Pipeline Live')}
             </span>
             <span className="nav-badge">
               {snapshot?.latest_cycle?.funnel.total_tickers_fetched ?? 0}
@@ -182,8 +287,8 @@ export const App: React.FC = () => {
             onClick={() => setTab('market')}
           >
             <span className="nav-item-left">
-              <ChartIcon size={15} strokeWidth={1.65} />
-              Market &amp; Quant
+              <ChartIcon size={15} strokeWidth={1.7} />
+              {tr(lang, 'Chart & Pasar', 'Market & Quant')}
             </span>
             <span className="nav-badge">{snapshot?.tracked_symbols.length ?? 0}</span>
           </button>
@@ -194,8 +299,8 @@ export const App: React.FC = () => {
             onClick={() => setTab('positions')}
           >
             <span className="nav-item-left">
-              <ShieldCheck size={15} strokeWidth={1.65} />
-              Positions &amp; Orders
+              <ShieldCheck size={15} strokeWidth={1.7} />
+              {tr(lang, 'Posisi & Order', 'Positions & Orders')}
             </span>
             <span
               className={`nav-badge ${
@@ -212,8 +317,8 @@ export const App: React.FC = () => {
             onClick={() => setTab('decisions')}
           >
             <span className="nav-item-left">
-              <FileText size={15} strokeWidth={1.65} />
-              Decisions &amp; Trades
+              <FileText size={15} strokeWidth={1.7} />
+              {tr(lang, 'Keputusan & Trade', 'Decisions & Trades')}
             </span>
             <span className="nav-badge">{snapshot?.recent_decisions.length ?? 0}</span>
           </button>
@@ -224,8 +329,8 @@ export const App: React.FC = () => {
             onClick={() => setTab('learning')}
           >
             <span className="nav-item-left">
-              <SlidersHorizontal size={15} strokeWidth={1.65} />
-              Learning &amp; Risk
+              <SlidersHorizontal size={15} strokeWidth={1.7} />
+              {tr(lang, 'Risiko & Kalibrasi', 'Learning & Risk')}
             </span>
             <span
               className={`nav-badge ${
@@ -242,8 +347,8 @@ export const App: React.FC = () => {
             onClick={() => setTab('research')}
           >
             <span className="nav-item-left">
-              <FlaskConical size={15} strokeWidth={1.65} />
-              Research Lab
+              <FlaskConical size={15} strokeWidth={1.7} />
+              {tr(lang, 'Lab Riset', 'Research Lab')}
             </span>
             <span className="nav-badge">{snapshot?.strategy_proposals.length ?? 0}</span>
           </button>
@@ -263,11 +368,13 @@ export const App: React.FC = () => {
           <div className="sidebar-meta-row">
             <span>SQLite / Clock</span>
             <span className="mono">
-              {health ? `${health.sqlite_ok ? 'OK' : 'ERR'} / ${health.clock_healthy ? 'OK' : 'DRIFT'}` : '—'}
+              {health
+                ? `${health.sqlite_ok ? 'OK' : 'ERR'} / ${snapshot?.clock_drift_ms ?? 0}ms`
+                : '—'}
             </span>
           </div>
           <div className="sidebar-meta-row">
-            <span>Core Execution</span>
+            <span>{tr(lang, 'Eksekusi Core', 'Core Execution')}</span>
             <span className="mono ink-emerald">Read-Only</span>
           </div>
         </div>
@@ -277,16 +384,33 @@ export const App: React.FC = () => {
       <main className="main-workspace">
         {health?.kill_switch_active && (
           <div className="notice-banner scarlet" role="alert">
-            <strong>KILL SWITCH ACTIVE — New entries are halted by Risk Hard Limits.</strong>
-            <span className="mono">Reset requires local operator CLI / config action.</span>
+            <strong>
+              {tr(
+                lang,
+                'KILL SWITCH AKTIF — Entry baru dihentikan otomatis oleh Batas Risiko Mutlak.',
+                'KILL SWITCH ACTIVE — New entries are halted by Risk Hard Limits.',
+              )}
+            </strong>
+            <span className="mono">
+              {tr(lang, 'Reset hanya via Operator CLI lokal VPS.', 'Reset requires local operator CLI.')}
+            </span>
+          </div>
+        )}
+
+        {snapshot?.insufficient_capital_floor && snapshot.insufficient_capital_note && (
+          <div className="notice-banner amber" role="status">
+            <strong>{tr(lang, 'Batas Modal Minimal Nano:', 'Nano Capital Floor Active:')}</strong>
+            <span>{snapshot.insufficient_capital_note}</span>
           </div>
         )}
 
         {error && (
           <div className="notice-banner amber" role="status">
-            <span>Connection status: {error}</span>
+            <span>
+              {tr(lang, 'Status koneksi:', 'Connection status:')} {error}
+            </span>
             <button type="button" className="btn" onClick={() => void refreshNow()}>
-              Retry Now
+              {tr(lang, 'Coba Lagi', 'Retry Now')}
             </button>
           </div>
         )}
@@ -294,7 +418,7 @@ export const App: React.FC = () => {
         {!snapshot ? (
           <div className="pane-body" style={{ padding: 28 }}>
             <h1 className="section-title" style={{ marginBottom: 14 }}>
-              Connecting to Trading Engine Daemon…
+              {tr(lang, 'Menghubungkan ke Trading Engine Daemon…', 'Connecting to Trading Engine Daemon…')}
             </h1>
             <div className="skeleton-line" style={{ width: '55%', marginBottom: 12 }} />
             <div className="skeleton-line" style={{ width: '100%', height: 180, marginBottom: 14 }} />
@@ -302,10 +426,19 @@ export const App: React.FC = () => {
           </div>
         ) : (
           <>
+            {tab === 'overview' && (
+              <OverviewView
+                snapshot={snapshot}
+                lang={lang}
+                onNavigate={setTab}
+                onInspectMarket={handleInspectMarket}
+              />
+            )}
             {tab === 'pipeline' && (
               <PipelineLiveView
                 snapshot={snapshot}
                 onInspectMarket={handleInspectMarket}
+                lang={lang}
               />
             )}
             {tab === 'market' && (
@@ -313,27 +446,61 @@ export const App: React.FC = () => {
                 snapshot={snapshot}
                 selectedSymbol={selectedMarketSymbol}
                 onSelectSymbol={setSelectedMarketSymbol}
+                lang={lang}
+                density={density}
               />
             )}
             {tab === 'positions' && (
               <PositionsOrdersView
                 snapshot={snapshot}
                 onInspectMarket={handleInspectMarket}
+                lang={lang}
               />
             )}
             {tab === 'decisions' && (
               <DecisionsTradesView
                 snapshot={snapshot}
                 onInspectMarket={handleInspectMarket}
+                lang={lang}
               />
             )}
-            {tab === 'learning' && <LearningRiskView snapshot={snapshot} />}
+            {tab === 'learning' && (
+              <LearningRiskView snapshot={snapshot} lang={lang} density={density} />
+            )}
             {tab === 'research' && (
-              <ResearchLabView snapshot={snapshot} onRefresh={refreshNow} />
+              <ResearchLabView snapshot={snapshot} onRefresh={refreshNow} lang={lang} />
             )}
           </>
         )}
       </main>
+
+      {/* Mobile Fixed Thumb-Zone Bottom Navigation (<= 860px) */}
+      <MobileBottomNav
+        activeTab={tab}
+        onSelect={setTab}
+        openPositionsCount={snapshot?.active_positions.length ?? 0}
+        decisionsCount={snapshot?.recent_decisions.length ?? 0}
+        overconfidenceAlert={Boolean(snapshot?.performance.accountability.overconfidence_detected)}
+        proposalsCount={snapshot?.strategy_proposals.length ?? 0}
+        lang={lang}
+      />
+
+      {/* Slide-Over System Health & Display Controls Drawer */}
+      <SystemHealthDrawer
+        open={drawerOpen}
+        onClose={() => setDrawerOpen(false)}
+        snapshot={snapshot}
+        viewer={viewer}
+        status={status}
+        tickCount={tickCount}
+        paused={paused}
+        onTogglePause={togglePause}
+        onRefresh={refreshNow}
+        prefs={prefs}
+      />
+
+      {/* Real-Time SSE Event Toast Stack */}
+      <AlertToasts toasts={toasts} onDismiss={dismissToast} lang={lang} />
     </div>
   );
 };

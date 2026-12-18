@@ -652,13 +652,16 @@ dependencies = [
  "anyhow",
  "api",
  "backtesting",
+ "chrono",
  "clap",
  "domain",
+ "exchange-adapter",
  "persistence",
  "rust_decimal",
  "security",
  "serde_json",
  "simulation",
+ "tokio",
  "uuid",
  "validation",
 ]
@@ -2598,6 +2601,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "backtesting",
+ "chrono",
  "clap",
  "domain",
  "persistence",
@@ -2605,6 +2609,7 @@ dependencies = [
  "serde_json",
  "simulation",
  "strategy-evolution",
+ "uuid",
  "validation",
 ]
 

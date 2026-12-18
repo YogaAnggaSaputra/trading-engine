@@ -599,6 +599,89 @@ export interface SymbolStatusSummary {
   last_update_utc: string;
 }
 
+export interface ActiveCooldownSummary {
+  symbol: string;
+  expires_at: string;
+  remaining_secs: number;
+  reason: string;
+}
+
+export interface PositionLiveMeta {
+  symbol: string;
+  mark_price: string;
+  unrealized_pnl_usdt: string;
+  unrealized_roe_pct: string;
+  unrealized_r: string;
+  notional_usdt: string;
+  margin_used_usdt: string;
+  estimated_liquidation_price: string;
+  liquidation_distance_pct: string;
+  funding_rate_bps: number;
+  next_funding_time: string | null;
+  estimated_next_funding_usdt: string;
+  hold_elapsed_secs: number;
+  hold_max_secs: number;
+}
+
+export interface ActiveConfigSummary {
+  execution_mode: ExecutionMode;
+  testnet: boolean;
+  scan_interval_ms: number;
+  position_guardian_interval_ms: number;
+  reconciliation_interval_secs: number;
+  max_uncertainty_for_entry: number;
+  min_net_rr_ratio: string;
+  max_risk_per_trade_pct: string;
+  max_leverage_hard_cap: string;
+  min_24h_quote_volume_usdt: string;
+  max_spread_bps: string;
+  universe: string[];
+  telegram_configured: boolean;
+  webhook_configured: boolean;
+}
+
+export interface StoredPrediction {
+  prediction_id: string;
+  symbol: string;
+  strategy_id: string | null;
+  regime: MarketRegime;
+  predicted_direction: string;
+  p_bullish: number;
+  p_sideways: number;
+  p_bearish: number;
+  confidence: number;
+  uncertainty: number;
+  horizon_secs: number;
+  entry_ref_price: string;
+  created_at: string;
+  resolved_at: string | null;
+  actual_outcome: string | null;
+  brier_score: number | null;
+  realized_r: number | null;
+}
+
+export interface ResearchRunRecord {
+  run_id: string;
+  symbol: string;
+  data_source: string;
+  bars_loaded: number;
+  folds: number;
+  total_oos_trades: number;
+  oos_expectancy_r: number;
+  deflated_sharpe: number;
+  max_drawdown_pct: number;
+  verdict: string;
+  summary_json: unknown;
+  created_at: string;
+}
+
+export interface EngineRealtimeEvent {
+  id: string;
+  kind: string;
+  symbol: string;
+  at: string;
+}
+
 export interface ObservatorySnapshot {
   health: SystemHealthReport;
   portfolio: PortfolioRiskSnapshot;
@@ -608,6 +691,7 @@ export interface ObservatorySnapshot {
   strategy_candidates: StrategyCandidateRecord[];
   strategy_proposals: StrategyProposalRecord[];
   active_positions: Position[];
+  position_live_meta?: Record<string, PositionLiveMeta>;
   pullback_watchlist: PendingPullbackSetup[];
   latest_cycle: PipelineCycleTrace | null;
   recent_cycles: PipelineCycleSummary[];
@@ -616,10 +700,21 @@ export interface ObservatorySnapshot {
   recent_counterfactuals: StoredCounterfactual[];
   recent_orders: StoredOrder[];
   recent_notifications: StoredNotification[];
+  recent_predictions?: StoredPrediction[];
+  research_runs?: ResearchRunRecord[];
   last_reconciliation: ReconciliationReport | null;
   recent_healing: HealingActionRecord[];
   live_feed: LiveEventFeedItem[];
   tracked_symbols: SymbolStatusSummary[];
+  active_cooldowns?: ActiveCooldownSummary[];
+  active_ws_streams?: string[];
+  active_config?: ActiveConfigSummary;
+  rate_limit_used_weight?: number;
+  rate_limit_max_weight?: number;
+  clock_drift_ms?: number;
+  engine_uptime_secs?: number;
+  insufficient_capital_floor?: boolean;
+  insufficient_capital_note?: string | null;
   ws_fast_path_wakeups: number;
   server_time_utc: string;
 }
@@ -759,6 +854,8 @@ export interface SymbolFullAnalysis {
     estimated_slippage_bps_10k: number;
     estimated_buy_slippage_bps_10k: number;
     estimated_sell_slippage_bps_10k: number;
+    target_notional_usdt?: number;
+    estimated_slippage_bps_target?: number;
     volume_profile: { poc: string; val: string; vah: string };
     estimated_liquidation_zones: Array<{
       price_level: string;

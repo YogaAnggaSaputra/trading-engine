@@ -28,16 +28,20 @@ pub struct ExecutionRoutingDecision {
 }
 
 /// Selects Post-Only Maker Limit (`GTX`) vs Taker Market (`IOC`) based on spread, volatility, and urgency.
-/// Saves ~60% entry fees (2 bps vs 5 bps + spread) on calm pullback & mean-reversion entries without
-/// sacrificing fill certainty on urgent breakouts/squeezes.
+/// Saves ~60% entry fees (2 bps vs 5 bps + spread) on calm pullback, mean-reversion, trend, and
+/// squeeze-reversal entries without sacrificing fill certainty on urgent breakouts/shocks.
 pub fn decide_entry_order_routing(
     strategy_id: &str,
     spread_bps: f64,
     atr_pct: f64,
     shock_detected: bool,
 ) -> ExecutionRoutingDecision {
-    let is_passive_friendly = strategy_id.contains("mean_reversion") || strategy_id.contains("pullback");
-    if is_passive_friendly && !shock_detected && spread_bps <= 4.0 && atr_pct <= 0.015 {
+    let is_urgent_breakout = strategy_id.contains("breakout");
+    let is_passive_friendly = strategy_id.contains("mean_reversion")
+        || strategy_id.contains("pullback")
+        || strategy_id.contains("trend")
+        || strategy_id.contains("squeeze");
+    if !is_urgent_breakout && is_passive_friendly && !shock_detected && spread_bps <= 6.0 && atr_pct <= 0.015 {
         ExecutionRoutingDecision {
             prefer_maker_limit: true,
             reason: "calm_spread_passive_maker_gtx",
@@ -102,6 +106,40 @@ impl ExecutionEngine {
         idempotency_key: &str,
         prefer_limit: bool,
     ) -> Result<ExecutionReport, DomainError> {
+        self.execute_entry_with_hard_sl_book(
+            symbol,
+            side,
+            quantity,
+            leverage,
+            reference_price,
+            hard_sl,
+            spec,
+            idempotency_key,
+            prefer_limit,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Executes an entry order using Best Bid (Long) / Best Ask (Short) when `prefer_limit = true`
+    /// so Post-Only GTX orders rest cleanly on top-of-book (2 bps maker fee) instead of crossing
+    /// the spread and expiring, with bounded 1.5s fallback to Market IOC + immediate P0 Hard SL.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_entry_with_hard_sl_book(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        quantity: Decimal,
+        leverage: Decimal,
+        reference_price: Decimal,
+        hard_sl: Decimal,
+        spec: &ContractSpec,
+        idempotency_key: &str,
+        prefer_limit: bool,
+        best_bid: Option<Decimal>,
+        best_ask: Option<Decimal>,
+    ) -> Result<ExecutionReport, DomainError> {
         // Edge Case #14: Contract status & delisting guard
         if spec.status != ContractStatus::Trading {
             return Err(DomainError::RiskViolation(format!(
@@ -120,8 +158,18 @@ impl ExecutionEngine {
         }
 
         // Edge Cases #6 & #7: Price & quantity precision rounding
+        // For Post-Only GTX maker entries, anchor to top-of-book (Best Bid for Long / Best Ask for Short)
+        // so Binance doesn't immediately reject/expire the maker order for crossing the spread.
+        let maker_anchor = if prefer_limit {
+            match side {
+                Side::Long => best_bid.filter(|&b| b > Decimal::ZERO).unwrap_or(reference_price),
+                Side::Short => best_ask.filter(|&a| a > Decimal::ZERO).unwrap_or(reference_price),
+            }
+        } else {
+            reference_price
+        };
         let qty = spec.round_quantity(quantity);
-        let px = spec.round_price(reference_price);
+        let px = spec.round_price(maker_anchor);
         let sl_px = spec.round_price(hard_sl);
         if !spec.is_valid_order(px, qty) {
             return Err(DomainError::Validation(format!(
@@ -449,6 +497,112 @@ impl ExecutionEngine {
         let fill = self.exchange.place_order(&req, priority).await?;
         let _ = self.store.record_order_fill(&fill);
         Ok(fill)
+    }
+
+    /// Smart Maker Limit (`GTX`, `reduce_only = true`) take-profit exit saving ~60% fees on calm TP fills:
+    /// posts on Best Ask (closing Long) or Best Bid (closing Short) for up to `1200ms`, then cleanly cancels
+    /// and falls back to `execute_reduce_only_exit` (Market IOC) for any unfilled remainder.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_smart_limit_tp_exit(
+        &self,
+        symbol: &Symbol,
+        position_side: Side,
+        close_qty: Decimal,
+        position_id: Option<Uuid>,
+        limit_price: Decimal,
+        spec: &ContractSpec,
+        idempotency_key: &str,
+    ) -> Result<OrderFill, DomainError> {
+        let qty = spec.round_quantity(close_qty);
+        let px = spec.round_price(limit_price);
+        if qty <= Decimal::ZERO || px <= Decimal::ZERO {
+            return self
+                .execute_reduce_only_exit(
+                    symbol,
+                    position_side,
+                    close_qty,
+                    position_id,
+                    spec,
+                    idempotency_key,
+                    PriorityLevel::P1,
+                )
+                .await;
+        }
+        let lim_key = format!("{idempotency_key}_tp_gtx");
+        let req = OrderRequest {
+            client_order_id: Self::build_client_order_id("LTP", &lim_key),
+            idempotency_key: lim_key,
+            position_id,
+            symbol: symbol.clone(),
+            side: position_side.exit_order_side(),
+            order_type: OrderType::Limit,
+            quantity: qty,
+            price: Some(px),
+            stop_price: None,
+            reduce_only: true,
+            time_in_force: TimeInForce::Gtx,
+            trigger_type: TriggerType::MarkPrice,
+        };
+        if self.store.reserve_order_idempotent(&req).is_ok() {
+            self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut fill) = self.exchange.place_order(&req, PriorityLevel::P1).await {
+                let _ = self.store.record_order_fill(&fill);
+                if fill.filled_qty >= qty {
+                    return Ok(fill);
+                }
+                if fill.status == OrderStatus::New {
+                    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                    let _ = self
+                        .exchange
+                        .cancel_order(symbol, &req.client_order_id, PriorityLevel::P1)
+                        .await;
+                    // Re-check recent fills in case maker order filled during the 1.2s window
+                    if let Ok(fills) = self
+                        .exchange
+                        .fetch_recent_symbol_fills(symbol, chrono::Utc::now().timestamp_millis() - 5_000)
+                        .await
+                    {
+                        let matched_qty: Decimal = fills
+                            .iter()
+                            .filter(|f| f.side == req.side)
+                            .map(|f| f.filled_qty)
+                            .sum();
+                        if matched_qty >= qty {
+                            fill.filled_qty = qty;
+                            fill.status = OrderStatus::Filled;
+                            let _ = self.store.record_order_fill(&fill);
+                            return Ok(fill);
+                        }
+                    }
+                }
+                let rem = spec.round_quantity((qty - fill.filled_qty).max(Decimal::ZERO));
+                if rem <= Decimal::ZERO {
+                    return Ok(fill);
+                }
+                // Fallback remaining qty to guaranteed reduce-only Market IOC
+                return self
+                    .execute_reduce_only_exit(
+                        symbol,
+                        position_side,
+                        rem,
+                        position_id,
+                        spec,
+                        &format!("{idempotency_key}_tp_fb"),
+                        PriorityLevel::P1,
+                    )
+                    .await;
+            }
+        }
+        self.execute_reduce_only_exit(
+            symbol,
+            position_side,
+            close_qty,
+            position_id,
+            spec,
+            &format!("{idempotency_key}_tp_mkt"),
+            PriorityLevel::P1,
+        )
+        .await
     }
 
     /// Replaces exchange-side SL safely when trailing stop tightens or after partial TP close.

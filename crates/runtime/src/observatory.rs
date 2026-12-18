@@ -8,9 +8,10 @@ use domain::{
 use entry_intelligence::PendingPullbackSetup;
 use opportunity::{BreadthRegime, BroadScanCandidate, MarketBreadthContext, RankedOpportunity};
 use persistence::{
-    DecisionLogRecord, StoredCounterfactual, StoredNotification, StoredOrder,
-    StrategyProposalRecord,
+    DecisionLogRecord, ResearchRunRecord, StoredCounterfactual, StoredNotification, StoredOrder,
+    StoredPrediction, StrategyProposalRecord,
 };
+use std::collections::HashMap;
 use portfolio::PortfolioRiskSnapshot;
 use quantitative::HmmRegimeProbs;
 use reconciliation::ReconciliationReport;
@@ -171,6 +172,50 @@ pub struct SymbolChartPayload {
     pub last_update_utc: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ActiveCooldownSummary {
+    pub symbol: Symbol,
+    pub expires_at: DateTime<Utc>,
+    pub remaining_secs: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PositionLiveMeta {
+    pub symbol: Symbol,
+    pub mark_price: Decimal,
+    pub unrealized_pnl_usdt: Decimal,
+    pub unrealized_roe_pct: Decimal,
+    pub unrealized_r: Decimal,
+    pub notional_usdt: Decimal,
+    pub margin_used_usdt: Decimal,
+    pub estimated_liquidation_price: Decimal,
+    pub liquidation_distance_pct: Decimal,
+    pub funding_rate_bps: f64,
+    pub next_funding_time: Option<DateTime<Utc>>,
+    pub estimated_next_funding_usdt: Decimal,
+    pub hold_elapsed_secs: i64,
+    pub hold_max_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ActiveConfigSummary {
+    pub execution_mode: domain::ExecutionMode,
+    pub testnet: bool,
+    pub scan_interval_ms: u64,
+    pub position_guardian_interval_ms: u64,
+    pub reconciliation_interval_secs: u64,
+    pub max_uncertainty_for_entry: f64,
+    pub min_net_rr_ratio: Decimal,
+    pub max_risk_per_trade_pct: Decimal,
+    pub max_leverage_hard_cap: Decimal,
+    pub min_24h_quote_volume_usdt: Decimal,
+    pub max_spread_bps: Decimal,
+    pub universe: Vec<String>,
+    pub telegram_configured: bool,
+    pub webhook_configured: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ObservatorySnapshot {
     pub health: SystemHealthReport,
@@ -181,6 +226,7 @@ pub struct ObservatorySnapshot {
     pub strategy_candidates: Vec<StrategyCandidateRecord>,
     pub strategy_proposals: Vec<StrategyProposalRecord>,
     pub active_positions: Vec<Position>,
+    pub position_live_meta: HashMap<String, PositionLiveMeta>,
     pub pullback_watchlist: Vec<PendingPullbackSetup>,
     pub latest_cycle: Option<PipelineCycleTrace>,
     pub recent_cycles: Vec<PipelineCycleSummary>,
@@ -189,10 +235,21 @@ pub struct ObservatorySnapshot {
     pub recent_counterfactuals: Vec<StoredCounterfactual>,
     pub recent_orders: Vec<StoredOrder>,
     pub recent_notifications: Vec<StoredNotification>,
+    pub recent_predictions: Vec<StoredPrediction>,
+    pub research_runs: Vec<ResearchRunRecord>,
     pub last_reconciliation: Option<ReconciliationReport>,
     pub recent_healing: Vec<HealingActionRecord>,
     pub live_feed: Vec<LiveEventFeedItem>,
     pub tracked_symbols: Vec<SymbolStatusSummary>,
+    pub active_cooldowns: Vec<ActiveCooldownSummary>,
+    pub active_ws_streams: Vec<String>,
+    pub active_config: ActiveConfigSummary,
+    pub rate_limit_used_weight: u32,
+    pub rate_limit_max_weight: u32,
+    pub clock_drift_ms: i64,
+    pub engine_uptime_secs: u64,
+    pub insufficient_capital_floor: bool,
+    pub insufficient_capital_note: Option<String>,
     pub ws_fast_path_wakeups: u64,
     pub server_time_utc: DateTime<Utc>,
 }

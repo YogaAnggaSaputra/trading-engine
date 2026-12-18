@@ -195,3 +195,20 @@ CREATE TABLE IF NOT EXISTS api_audit_logs (
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_created ON api_audit_logs(created_at);
+
+CREATE TABLE IF NOT EXISTS research_runs (
+    run_id TEXT PRIMARY KEY,
+    symbol TEXT NOT NULL,
+    data_source TEXT NOT NULL,
+    bars_loaded INTEGER NOT NULL,
+    folds INTEGER NOT NULL,
+    total_oos_trades INTEGER NOT NULL,
+    oos_expectancy_r REAL NOT NULL,
+    deflated_sharpe REAL NOT NULL,
+    max_drawdown_pct REAL NOT NULL,
+    verdict TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_research_runs_created ON research_runs(created_at);

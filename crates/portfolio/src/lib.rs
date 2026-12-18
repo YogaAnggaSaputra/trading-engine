@@ -29,6 +29,20 @@ pub struct PortfolioRiskSnapshot {
     pub captured_at: DateTime<Utc>,
 }
 
+/// Serializable risk-anchor snapshot persisted in SQLite `system_state` so VPS/daemon restarts
+/// NEVER wipe `trades_today`, `consecutive_losses`, or daily/weekly/peak drawdown anchors!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedRiskState {
+    pub equity_usdt: Decimal,
+    pub peak_equity_usdt: Decimal,
+    pub day_start_equity_usdt: Decimal,
+    pub week_start_equity_usdt: Decimal,
+    pub last_day_ordinal: u32,
+    pub last_iso_week: u32,
+    pub consecutive_losses: u32,
+    pub trades_today: u32,
+}
+
 /// Live portfolio ledger tracking equity, drawdowns, exposure, correlation clusters,
 /// Ledoit-Wolf EWMA covariance matrix, & losing streaks.
 #[derive(Debug, Clone)]
@@ -68,9 +82,52 @@ impl PortfolioBook {
         self.shrinkage_cov = Some(cov);
     }
 
+    pub fn to_persisted_state(&self) -> PersistedRiskState {
+        PersistedRiskState {
+            equity_usdt: self.equity_usdt,
+            peak_equity_usdt: self.peak_equity_usdt,
+            day_start_equity_usdt: self.day_start_equity_usdt,
+            week_start_equity_usdt: self.week_start_equity_usdt,
+            last_day_ordinal: self.last_day_ordinal,
+            last_iso_week: self.last_iso_week,
+            consecutive_losses: self.consecutive_losses,
+            trades_today: self.trades_today,
+        }
+    }
+
+    pub fn restore_persisted_state(&mut self, state: &PersistedRiskState, now: DateTime<Utc>) {
+        if state.equity_usdt > Decimal::ZERO {
+            self.equity_usdt = state.equity_usdt;
+        }
+        if state.peak_equity_usdt > Decimal::ZERO {
+            self.peak_equity_usdt = state.peak_equity_usdt.max(self.equity_usdt);
+        }
+        if state.day_start_equity_usdt > Decimal::ZERO {
+            self.day_start_equity_usdt = state.day_start_equity_usdt;
+        }
+        if state.week_start_equity_usdt > Decimal::ZERO {
+            self.week_start_equity_usdt = state.week_start_equity_usdt;
+        }
+        self.last_day_ordinal = state.last_day_ordinal;
+        self.last_iso_week = state.last_iso_week;
+        self.consecutive_losses = state.consecutive_losses;
+        self.trades_today = state.trades_today;
+        self.rollover_periods(now);
+    }
+
     /// Detects an external capital deposit (e.g. topping up from $6 -> $20 -> $300 -> $1,000 -> $10,000)
     /// when no positions are open, updating equity & drawdown anchors seamlessly without restart!
     pub fn sync_external_deposit(&mut self, authoritative_wallet_balance: Decimal) -> Option<Decimal> {
+        self.sync_external_balance_change(authoritative_wallet_balance, false)
+    }
+
+    /// Synchronizes external capital transfers (deposits AND withdrawals when `allow_withdrawal` is true)
+    /// while flat so withdrawing profit NEVER triggers a false Daily/Total Drawdown breach or Kill Switch!
+    pub fn sync_external_balance_change(
+        &mut self,
+        authoritative_wallet_balance: Decimal,
+        allow_withdrawal: bool,
+    ) -> Option<Decimal> {
         if !self.open_positions.is_empty() || authoritative_wallet_balance <= Decimal::ZERO {
             return None;
         }
@@ -80,6 +137,13 @@ impl PortfolioBook {
             self.peak_equity_usdt = self.peak_equity_usdt.max(authoritative_wallet_balance);
             self.day_start_equity_usdt += delta;
             self.week_start_equity_usdt += delta;
+            Some(delta)
+        } else if allow_withdrawal && delta < -Decimal::new(5, 1) {
+            let withdrawn = -delta;
+            self.equity_usdt = authoritative_wallet_balance;
+            self.day_start_equity_usdt = (self.day_start_equity_usdt - withdrawn).max(authoritative_wallet_balance);
+            self.week_start_equity_usdt = (self.week_start_equity_usdt - withdrawn).max(authoritative_wallet_balance);
+            self.peak_equity_usdt = (self.peak_equity_usdt - withdrawn).max(authoritative_wallet_balance);
             Some(delta)
         } else {
             None

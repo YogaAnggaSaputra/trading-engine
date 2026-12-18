@@ -286,6 +286,10 @@ impl MarketDataStore {
         self.clock_drift_ms = drift_ms;
     }
 
+    pub fn clock_drift_ms(&self) -> i64 {
+        self.clock_drift_ms
+    }
+
     pub fn is_clock_healthy(&self) -> bool {
         self.clock_drift_ms.abs() <= self.max_clock_drift_ms
     }

@@ -121,10 +121,22 @@ pub fn adapt_tp_plan_for_notional(
         plan.tp2_close_pct = Decimal::new(50, 0);
         plan.tp3_close_pct = Decimal::ZERO;
     } else {
-        // Ultra-micro 1-stage schedule (100% clean full close, zero dust risk)
+        // Ultra-micro 1-stage schedule (100% clean full close, zero dust risk).
+        // Avoid cutting Nano winners short at 1.1R-1.5R: lift single-stage target to at least 2.0R
+        // (capped at TP2) while Break-Even at 0.7R & Adaptive Trailing at 1.25R guard profits!
         plan.tp1_close_pct = Decimal::new(100, 0);
         plan.tp2_close_pct = Decimal::ZERO;
         plan.tp3_close_pct = Decimal::ZERO;
+        let sign = if plan.tp1_price >= entry {
+            Decimal::ONE
+        } else {
+            -Decimal::ONE
+        };
+        let min_single_target_dist = risk_unit * Decimal::new(20, 1); // 2.0R
+        if (plan.tp1_price - entry).abs() < min_single_target_dist {
+            let lifted = (entry + sign * min_single_target_dist).max(Decimal::new(1, 8)).round_dp(8);
+            plan.tp1_price = lifted;
+        }
     }
     let w1 = plan.tp1_close_pct / Decimal::new(100, 0);
     let w2 = plan.tp2_close_pct / Decimal::new(100, 0);

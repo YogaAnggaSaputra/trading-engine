@@ -54,6 +54,9 @@ struct PaperState {
     seen_client_order_ids: HashSet<String>,
     next_order_id: u64,
     candles: HashMap<Symbol, Vec<Candle>>,
+    recent_fills: Vec<OrderFill>,
+    funding_income: HashMap<Symbol, Decimal>,
+    external_transfers: Decimal,
 }
 
 impl PaperExchangeAdapter {
@@ -94,6 +97,9 @@ impl PaperExchangeAdapter {
                 seen_client_order_ids: HashSet::new(),
                 next_order_id: 1,
                 candles: HashMap::new(),
+                recent_fills: Vec::new(),
+                funding_income: HashMap::new(),
+                external_transfers: Decimal::ZERO,
             }),
             taker_fee_bps: Decimal::new(50, 1),
             maker_fee_bps: Decimal::new(20, 1),
@@ -132,6 +138,50 @@ impl PaperExchangeAdapter {
     pub fn inject_exchange_position(&self, snap: ExchangePositionSnapshot) {
         let mut st = self.state.write().unwrap();
         st.positions.insert(snap.symbol.clone(), snap);
+    }
+
+    /// Simulates an exchange-side fill (e.g. Windfall TP Ceiling or Hard SL) closing a position
+    /// on the exchange side so reconciliation tests can verify exact `userTrades` price/fee recovery!
+    pub fn simulate_exchange_close_fill(
+        &self,
+        symbol: &Symbol,
+        exit_side: OrderSide,
+        qty: Decimal,
+        fill_price: Decimal,
+        fee_usdt: Decimal,
+    ) {
+        let mut st = self.state.write().unwrap();
+        if let Some(pos) = st.positions.remove(symbol) {
+            if let Some(side) = pos.side {
+                let pnl = (fill_price - pos.entry_price) * side.sign() * qty;
+                st.wallet_balance = (st.wallet_balance + pnl - fee_usdt).max(Decimal::ZERO);
+            }
+        }
+        let id = st.next_order_id;
+        st.next_order_id += 1;
+        st.recent_fills.push(OrderFill {
+            client_order_id: format!("SIM_CLOSE_{id}"),
+            exchange_order_id: format!("PAPER-CLOSE-{id}"),
+            symbol: symbol.clone(),
+            side: exit_side,
+            requested_qty: qty,
+            filled_qty: qty,
+            avg_price: fill_price,
+            fee_usdt,
+            status: OrderStatus::Filled,
+            timestamp: Utc::now(),
+        });
+    }
+
+    pub fn set_funding_income(&self, symbol: &Symbol, net_income: Decimal) {
+        let mut st = self.state.write().unwrap();
+        st.funding_income.insert(symbol.clone(), net_income);
+    }
+
+    pub fn set_external_transfer(&self, transfer_delta: Decimal) {
+        let mut st = self.state.write().unwrap();
+        st.external_transfers = transfer_delta;
+        st.wallet_balance = (st.wallet_balance + transfer_delta).max(Decimal::ZERO);
     }
 
     fn check_available(&self) -> Result<(), DomainError> {
@@ -447,7 +497,7 @@ impl ExchangeAdapter for PaperExchangeAdapter {
             st.wallet_balance -= fee_usdt;
         }
 
-        Ok(OrderFill {
+        let fill = OrderFill {
             client_order_id: req.client_order_id.clone(),
             exchange_order_id: format!("PAPER-{exch_id}"),
             symbol: req.symbol.clone(),
@@ -458,7 +508,9 @@ impl ExchangeAdapter for PaperExchangeAdapter {
             fee_usdt,
             status,
             timestamp: Utc::now(),
-        })
+        };
+        st.recent_fills.push(fill.clone());
+        Ok(fill)
     }
 
     async fn cancel_order(
@@ -486,5 +538,40 @@ impl ExchangeAdapter for PaperExchangeAdapter {
 
     fn last_latency_ms(&self) -> u64 {
         self.faults.simulated_latency_ms.load(Ordering::Relaxed)
+    }
+
+    async fn fetch_recent_symbol_fills(
+        &self,
+        symbol: &Symbol,
+        since_ms: i64,
+    ) -> Result<Vec<OrderFill>, DomainError> {
+        self.check_available()?;
+        let st = self.state.read().unwrap();
+        Ok(st
+            .recent_fills
+            .iter()
+            .filter(|f| &f.symbol == symbol && f.timestamp.timestamp_millis() >= since_ms)
+            .cloned()
+            .collect())
+    }
+
+    async fn fetch_funding_income(
+        &self,
+        symbol: &Symbol,
+        _since_ms: i64,
+    ) -> Result<Decimal, DomainError> {
+        self.check_available()?;
+        let st = self.state.read().unwrap();
+        Ok(st
+            .funding_income
+            .get(symbol)
+            .copied()
+            .unwrap_or(Decimal::ZERO))
+    }
+
+    async fn fetch_recent_transfers(&self, _since_ms: i64) -> Result<Decimal, DomainError> {
+        self.check_available()?;
+        let st = self.state.read().unwrap();
+        Ok(st.external_transfers)
     }
 }

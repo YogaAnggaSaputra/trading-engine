@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  EngineRealtimeEvent,
   ObservatoryEnvelope,
   ObservatorySnapshot,
   TailscaleViewerInfo,
@@ -16,11 +17,13 @@ export interface ObservatoryStreamState {
   lastHeartbeatAt: number | null;
   tickCount: number;
   paused: boolean;
+  toasts: EngineRealtimeEvent[];
+  dismissToast: (id: string) => void;
   togglePause: () => void;
   refreshNow: () => Promise<void>;
 }
 
-export function useObservatoryStream(): ObservatoryStreamState {
+export function useObservatoryStream(soundAlerts = false): ObservatoryStreamState {
   const [snapshot, setSnapshot] = useState<ObservatorySnapshot | null>(null);
   const [viewer, setViewer] = useState<TailscaleViewerInfo | null>(null);
   const [status, setStatus] = useState<StreamStatus>('connecting');
@@ -28,9 +31,16 @@ export function useObservatoryStream(): ObservatoryStreamState {
   const [lastHeartbeatAt, setLastHeartbeatAt] = useState<number | null>(null);
   const [tickCount, setTickCount] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [toasts, setToasts] = useState<EngineRealtimeEvent[]>([]);
 
   const pausedRef = useRef(false);
   pausedRef.current = paused;
+  const soundRef = useRef(soundAlerts);
+  soundRef.current = soundAlerts;
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
 
   const fetchOnce = useCallback(async () => {
     try {
@@ -71,6 +81,25 @@ export function useObservatoryStream(): ObservatoryStreamState {
     let closed = false;
     let attempt = 0;
 
+    const playTone = (urgent: boolean) => {
+      if (!soundRef.current) return;
+      try {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = urgent ? 660 : 520;
+        gain.gain.setValueAtTime(0.06, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.18);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.19);
+      } catch {
+        // Browser autoplay policy may block audio before user gesture
+      }
+    };
+
     const connect = () => {
       if (closed) return;
       setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
@@ -94,9 +123,37 @@ export function useObservatoryStream(): ObservatoryStreamState {
         }
       });
 
-      es.addEventListener('engine_event', () => {
-        if (!pausedRef.current) {
-          setLastHeartbeatAt(Date.now());
+      es.addEventListener('engine_event', (ev) => {
+        if (pausedRef.current) return;
+        setLastHeartbeatAt(Date.now());
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data) as {
+            kind?: string;
+            symbol?: string;
+            at?: string;
+          };
+          const kind = parsed.kind ?? '';
+          if (
+            kind === 'position_opened' ||
+            kind === 'trade_closed' ||
+            kind === 'mode_changed' ||
+            kind === 'liquidation'
+          ) {
+            const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+            const item: EngineRealtimeEvent = {
+              id,
+              kind,
+              symbol: parsed.symbol ?? 'ENGINE',
+              at: parsed.at ?? new Date().toISOString(),
+            };
+            setToasts((prev) => [item, ...prev].slice(0, 4));
+            playTone(kind === 'mode_changed' || kind === 'liquidation');
+            window.setTimeout(() => {
+              setToasts((prev) => prev.filter((t) => t.id !== id));
+            }, 6500);
+          }
+        } catch {
+          // ignore non-json event
         }
       });
 
@@ -131,6 +188,8 @@ export function useObservatoryStream(): ObservatoryStreamState {
     lastHeartbeatAt,
     tickCount,
     paused,
+    toasts,
+    dismissToast,
     togglePause,
     refreshNow: fetchOnce,
   };

@@ -1,11 +1,13 @@
 use anyhow::Context;
 use backtesting::BacktestConfig;
+use chrono::Utc;
 use clap::Parser;
 use domain::{EngineConfig, MarketRegime, Symbol, Timeframe};
-use persistence::{DuckDbAnalyticsRunner, ParquetHistoricalStore};
+use persistence::{DuckDbAnalyticsRunner, ParquetHistoricalStore, ResearchRunRecord, SqliteStore};
 use simulation::{generate_synthetic_candles, ExecutionCostModel};
 use std::path::PathBuf;
 use strategy_evolution::StrategyEvolutionManager;
+use uuid::Uuid;
 use validation::run_walk_forward_validation;
 
 #[derive(Parser, Debug)]
@@ -89,6 +91,17 @@ fn main() -> anyhow::Result<()> {
         );
     }
 
+    let max_dd_pct = wf
+        .folds
+        .iter()
+        .map(|f| f.oos_max_drawdown_pct)
+        .fold(0.0_f64, f64::max);
+    let verdict = if wf.passed_gate {
+        "PASS".to_string()
+    } else {
+        "HOLD_OR_REJECT".to_string()
+    };
+
     let report = serde_json::json!({
         "candle_data_source": data_source,
         "bars_loaded": candles.len(),
@@ -101,6 +114,26 @@ fn main() -> anyhow::Result<()> {
         "walk_forward_validation": wf,
         "strategy_evolution_registry": evo.list_records(),
     });
+
+    // Persist research summary into SQLite so the Observatory UI Research Lab tab displays daily runs!
+    if let Ok(store) = SqliteStore::open(&cfg.storage.sqlite_path) {
+        let rec = ResearchRunRecord {
+            run_id: Uuid::new_v4(),
+            symbol: sym,
+            data_source: data_source.to_string(),
+            bars_loaded: candles.len(),
+            folds: args.folds,
+            total_oos_trades: wf.total_oos_trades,
+            oos_expectancy_r: wf.aggregate_oos_expectancy_r,
+            deflated_sharpe: wf.deflated_sharpe_pvalue,
+            max_drawdown_pct: max_dd_pct,
+            verdict,
+            summary_json: report.clone(),
+            created_at: Utc::now(),
+        };
+        let _ = store.insert_research_run(&rec);
+    }
+
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }

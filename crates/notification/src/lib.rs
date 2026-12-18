@@ -6,27 +6,103 @@ use tracing::info;
 use uuid::Uuid;
 
 /// Structured automatic trading report formatter implementing exact PRD Doc 01 Sec 7 templates
-/// (`SETUP`, `UPDATE`, `CLOSE`).
+/// (`SETUP`, `UPDATE`, `CLOSE`, `DAILY_RECAP`) with native Slack, Discord, and Telegram Bot delivery.
 pub struct NotificationService {
     store: SqliteStore,
     webhook_url: String,
+    telegram_bot_token: String,
+    telegram_chat_id: String,
     enabled: bool,
     client: reqwest::Client,
 }
 
 impl NotificationService {
     pub fn new(store: SqliteStore, webhook_url: String, enabled: bool) -> Self {
+        let tg_token = std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default();
+        let tg_chat = std::env::var("TELEGRAM_CHAT_ID").unwrap_or_default();
+        Self::new_with_channels(store, webhook_url, tg_token, tg_chat, enabled)
+    }
+
+    pub fn new_with_channels(
+        store: SqliteStore,
+        webhook_url: String,
+        telegram_bot_token: String,
+        telegram_chat_id: String,
+        enabled: bool,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap_or_default();
+        let eff_token = if !telegram_bot_token.trim().is_empty() {
+            telegram_bot_token
+        } else {
+            std::env::var("TELEGRAM_BOT_TOKEN").unwrap_or_default()
+        };
+        let eff_chat = if !telegram_chat_id.trim().is_empty() {
+            telegram_chat_id
+        } else {
+            std::env::var("TELEGRAM_CHAT_ID").unwrap_or_default()
+        };
         Self {
             store,
             webhook_url,
+            telegram_bot_token: eff_token,
+            telegram_chat_id: eff_chat,
             enabled,
             client,
         }
+    }
+
+    pub fn telegram_configured(&self) -> bool {
+        !self.telegram_bot_token.trim().is_empty() && !self.telegram_chat_id.trim().is_empty()
+    }
+
+    pub fn webhook_configured(&self) -> bool {
+        !self.webhook_url.trim().is_empty()
+    }
+
+    /// Builds channel-native webhook JSON payload:
+    /// - Discord (`discord.com/api/webhooks` / `discordapp.com/api/webhooks`): `{"content": ...}` (<= 1950 chars)
+    /// - Slack / generic webhook: `{"text": ...}`
+    pub fn build_webhook_payload(webhook_url: &str, body: &str) -> serde_json::Value {
+        let lower = webhook_url.to_lowercase();
+        if lower.contains("discord.com/api/webhooks") || lower.contains("discordapp.com/api/webhooks") {
+            let safe: String = body.chars().take(1950).collect();
+            serde_json::json!({ "content": safe })
+        } else {
+            serde_json::json!({ "text": body })
+        }
+    }
+
+    /// Formats a clean 00:00 UTC Daily Performance Recap for Telegram / Discord / Observatory outbox.
+    #[allow(clippy::too_many_arguments)]
+    pub fn format_daily_recap(
+        equity_usdt: Decimal,
+        tier_label: &str,
+        trades_today: u32,
+        total_trades: usize,
+        win_rate_pct: f64,
+        net_pnl_usdt: Decimal,
+        daily_dd_pct: Decimal,
+        open_positions: usize,
+    ) -> String {
+        format!(
+            "DAILY RECAP (00:00 UTC)\n\
+Equity: ${} (Tier: {})\n\
+Open Positions: {} | Trades Today: {}\n\
+Total Closed: {} | Win Rate: {:.1}%\n\
+Cumulative Net PnL: ${} | Daily DD: {}%",
+            equity_usdt.round_dp(2),
+            tier_label,
+            open_positions,
+            trades_today,
+            total_trades,
+            win_rate_pct,
+            net_pnl_usdt.round_dp(2),
+            daily_dd_pct.round_dp(2)
+        )
     }
 
     pub fn format_setup_report(
@@ -156,13 +232,31 @@ Post-Trade Intelligence:\n\
         };
         let _ = self.store.insert_notification(&rec);
 
-        if !self.webhook_url.is_empty() {
+        if !self.webhook_url.trim().is_empty() {
             let client = self.client.clone();
             let url = self.webhook_url.clone();
+            let payload = Self::build_webhook_payload(&url, &body);
+            tokio::spawn(async move {
+                let _ = client.post(&url).json(&payload).send().await;
+            });
+        }
+
+        if self.telegram_configured() {
+            let client = self.client.clone();
+            let url = format!(
+                "https://api.telegram.org/bot{}/sendMessage",
+                self.telegram_bot_token.trim()
+            );
+            let chat_id = self.telegram_chat_id.trim().to_string();
+            let safe_text: String = body.chars().take(4000).collect();
             tokio::spawn(async move {
                 let _ = client
                     .post(&url)
-                    .json(&serde_json::json!({ "text": body }))
+                    .json(&serde_json::json!({
+                        "chat_id": chat_id,
+                        "text": safe_text,
+                        "disable_web_page_preview": true
+                    }))
                     .send()
                     .await;
             });

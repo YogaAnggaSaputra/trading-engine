@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { Candle, SymbolChartPayload } from '../types/observatory';
 import { fmtPrice, fmtTime, toNum } from '../lib/format';
+import { tr, type Lang } from '../lib/i18n';
 
 interface Props {
   payload: SymbolChartPayload;
+  lang?: Lang;
 }
 
 interface OverlayToggles {
@@ -15,13 +17,13 @@ interface OverlayToggles {
   position: boolean;
 }
 
-export const CandlestickChart: React.FC<Props> = ({ payload }) => {
+export const CandlestickChart: React.FC<Props> = ({ payload, lang = 'id' }) => {
   const [tf, setTf] = useState<'5m' | '1h'>('5m');
   const [overlays, setOverlays] = useState<OverlayToggles>({
-    kalman: true,
+    kalman: false,
     vwap: true,
     levels: true,
-    volumeProfile: true,
+    volumeProfile: false,
     liquidations: false,
     position: true,
   });
@@ -32,15 +34,15 @@ export const CandlestickChart: React.FC<Props> = ({ payload }) => {
 
   const candles: Candle[] = useMemo(() => {
     const src = tf === '5m' ? payload.candles_5m : payload.candles_1h;
-    return src.slice(-120);
-  }, [payload.candles_5m, payload.candles_1h, tf]);
+    return src.slice(width < 520 ? -65 : -120);
+  }, [payload.candles_5m, payload.candles_1h, tf, width]);
 
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect;
-      if (rect && rect.width > 200) {
+      if (rect && rect.width > 160) {
         setWidth(Math.floor(rect.width));
       }
     });
@@ -48,9 +50,10 @@ export const CandlestickChart: React.FC<Props> = ({ payload }) => {
     return () => ro.disconnect();
   }, []);
 
-  const height = 400;
-  const pad = { top: 18, right: 78, bottom: 26, left: 10 };
-  const volHeight = 64;
+  const isMobile = width < 560;
+  const height = isMobile ? 300 : 410;
+  const pad = { top: 16, right: isMobile ? 60 : 78, bottom: 24, left: 8 };
+  const volHeight = isMobile ? 48 : 64;
   const priceHeight = height - pad.top - pad.bottom - volHeight - 10;
 
   useEffect(() => {
@@ -63,14 +66,18 @@ export const CandlestickChart: React.FC<Props> = ({ payload }) => {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Midnight enamel canvas background
-    ctx.fillStyle = '#0b1420';
+    // Obsidian Slate inset canvas background
+    ctx.fillStyle = '#090c11';
     ctx.fillRect(0, 0, width, height);
 
     if (candles.length === 0) {
-      ctx.fillStyle = '#849bb6';
+      ctx.fillStyle = '#8e9fb5';
       ctx.font = '13px "Public Sans", sans-serif';
-      ctx.fillText('Waiting for historical or live OHLCV bars for this timeframe…', 20, 48);
+      ctx.fillText(
+        tr(lang, 'Menunggu data candle untuk timeframe ini…', 'Waiting for OHLCV bars for this timeframe…'),
+        16,
+        48,
+      );
       return;
     }
 
@@ -331,9 +338,41 @@ export const CandlestickChart: React.FC<Props> = ({ payload }) => {
   const toggle = (key: keyof OverlayToggles) =>
     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
 
+  const applyPreset = (preset: 'clean' | 'full') => {
+    if (preset === 'clean') {
+      setOverlays({
+        kalman: false,
+        vwap: true,
+        levels: true,
+        volumeProfile: false,
+        liquidations: false,
+        position: true,
+      });
+    } else {
+      setOverlays({
+        kalman: true,
+        vwap: true,
+        levels: true,
+        volumeProfile: true,
+        liquidations: true,
+        position: true,
+      });
+    }
+  };
+
+  const updatePointerX = (clientX: number, el: HTMLCanvasElement) => {
+    if (candles.length === 0) return;
+    const rect = el.getBoundingClientRect();
+    const x = clientX - rect.left - pad.left;
+    const plotW = width - pad.left - pad.right;
+    const idx = Math.floor((x / Math.max(plotW, 1)) * candles.length);
+    if (idx >= 0 && idx < candles.length) setHoverIdx(idx);
+    else setHoverIdx(null);
+  };
+
   return (
     <div>
-      <div className="section-header" style={{ padding: '10px 16px' }}>
+      <div className="section-header" style={{ padding: '10px 14px' }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
           <span className="mono" style={{ fontWeight: 600, fontSize: '0.95rem' }}>
             {payload.symbol}
@@ -355,7 +394,7 @@ export const CandlestickChart: React.FC<Props> = ({ payload }) => {
             </button>
           </div>
           {activeCandle && (
-            <div className="mono" style={{ fontSize: '0.74rem', color: '#b4c6dc', display: 'flex', gap: 10, flexWrap: 'wrap' }}>
+            <div className="mono" style={{ fontSize: '0.73rem', color: 'var(--ink-secondary)', display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <span>{fmtTime(activeCandle.open_time)}</span>
               <span>O {fmtPrice(activeCandle.open)}</span>
               <span>H {fmtPrice(activeCandle.high)}</span>
@@ -368,22 +407,37 @@ export const CandlestickChart: React.FC<Props> = ({ payload }) => {
           )}
         </div>
 
-        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+        <div className="chart-overlay-bar">
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => applyPreset('clean')}
+            title={tr(lang, 'Tampilkan hanya VWAP, S/R, dan SL/TP', 'Show VWAP, S/R and SL/TP only')}
+          >
+            {tr(lang, 'Ringkas', 'Clean')}
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => applyPreset('full')}
+            title={tr(lang, 'Tampilkan semua indikator overlay', 'Show all overlay indicators')}
+          >
+            {tr(lang, 'Semua', 'All')}
+          </button>
           {(
             [
               ['kalman', 'Kalman'],
               ['vwap', 'VWAP'],
               ['levels', 'S/R'],
               ['volumeProfile', 'POC/VA'],
-              ['liquidations', 'Liq Zones'],
+              ['liquidations', 'Liq'],
               ['position', 'SL/TP'],
             ] as const
           ).map(([key, label]) => (
             <button
               key={key}
               type="button"
-              className={`btn ${overlays[key] ? 'btn-primary' : ''}`}
-              style={{ height: 24, padding: '0 8px', fontSize: '0.7rem' }}
+              className={`btn btn-sm ${overlays[key] ? 'btn-primary' : ''}`}
               onClick={() => toggle(key)}
             >
               {label}
@@ -392,20 +446,19 @@ export const CandlestickChart: React.FC<Props> = ({ payload }) => {
         </div>
       </div>
 
-      <div ref={wrapRef} style={{ width: '100%', background: '#0b1420' }}>
+      <div ref={wrapRef} style={{ width: '100%', background: '#090c11' }}>
         <canvas
           ref={canvasRef}
-          style={{ display: 'block', width: '100%', height: `${height}px`, cursor: 'crosshair' }}
-          onMouseMove={(e) => {
-            if (candles.length === 0) return;
-            const rect = e.currentTarget.getBoundingClientRect();
-            const x = e.clientX - rect.left - pad.left;
-            const plotW = width - pad.left - pad.right;
-            const idx = Math.floor((x / plotW) * candles.length);
-            if (idx >= 0 && idx < candles.length) setHoverIdx(idx);
-            else setHoverIdx(null);
-          }}
+          style={{ display: 'block', width: '100%', height: `${height}px`, cursor: 'crosshair', touchAction: 'pan-y' }}
+          onMouseMove={(e) => updatePointerX(e.clientX, e.currentTarget)}
           onMouseLeave={() => setHoverIdx(null)}
+          onTouchStart={(e) => {
+            if (e.touches[0]) updatePointerX(e.touches[0].clientX, e.currentTarget);
+          }}
+          onTouchMove={(e) => {
+            if (e.touches[0]) updatePointerX(e.touches[0].clientX, e.currentTarget);
+          }}
+          onTouchEnd={() => setHoverIdx(null)}
         />
       </div>
     </div>

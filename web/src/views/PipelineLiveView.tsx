@@ -17,10 +17,12 @@ import {
   fmtTime,
   humanizeCode,
 } from '../lib/format';
+import { tr, translateReasonCode, type Lang } from '../lib/i18n';
 
 interface Props {
   snapshot: ObservatorySnapshot;
   onInspectMarket: (symbol: string) => void;
+  lang: Lang;
 }
 
 type LeftTab = 'evaluations' | 'ranked' | 'broad' | 'watchlist' | 'cycles';
@@ -32,14 +34,29 @@ function stageTone(stage: string): 'emerald' | 'amber' | 'scarlet' | 'cobalt' {
   return 'cobalt';
 }
 
-export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket }) => {
+export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket, lang }) => {
   const [selectedStation, setSelectedStation] = useState<StationId>('s01_broad');
   const [leftTab, setLeftTab] = useState<LeftTab>('evaluations');
   const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [showSvgOnMobile, setShowSvgOnMobile] = useState(false);
 
   const cycle = snapshot.latest_cycle;
   const funnel = cycle?.funnel ?? null;
   const evals = cycle?.evaluations ?? [];
+
+  const mobileFunnelSteps = useMemo(() => {
+    const total = Math.max(funnel?.total_tickers_fetched ?? 0, 1);
+    const entered = (cycle?.entries_executed ?? 0) + (cycle?.shadow_signals ?? 0);
+    return [
+      { id: 's01_broad' as StationId, code: '01', name: tr(lang, 'Universe Futures', 'Futures Universe'), count: funnel?.total_tickers_fetched ?? 0, pct: 100, tone: 'cobalt' },
+      { id: 's02_hygiene' as StationId, code: '02', name: tr(lang, 'Filter Kebersihan & Tier', 'Hygiene & Tier Filter'), count: funnel?.candidates_selected ?? 0, pct: ((funnel?.candidates_selected ?? 0) / total) * 100, tone: 'cobalt' },
+      { id: 's04_quant' as StationId, code: '04', name: tr(lang, 'Analisa Quant Mendalam', 'Deep Quant Pool'), count: funnel?.deep_pool_count ?? 0, pct: ((funnel?.deep_pool_count ?? 0) / total) * 100, tone: 'cobalt' },
+      { id: 's05_rank' as StationId, code: '05', name: tr(lang, 'Peringkat Peluang', 'Opportunity Ranking'), count: funnel?.ranked_opportunities ?? 0, pct: ((funnel?.ranked_opportunities ?? 0) / total) * 100, tone: 'cobalt' },
+      { id: 's07_timing' as StationId, code: '07', name: tr(lang, 'Evaluasi Timing & Watchlist', 'Evaluated & Watchlist'), count: evals.length, pct: (evals.length / total) * 100, tone: 'amber' },
+      { id: 's08_decision' as StationId, code: '08', name: tr(lang, 'Sinyal Lolos Entry', 'Signals Passed'), count: entered, pct: (entered / total) * 100, tone: entered > 0 ? 'emerald' : 'amber' },
+      { id: 's10_exec' as StationId, code: '10', name: tr(lang, 'Posisi Aktif Guardian', 'Active Guardian Positions'), count: snapshot.active_positions.length, pct: snapshot.active_positions.length > 0 ? 100 : 0, tone: 'emerald' },
+    ];
+  }, [cycle?.entries_executed, cycle?.shadow_signals, evals.length, funnel, lang, snapshot.active_positions.length]);
 
   const selectedCandidate: CandidatePipelineTrace | null = useMemo(() => {
     if (!selectedSymbol) return null;
@@ -67,35 +84,72 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket })
       <section className="section-band">
         <div className="section-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-            <h1 className="section-title">Autonomous Pipeline Transit</h1>
+            <h1 className="section-title">
+              {tr(lang, 'Alur Pemindaian Otonom (10 Stasiun)', 'Autonomous Pipeline Transit')}
+            </h1>
             {cycle ? (
               <span className="tag cobalt mono">
-                Cycle #{cycle.cycle_id} · {cycle.duration_ms}ms · {fmtTime(cycle.started_at)}
+                {tr(lang, 'Siklus', 'Cycle')} #{cycle.cycle_id} · {cycle.duration_ms}ms · {fmtTime(cycle.started_at)}
               </span>
             ) : (
-              <span className="tag amber">Waiting for first scan cycle</span>
+              <span className="tag amber">{tr(lang, 'Menunggu siklus scan pertama', 'Waiting for first scan cycle')}</span>
             )}
             {cycle?.paused_by_resource_guardian && (
-              <span className="tag scarlet">Paused by Resource Guardian</span>
+              <span className="tag scarlet">{tr(lang, 'Dijeda Resource Guardian', 'Paused by Resource Guardian')}</span>
             )}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn-sm mobile-only-btn"
+              onClick={() => setShowSvgOnMobile((v) => !v)}
+            >
+              {showSvgOnMobile
+                ? tr(lang, 'Tampilan Ringkas HP', 'Compact Mobile Funnel')
+                : tr(lang, 'Lihat Peta SVG', 'Show Full SVG Map')}
+            </button>
             <span className="tag mono">
-              WS Fast-Path Wakeups: {snapshot.ws_fast_path_wakeups}
+              WS Fast-Path: {snapshot.ws_fast_path_wakeups}
             </span>
             <span className="tag mono">
-              Tracked Symbols: {snapshot.tracked_symbols.length}
+              {tr(lang, 'Pair Terpantau', 'Tracked')}: {snapshot.tracked_symbols.length}
             </span>
           </div>
         </div>
 
-        <PipelineTransitMap
-          snapshot={snapshot}
-          selectedStation={selectedStation}
-          onSelectStation={handleStationClick}
-          selectedCandidate={selectedCandidate}
-          onClearCandidate={() => setSelectedSymbol(null)}
-        />
+        {/* Mobile-First Vertical Funnel Stepper (< 900px unless user toggles full SVG) */}
+        <div className={`mobile-funnel-wrap ${showSvgOnMobile ? 'hidden-mobile' : ''}`}>
+          {mobileFunnelSteps.map((step) => (
+            <button
+              key={step.id}
+              type="button"
+              className={`mobile-funnel-row ${selectedStation === step.id ? 'active' : ''}`}
+              onClick={() => handleStationClick(step.id)}
+            >
+              <span className="mf-code mono">{step.code}</span>
+              <div className="mf-mid">
+                <div className="mf-name">{step.name}</div>
+                <div className="mf-bar-track">
+                  <div
+                    className={`mf-bar-fill ${step.tone}`}
+                    style={{ width: `${Math.max(step.pct, step.count > 0 ? 4 : 0)}%` }}
+                  />
+                </div>
+              </div>
+              <span className="mf-count mono">{step.count}</span>
+            </button>
+          ))}
+        </div>
+
+        <div className={`transit-desktop-wrap ${showSvgOnMobile ? 'force-show-mobile' : ''}`}>
+          <PipelineTransitMap
+            snapshot={snapshot}
+            selectedStation={selectedStation}
+            onSelectStation={handleStationClick}
+            selectedCandidate={selectedCandidate}
+            onClearCandidate={() => setSelectedSymbol(null)}
+          />
+        </div>
 
         {/* Compact Funnel Telemetry Strip */}
         <div className="kv-strip">
@@ -680,7 +734,7 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket })
               </div>
               <div className="pane-body" style={{ borderBottom: '1px solid var(--seam)' }}>
                 {selectedStation === 's01_broad' || selectedStation === 's02_hygiene' ? (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 10 }}>
+                  <div className="grid-auto-3">
                     <div>
                       <div className="kv-label">Stable / Fiat Excluded</div>
                       <div className="mono" style={{ fontSize: '1rem', fontWeight: 600 }}>
@@ -719,7 +773,7 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket })
                     </div>
                   </div>
                 ) : selectedStation === 's03_breadth' ? (
-                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, 1fr)', gap: 10 }}>
+                  <div className="grid-auto-2">
                     <div>
                       <div className="kv-label">Breadth Regime</div>
                       <div style={{ fontWeight: 600 }}>
@@ -794,6 +848,7 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket })
                   <div>
                     <div className="feed-title">{ev.title}</div>
                     {ev.detail && <div className="feed-detail">{ev.detail}</div>}
+                    {false && translateReasonCode('', lang)}
                   </div>
                 </div>
               ))

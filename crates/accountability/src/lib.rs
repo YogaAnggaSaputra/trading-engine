@@ -83,6 +83,17 @@ impl PredictionAccountabilityEngine {
 
     /// Resolves expired predictions using current realized market price and prunes orphaned stale entries.
     pub fn resolve_due(&mut self, symbol: &Symbol, current_price: Decimal, now: DateTime<Utc>) -> usize {
+        self.resolve_due_detailed(symbol, current_price, now).len()
+    }
+
+    /// Resolves expired predictions returning `(prediction_id, hit, brier_score)` so callers can
+    /// also update persisted SQLite `predictions` rows for the live Observatory feed.
+    pub fn resolve_due_detailed(
+        &mut self,
+        symbol: &Symbol,
+        current_price: Decimal,
+        now: DateTime<Utc>,
+    ) -> Vec<(Uuid, bool, f64)> {
         let stale_cutoff = now - chrono::Duration::hours(6);
         self.pending
             .retain(|_, p| &p.symbol == symbol || p.resolve_after > stale_cutoff);
@@ -93,19 +104,36 @@ impl PredictionAccountabilityEngine {
             .map(|p| p.prediction_id)
             .collect();
 
+        let mut resolved_out = Vec::with_capacity(due_ids.len());
         for id in &due_ids {
             if let Some(p) = self.pending.remove(id) {
                 let hit = match p.predicted_side {
                     Side::Long => current_price > p.ref_price,
                     Side::Short => current_price < p.ref_price,
                 };
+                let y = if hit { 1.0 } else { 0.0 };
+                let brier = (p.predicted_prob - y).powi(2);
                 self.resolved.push((p.predicted_prob, hit));
+                resolved_out.push((p.prediction_id, hit, brier));
             }
         }
         if self.resolved.len() > 2000 {
             self.resolved.drain(0..self.resolved.len() - 2000);
         }
-        due_ids.len()
+        resolved_out
+    }
+
+    pub fn export_resolved(&self) -> Vec<(f64, bool)> {
+        self.resolved.clone()
+    }
+
+    pub fn restore_resolved(&mut self, items: Vec<(f64, bool)>) {
+        self.resolved = items;
+        if self.resolved.len() > 2000 {
+            let drain_n = self.resolved.len() - 2000;
+            self.resolved.drain(0..drain_n);
+        }
+        self.total_logged = self.total_logged.max(self.resolved.len());
     }
 
     /// Directly records a resolved observation (for replay/tests/trade close calibration).

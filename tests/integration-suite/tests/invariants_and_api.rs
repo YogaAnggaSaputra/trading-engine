@@ -3086,7 +3086,9 @@ fn pre_vps_live_precision_stale_candle_and_reconciled_balance_sync() {
 async fn stale_deep_candidates_refresh_continuously_and_shadow_mode_skips_private_calls() {
     let tmp = std::env::temp_dir().join(format!("qengine_stale_scan_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let cfg = EngineConfig::default_paper();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.resources.cpu_critical_threshold_pct = 99.9;
+    cfg.resources.ram_critical_threshold_pct = 99.9;
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3178,7 +3180,9 @@ async fn uncertainty_top2_margin_depth20_snapshot_and_quarantined_scan_fallback(
     // 3. Quarantined top symbols must NOT freeze `run_entry_scan_cycle()` — healthy backup candidates MUST be evaluated!
     let tmp = std::env::temp_dir().join(format!("qengine_quarantine_fb_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let cfg = EngineConfig::default_paper();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.resources.cpu_critical_threshold_pct = 99.9;
+    cfg.resources.ram_critical_threshold_pct = 99.9;
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3408,7 +3412,9 @@ async fn regression_observatory_tailscale_gate_and_live_pipeline_trace() {
     // 2. End-to-end runtime pipeline trace + Tailscale-gated `/ui/api/*` endpoints
     let tmp = std::env::temp_dir().join(format!("obs_ui_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
-    let cfg = EngineConfig::default_paper();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.resources.cpu_critical_threshold_pct = 99.9;
+    cfg.resources.ram_critical_threshold_pct = 99.9;
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3507,3 +3513,973 @@ async fn regression_observatory_tailscale_gate_and_live_pipeline_trace() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+// ============================================================================
+// Fase A–C System Hardening & Nano-Account Verification Tests (16 new tests)
+// ============================================================================
+
+/// 1. Nano $5.39 account min-notional bump respects tier risk cap (5%) & anti-revenge streak halving.
+#[test]
+fn nano_5_39_min_notional_bump_within_tier_risk_and_streak_cap() {
+    let mut cfg = EngineConfig::default_paper();
+    cfg.risk.max_risk_per_trade_pct = Decimal::new(5, 0);
+    let mut spec = ContractSpec::default_usdt_perp("SOLUSDT");
+    spec.min_notional = Decimal::new(5, 0);
+    spec.lot_size = Decimal::new(1, 2); // 0.01 SOL
+    spec.tick_size = Decimal::new(1, 2);
+
+    let equity = Decimal::new(539, 2); // $5.39 USDT
+    let entry = Decimal::new(100, 0);
+    // 2.0% SL distance on $5 notional = $0.10 risk (~1.86% of $5.39 -> MUST be allowed on Nano!)
+    let sl = Decimal::new(98, 0);
+    let sizing = compute_position_sizing(
+        equity,
+        equity,
+        entry,
+        sl,
+        0.015,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+    )
+    .expect("Nano $5.39 with 2% SL (~1.86% equity risk) must pass min-notional bump within tier cap");
+    assert!(sizing.notional_usdt >= Decimal::new(5, 0));
+    assert!(sizing.risk_pct_of_equity <= Decimal::new(5, 0));
+    assert_eq!(sizing.partial_exit_mode, PartialExitMode::SingleStage100);
+
+    // On a 3-loss streak (anti-revenge 0.45x cap = 2.25%), a wide 4% SL on $5 notional (~3.7% risk) MUST be rejected!
+    let wide_sl = Decimal::new(96, 0);
+    let blocked = compute_position_sizing(
+        equity,
+        equity,
+        entry,
+        wide_sl,
+        0.015,
+        OperationalMode::Opportunity,
+        3,
+        &cfg.risk,
+        &spec,
+    );
+    assert!(
+        blocked.is_err(),
+        "Anti-revenge streak cap must reject oversized Nano min-notional bump"
+    );
+}
+
+/// 2. SingleStage100 lifts Nano TP1 target to >= 2.0R so winners aren't cut short at 1.1R-1.4R.
+#[test]
+fn single_stage_tp_lifted_to_2r_for_nano_accounts() {
+    let entry = Decimal::new(100, 0);
+    let hard_sl = Decimal::new(98, 0); // 1R = $2
+    let mut long_plan = domain::TpPlan {
+        tp1_price: Decimal::new(1024, 1), // 1.2R = $102.4
+        tp1_close_pct: Decimal::new(40, 0),
+        tp1_first_passage_prob: 0.55,
+        tp2_price: Decimal::new(1044, 1), // 2.2R = $104.4
+        tp2_close_pct: Decimal::new(35, 0),
+        tp2_first_passage_prob: 0.35,
+        tp3_price: Decimal::new(1070, 1), // 3.5R = $107.0
+        tp3_close_pct: Decimal::new(25, 0),
+        tp3_first_passage_prob: 0.20,
+        expected_rr: Decimal::new(22, 1),
+    };
+
+    // Position notional $8 vs min_notional $5 (< 2.1x = $10.5) => SingleStage100
+    adapt_tp_plan_for_notional(
+        &mut long_plan,
+        entry,
+        hard_sl,
+        Decimal::new(8, 0),
+        Decimal::new(5, 0),
+    );
+    assert_eq!(long_plan.tp1_close_pct, Decimal::new(100, 0));
+    assert_eq!(long_plan.tp2_close_pct, Decimal::ZERO);
+    assert!(
+        long_plan.tp1_price >= Decimal::new(104, 0),
+        "SingleStage100 TP1 {} must be lifted to >= 2.0R (104.0)",
+        long_plan.tp1_price
+    );
+
+    // Short direction symmetry
+    let short_sl = Decimal::new(102, 0);
+    let mut short_plan = domain::TpPlan {
+        tp1_price: Decimal::new(976, 1), // 1.2R
+        tp2_price: Decimal::new(956, 1), // 2.2R
+        tp3_price: Decimal::new(930, 1), // 3.5R
+        ..long_plan
+    };
+    adapt_tp_plan_for_notional(
+        &mut short_plan,
+        entry,
+        short_sl,
+        Decimal::new(8, 0),
+        Decimal::new(5, 0),
+    );
+    assert!(
+        short_plan.tp1_price <= Decimal::new(96, 0),
+        "SingleStage100 Short TP1 {} must be lifted to >= 2.0R (<= 96.0)",
+        short_plan.tp1_price
+    );
+}
+
+/// 3. Account-notional-aware slippage separates $50 Nano execution from $10k institutional book impact.
+#[test]
+fn account_notional_aware_slippage_nano_vs_institutional() {
+    let candles = generate_synthetic_candles("DOGEUSDT", Timeframe::M5, 30, 0.001, 0.01, 0.20);
+    let book = domain::OrderBookSnapshot {
+        symbol: Symbol::new("DOGEUSDT"),
+        last_update_id: 1,
+        // Top level has $2,000 depth (plenty for $50 Nano!), second level is 40 bps away for $10k
+        bids: vec![
+            domain::OrderBookLevel {
+                price: Decimal::new(2000, 4), // 0.2000
+                quantity: Decimal::new(10_000, 0), // $2,000
+            },
+            domain::OrderBookLevel {
+                price: Decimal::new(1992, 4), // -40 bps
+                quantity: Decimal::new(100_000, 0),
+            },
+        ],
+        asks: vec![
+            domain::OrderBookLevel {
+                price: Decimal::new(2001, 4), // 0.2001 (~5 bps spread)
+                quantity: Decimal::new(10_000, 0), // $2,001
+            },
+            domain::OrderBookLevel {
+                price: Decimal::new(2009, 4), // +40 bps
+                quantity: Decimal::new(100_000, 0),
+            },
+        ],
+        timestamp: Utc::now(),
+    };
+
+    let nano_liq = liquidity::analyze_liquidity_for_notional(&candles, Some(&book), 20.0, 50.0);
+    let inst_liq = liquidity::analyze_liquidity_for_notional(&candles, Some(&book), 20.0, 10_000.0);
+
+    assert!(
+        nano_liq.effective_slippage_bps() < 5.0,
+        "Nano $50 order fills cleanly inside top-of-book (got {} bps)",
+        nano_liq.effective_slippage_bps()
+    );
+    assert!(
+        inst_liq.effective_slippage_bps() > nano_liq.effective_slippage_bps() + 15.0,
+        "Institutional $10k order walks deeper levels ({} vs {} bps)",
+        inst_liq.effective_slippage_bps(),
+        nano_liq.effective_slippage_bps()
+    );
+}
+
+/// 4. Fee-to-Risk Ratio Guard (`FEE_DRAG_TOO_HIGH`) & Pre-Funding Window Guard (`PRE_FUNDING_COST_WAIT`).
+#[test]
+fn fee_to_risk_ratio_and_pre_funding_window_guards() {
+    let cfg = EngineConfig::default_paper();
+    let sym = Symbol::new("SOLUSDT");
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 0.002, 0.01, 100.0);
+    let liq = liquidity::analyze_liquidity_for_notional(&candles, None, 15.0, 50.0);
+    let learning = AdaptiveLearningEngine::new();
+    let now = Utc::now();
+
+    let signal = StrategySignal {
+        strategy_id: "trend_continuation_v1".into(),
+        symbol: sym.clone(),
+        side: Side::Long,
+        regime: MarketRegime::Trending,
+        confidence_0_100: 78.0,
+        entry_price: Decimal::new(100, 0),
+        suggested_hard_sl: Decimal::new(995, 1),
+        rationale: "test".into(),
+        max_hold_secs: 3600,
+        signal_expires_at: now + Duration::minutes(30),
+        max_z_overextension: 2.0,
+    };
+    let timing = entry_intelligence::EntryTimingAssessment {
+        verdict: EntryTimingVerdict::ExecuteNow,
+        reason: "ok".into(),
+        ideal_entry_price: Decimal::new(100, 0),
+        overextension_z: 0.4,
+        thesis: Some(domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "test".into(),
+            structural_invalidation_price: Decimal::new(995, 1),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.2,
+            max_hold_secs: 3600,
+            created_at: now,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        }),
+    };
+    let pred = prediction::MultiScenarioPrediction {
+        prediction_id: Uuid::new_v4(),
+        symbol: sym.clone(),
+        regime: MarketRegime::Trending,
+        scenarios: ScenarioDistribution {
+            bullish_continuation: 0.78,
+            sideways_consolidation: 0.14,
+            bearish_reversal: 0.08,
+        },
+        preferred_side: Some(Side::Long),
+        directional_confidence_0_100: 78.0,
+        continuation_score_0_100: 75.0,
+        reversal_score_0_100: 20.0,
+        uncertainty_score: 0.25,
+        price_q10: Decimal::new(99, 0),
+        price_q50: Decimal::new(102, 0),
+        price_q90: Decimal::new(105, 0),
+        estimated_horizon_secs: 1800,
+        valid_until_utc: now + Duration::minutes(30),
+        calibration_multiplier: 1.0,
+        evidence_notes: vec![],
+    };
+
+    // Case A: Tight 40 bps SL with 10 bps roundtrip fee + spread + slippage (>18% of 40 bps) => FEE_DRAG_TOO_HIGH!
+    let out_fee = decision::evaluate_entry_decision_full(
+        &sym,
+        OperationalMode::Opportunity,
+        &cfg.risk,
+        Some(&signal),
+        Some(&timing),
+        &pred,
+        &liq,
+        &learning,
+        Decimal::new(22, 1),
+        1.0,
+        5.0,
+        Some(40.0), // 40 bps SL => costs / 40 bps > 18%!
+        Some(7200),
+    );
+    assert_eq!(out_fee.action, TradeAction::Wait);
+    assert_eq!(out_fee.reason_code, "FEE_DRAG_TOO_HIGH");
+
+    // Case B: Wide 200 bps SL (passes fee-drag), but funding is 8 bps against us in 10 minutes (600s <= 900s)!
+    let out_fund = decision::evaluate_entry_decision_full(
+        &sym,
+        OperationalMode::Opportunity,
+        &cfg.risk,
+        Some(&signal),
+        Some(&timing),
+        &pred,
+        &liq,
+        &learning,
+        Decimal::new(22, 1),
+        8.0, // >= 5.0 bps against position
+        5.0,
+        Some(200.0),
+        Some(600), // 10 min before funding payout
+    );
+    assert_eq!(out_fund.action, TradeAction::Wait);
+    assert_eq!(out_fund.reason_code, "PRE_FUNDING_COST_WAIT");
+
+    // Case C: Same setup, funding far away (4000s > 900s) => EnterLong!
+    let out_ok = decision::evaluate_entry_decision_full(
+        &sym,
+        OperationalMode::Opportunity,
+        &cfg.risk,
+        Some(&signal),
+        Some(&timing),
+        &pred,
+        &liq,
+        &learning,
+        Decimal::new(22, 1),
+        2.0,
+        5.0,
+        Some(200.0),
+        Some(4000),
+    );
+    assert_eq!(out_ok.action, TradeAction::EnterLong);
+}
+
+/// 5. Nano Minimum Capital Floor pauses gracefully below ~$3.85 USDT and emits CAPITAL_FLOOR alert.
+#[tokio::test]
+async fn nano_minimum_capital_floor_pauses_below_3_85() {
+    let tmp = std::env::temp_dir().join(format!("qengine_capfloor_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.initial_equity_usdt = Decimal::new(300, 2); // $3.00 USDT
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(300, 2),
+        &["BTCUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store.clone(), parquet).unwrap();
+
+    let (floored, note) = rt.check_insufficient_capital_floor();
+    assert!(floored, "Equity $3.00 MUST trigger Nano minimum capital floor");
+    assert!(note.unwrap().contains("3.85"));
+
+    // After topping up to $5.39, floor clears automatically
+    rt.portfolio.write().unwrap().equity_usdt = Decimal::new(539, 2);
+    let (floored_after, _) = rt.check_insufficient_capital_floor();
+    assert!(!floored_after, "Equity $5.39 MUST clear minimum capital floor");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 6. Midnight UTC rollover & flat-state mode recovery eliminate midnight & flat-mode deadlocks!
+#[tokio::test]
+async fn midnight_rollover_and_flat_mode_recovery_prevents_deadlock() {
+    let tmp = std::env::temp_dir().join(format!("qengine_rollover_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.initial_equity_usdt = Decimal::new(1_000, 0);
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(1_000, 0),
+        &["BTCUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store.clone(), parquet).unwrap();
+
+    // Simulate hit max daily trades + 4% daily drawdown -> CapitalPreservation while flat
+    {
+        let mut book = rt.portfolio.write().unwrap();
+        book.day_start_equity_usdt = Decimal::new(1_000, 0);
+        book.equity_usdt = Decimal::new(960, 0); // 4% daily DD
+        book.peak_equity_usdt = Decimal::new(1_000, 0);
+        book.trades_today = 12;
+    }
+    let (mode_today, _) = rt.refresh_operational_mode(Utc::now());
+    assert_eq!(mode_today, OperationalMode::CapitalPreservation);
+
+    // Advance clock to next UTC day while FLAT -> daily DD resets to 0%, trades_today=0, mode recovers!
+    let tomorrow = Utc::now() + Duration::days(1);
+    let (mode_tomorrow, breaker_tomorrow) = rt.refresh_operational_mode(tomorrow);
+    assert!(!breaker_tomorrow);
+    assert_eq!(
+        mode_tomorrow,
+        OperationalMode::Opportunity,
+        "Flat account must recover from CapitalPreservation after 00:00 UTC rollover"
+    );
+    let snap = rt.portfolio_snapshot();
+    assert_eq!(snap.trades_today, 0);
+    assert_eq!(snap.daily_drawdown_pct, Decimal::ZERO);
+    // Daily recap notification emitted on rollover
+    let notifs = store.list_recent_notifications(10).unwrap();
+    assert!(notifs.iter().any(|n| n.kind == "DAILY_RECAP"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 7. SelfHealingCoordinator::record_api_success prevents distant sporadic errors from tripping Kill Switch.
+#[test]
+fn self_healing_record_api_success_resets_consecutive_errors() {
+    let tmp = std::env::temp_dir().join(format!("qengine_sh_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let mut risk = RiskGateway::new(cfg.risk);
+    let mut md = MarketDataStore::new(50, 50, 50, 10_000, 2000);
+    let metrics = InternalMetrics::default();
+    let mut sh = self_healing::SelfHealingCoordinator::new();
+
+    for _ in 0..10 {
+        // Two sporadic errors, then a healthy call resets consecutive_api_errors to 0!
+        sh.handle_trigger(
+            self_healing::HealingTrigger::ExchangeApiFailure {
+                consecutive_errors: 1,
+                detail: "transient 502".into(),
+            },
+            &mut risk,
+            &mut md,
+            &store,
+            None,
+            &metrics,
+        );
+        sh.handle_trigger(
+            self_healing::HealingTrigger::ExchangeApiFailure {
+                consecutive_errors: 1,
+                detail: "transient 502".into(),
+            },
+            &mut risk,
+            &mut md,
+            &store,
+            None,
+            &metrics,
+        );
+        sh.record_api_success();
+    }
+    assert!(
+        !risk.is_kill_switch_active(),
+        "Healthy calls between transient errors must NEVER falsely trip Kill Switch"
+    );
+    assert_eq!(risk.mode(), OperationalMode::Opportunity);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 8. Per-symbol Post-SL cooldown blocks whipsaw re-entry and survives EngineRuntime restart via SQLite!
+#[tokio::test]
+async fn post_sl_cooldown_blocks_whipsaw_and_persists_across_restart() {
+    let tmp = std::env::temp_dir().join(format!("qengine_cd_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10, 0),
+        &["BTCUSDT".into(), "SOLUSDT".into()],
+    ));
+
+    let rt = EngineRuntime::new(cfg.clone(), paper.clone(), store.clone(), parquet.clone()).unwrap();
+    rt.set_symbol_cooldown(&Symbol::new("SOLUSDT"), ExitMechanism::HardStopLoss, CapitalTier::Nano);
+    rt.set_symbol_cooldown(&Symbol::new("BTCUSDT"), ExitMechanism::PredictiveExit, CapitalTier::Nano);
+
+    let (sol_rem, _) = rt
+        .symbol_cooldown_remaining(&Symbol::new("SOLUSDT"), Utc::now())
+        .expect("SOLUSDT must be in 30m post-SL cooldown");
+    assert!(sol_rem > 25 * 60 && sol_rem <= 30 * 60);
+
+    let (btc_rem, _) = rt
+        .symbol_cooldown_remaining(&Symbol::new("BTCUSDT"), Utc::now())
+        .expect("BTCUSDT must be in 5m post-TP cooldown");
+    assert!(btc_rem > 3 * 60 && btc_rem <= 5 * 60);
+
+    rt.persist_risk_state();
+    drop(rt);
+
+    // Restart new EngineRuntime against same SQLite DB -> cooldowns restored!
+    let rt2 = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    assert!(
+        rt2.symbol_cooldown_remaining(&Symbol::new("SOLUSDT"), Utc::now()).is_some(),
+        "SOLUSDT post-SL cooldown MUST persist across restarts"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 9. Reconciliation uses exact `userTrades` fill & `FUNDING_FEE` income to distinguish Windfall TP Ceiling from Hard SL!
+#[tokio::test]
+async fn reconciliation_exact_exchange_fill_distinguishes_windfall_tp_vs_hard_sl_and_funding() {
+    let tmp = std::env::temp_dir().join(format!("qengine_recon_fill_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(1_000, 0),
+        &["SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+
+    let entry = Decimal::new(100, 0);
+    let hard_sl = Decimal::new(98, 0);
+    let qty = Decimal::new(5, 0);
+    let tp_plan = domain::TpPlan {
+        tp1_price: Decimal::new(104, 0),
+        tp1_close_pct: Decimal::new(50, 0),
+        tp1_first_passage_prob: 0.5,
+        tp2_price: Decimal::new(107, 0),
+        tp2_close_pct: Decimal::new(50, 0),
+        tp2_first_passage_prob: 0.3,
+        tp3_price: Decimal::new(109, 0),
+        tp3_close_pct: Decimal::ZERO,
+        tp3_first_passage_prob: 0.15,
+        expected_rr: Decimal::new(25, 1),
+    };
+    let pos = PositionLifecycleFsm::open_position(
+        Symbol::new("SOLUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        qty,
+        Decimal::new(3, 0),
+        hard_sl,
+        tp_plan,
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "recon exact fill test".into(),
+            structural_invalidation_price: hard_sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.2,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::new(25, 2), // $0.25 entry fee
+    );
+    let ceiling = pos.windfall_ceiling_price(); // $109
+    store.upsert_position(&pos).unwrap();
+    rt.portfolio.write().unwrap().register_open_position(pos);
+    paper.inject_exchange_position(ExchangePositionSnapshot {
+        symbol: Symbol::new("SOLUSDT"),
+        side: Some(Side::Long),
+        quantity: qty,
+        entry_price: entry,
+        unrealized_pnl: Decimal::ZERO,
+        leverage: Decimal::new(3, 0),
+        liquidation_price: None,
+        timestamp: Utc::now(),
+    });
+
+    // Simulate exchange closing the position at Windfall TP Ceiling ($109) with $0.27 fee and -$0.05 funding
+    paper.set_funding_income(&Symbol::new("SOLUSDT"), Decimal::new(-5, 2));
+    paper.simulate_exchange_close_fill(
+        &Symbol::new("SOLUSDT"),
+        OrderSide::Sell,
+        qty,
+        ceiling,
+        Decimal::new(27, 2),
+    );
+
+    let rep = rt.run_reconciliation().await.unwrap();
+    assert_eq!(rep.closed_trades.len(), 1);
+    let tr = &rep.closed_trades[0];
+    assert_eq!(tr.final_exit_price, ceiling, "Must use exact userTrades fill price");
+    assert_eq!(
+        tr.exit_reason,
+        ExitMechanism::VolatilityExit,
+        "Windfall ceiling fill MUST be classified as VolatilityExit (not HardStopLoss!)"
+    );
+    assert_eq!(tr.tp_source, "exchange_windfall_tp_ceiling");
+    // Binance FUNDING_FEE income (-0.05 paid) converts cleanly to positive cost (+0.05) in TradeRecord
+    assert_eq!(tr.funding, Decimal::new(5, 2));
+    assert!(tr.net_pnl > Decimal::new(40, 0), "Profitable windfall fill net_pnl={}", tr.net_pnl);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 10. External withdrawal while flat adjusts drawdown anchors downward cleanly without fake drawdown.
+#[test]
+fn external_withdrawal_while_flat_avoids_false_drawdown() {
+    let mut book = PortfolioBook::new(Decimal::new(100, 0));
+    book.equity_usdt = Decimal::new(120, 0);
+    book.peak_equity_usdt = Decimal::new(120, 0);
+
+    // User withdraws $50 profit -> balance becomes $70 while flat
+    let delta = book.sync_external_balance_change(Decimal::new(70, 0), true);
+    assert_eq!(delta, Some(Decimal::new(-50, 0)));
+    let snap = book.snapshot(&HashMap::new());
+    assert_eq!(snap.equity_usdt, Decimal::new(70, 0));
+    assert_eq!(
+        snap.daily_drawdown_pct,
+        Decimal::ZERO,
+        "Legitimate withdrawal while flat must NEVER register as trading drawdown"
+    );
+    assert_eq!(snap.total_drawdown_pct, Decimal::ZERO);
+}
+
+/// 11. SQLite risk state persistence + CLI kill_switch_override sync + WAL-safe VACUUM INTO backup.
+#[tokio::test]
+async fn sqlite_risk_state_cli_kill_switch_and_vacuum_backup() {
+    let tmp = std::env::temp_dir().join(format!("qengine_persist_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.initial_equity_usdt = Decimal::new(500, 0);
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(500, 0),
+        &["BTCUSDT".into()],
+    ));
+
+    let rt = EngineRuntime::new(cfg.clone(), paper.clone(), store.clone(), parquet.clone()).unwrap();
+    {
+        let mut book = rt.portfolio.write().unwrap();
+        book.peak_equity_usdt = Decimal::new(620, 0);
+        book.consecutive_losses = 2;
+        book.trades_today = 4;
+    }
+    rt.persist_risk_state();
+
+    // Simulate Operator CLI writing kill_switch_override=true -> live runtime syncs immediately!
+    store
+        .set_system_state(
+            "kill_switch_override",
+            &serde_json::json!({ "active": true, "reason": "CLI emergency drill" }).to_string(),
+        )
+        .unwrap();
+    rt.sync_kill_switch_from_db();
+    assert!(rt.risk.read().unwrap().is_kill_switch_active());
+
+    // Simulate Operator CLI resetting kill switch -> transitions safely to Recovery!
+    store
+        .set_system_state(
+            "kill_switch_override",
+            &serde_json::json!({ "active": false, "reason": "CLI reset" }).to_string(),
+        )
+        .unwrap();
+    rt.sync_kill_switch_from_db();
+    assert!(!rt.risk.read().unwrap().is_kill_switch_active());
+    assert_eq!(rt.risk.read().unwrap().mode(), OperationalMode::Recovery);
+
+    // WAL-safe SQLite backup via VACUUM INTO
+    let backup_path = tmp.join("backup.db");
+    store.backup_to_file(&backup_path).unwrap();
+    assert!(backup_path.exists());
+    let backup_store = SqliteStore::open(&backup_path).unwrap();
+    assert!(backup_store.get_system_state("portfolio_risk_state").unwrap().is_some());
+
+    // Restarting EngineRuntime restores peak_equity, consecutive_losses, and trades_today!
+    drop(rt);
+    let rt2 = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    let snap2 = rt2.portfolio_snapshot();
+    assert_eq!(snap2.peak_equity_usdt, Decimal::new(620, 0));
+    assert_eq!(snap2.consecutive_losses, 2);
+    assert_eq!(snap2.trades_today, 4);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 12. Notification service builds native Discord vs Slack payloads, Telegram detection, and Daily Recap.
+#[test]
+fn notification_discord_vs_slack_payload_and_daily_recap() {
+    let tmp = std::env::temp_dir().join(format!("qengine_notif_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+
+    let svc = NotificationService::new_with_channels(
+        store,
+        "https://discord.com/api/webhooks/123/abc".into(),
+        "123456:TEST_TOKEN".into(),
+        "-100999888".into(),
+        true,
+    );
+    assert!(svc.telegram_configured());
+    assert!(svc.webhook_configured());
+
+    let long_body = "X".repeat(2500);
+    let discord_json =
+        NotificationService::build_webhook_payload("https://discord.com/api/webhooks/123/abc", &long_body);
+    assert!(discord_json.get("content").is_some());
+    assert!(discord_json["content"].as_str().unwrap().len() <= 1950);
+
+    let slack_json =
+        NotificationService::build_webhook_payload("https://hooks.slack.com/services/A/B/C", "hello");
+    assert_eq!(slack_json["text"], "hello");
+
+    let recap = NotificationService::format_daily_recap(
+        Decimal::new(539, 2),
+        "Nano",
+        2,
+        14,
+        64.3,
+        Decimal::new(142, 2),
+        Decimal::new(5, 1),
+        0,
+    );
+    assert!(recap.contains("DAILY RECAP"));
+    assert!(recap.contains("$5.39"));
+    assert!(recap.contains("Nano"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 13. Smart Maker GTX routing expands to Trend/Squeeze in calm books & smart limit TP exit works cleanly.
+#[tokio::test]
+async fn smart_maker_gtx_routing_and_smart_limit_tp_exit() {
+    let r_trend = decide_entry_order_routing("trend_continuation_v1", 4.0, 0.010, false);
+    assert!(
+        r_trend.prefer_maker_limit,
+        "Calm Trend Continuation (4 bps spread, 1.0% ATR) should use Maker GTX (2 bps fee)"
+    );
+    let r_squeeze = decide_entry_order_routing("squeeze_reversal_v1", 5.0, 0.012, false);
+    assert!(r_squeeze.prefer_maker_limit);
+    let r_shock = decide_entry_order_routing("trend_continuation_v1", 4.0, 0.010, true);
+    assert!(!r_shock.prefer_maker_limit, "Shock regime must use Market IOC");
+
+    // Verify Best Bid / Best Ask anchor + Smart Limit TP Exit on Paper adapter
+    let tmp = std::env::temp_dir().join(format!("qengine_gtx_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(1_000, 0),
+        &["SOLUSDT".into()],
+    ));
+    let exec = ExecutionEngine::new(
+        paper.clone(),
+        store,
+        Arc::new(InternalMetrics::default()),
+        1500,
+        true,
+    );
+    let spec = ContractSpec::default_usdt_perp("SOLUSDT");
+
+    let rep = exec
+        .execute_entry_with_hard_sl_book(
+            &Symbol::new("SOLUSDT"),
+            Side::Long,
+            Decimal::new(2, 0),
+            Decimal::new(3, 0),
+            Decimal::new(100, 0),
+            Decimal::new(98, 0),
+            &spec,
+            "gtx-anchor-1",
+            true,
+            Some(Decimal::new(9995, 2)), // Best bid $99.95
+            Some(Decimal::new(10005, 2)),
+        )
+        .await
+        .unwrap();
+    assert!(rep.fill.filled_qty > Decimal::ZERO);
+
+    let tp_fill = exec
+        .execute_smart_limit_tp_exit(
+            &Symbol::new("SOLUSDT"),
+            Side::Long,
+            Decimal::new(1, 0),
+            None,
+            Decimal::new(104, 0),
+            &spec,
+            "smart-tp-1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(tp_fill.filled_qty, Decimal::new(1, 0));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 14. Private User Data Stream JSON parser & dynamic WS subscribe/unsubscribe control channel.
+#[tokio::test]
+async fn binance_user_data_stream_payload_parser_and_dynamic_ws_control() {
+    let order_json = serde_json::json!({
+        "e": "ORDER_TRADE_UPDATE",
+        "o": {
+            "s": "SOLUSDT",
+            "c": "HSL_abc123",
+            "S": "SELL",
+            "o": "STOP_MARKET",
+            "X": "FILLED",
+            "ap": "97.95",
+            "z": "1.5",
+            "rp": "-3.05"
+        }
+    });
+    match exchange_adapter::parse_binance_user_data_payload(&order_json) {
+        Some(exchange_adapter::BinanceUserDataEvent::OrderTradeUpdate {
+            symbol,
+            client_order_id,
+            order_status,
+            realized_profit,
+            ..
+        }) => {
+            assert_eq!(symbol.as_str(), "SOLUSDT");
+            assert_eq!(client_order_id, "HSL_abc123");
+            assert_eq!(order_status, "FILLED");
+            assert_eq!(realized_profit, Decimal::new(-305, 2));
+        }
+        other => panic!("Expected OrderTradeUpdate, got {other:?}"),
+    }
+
+    let acct_json = serde_json::json!({
+        "e": "ACCOUNT_UPDATE",
+        "a": {
+            "m": "DEPOSIT",
+            "B": [{ "a": "USDT", "wb": "25.50", "cw": "25.50" }]
+        }
+    });
+    match exchange_adapter::parse_binance_user_data_payload(&acct_json) {
+        Some(exchange_adapter::BinanceUserDataEvent::AccountUpdate {
+            reason,
+            wallet_balance,
+            ..
+        }) => {
+            assert_eq!(reason, "DEPOSIT");
+            assert_eq!(wallet_balance, Some(Decimal::new(2550, 2)));
+        }
+        other => panic!("Expected AccountUpdate, got {other:?}"),
+    }
+
+    let expired_json = serde_json::json!({ "e": "listenKeyExpired" });
+    assert!(matches!(
+        exchange_adapter::parse_binance_user_data_payload(&expired_json),
+        Some(exchange_adapter::BinanceUserDataEvent::ListenKeyExpired)
+    ));
+
+    // Verify dynamic WS subscribe/unsubscribe channel commands in EngineRuntime
+    let tmp = std::env::temp_dir().join(format!("qengine_dynws_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(100, 0), &["BTCUSDT".into()]));
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    rt.set_ws_control_sender(tx);
+
+    let new_sym = Symbol::new("WIFUSDT");
+    rt.ensure_ws_subscribed(&new_sym);
+    match rx.try_recv().unwrap() {
+        exchange_adapter::WsControlCmd::Subscribe(streams) => {
+            assert!(streams.iter().any(|s| s == "wifusdt@kline_5m"));
+            assert!(streams.iter().any(|s| s == "wifusdt@kline_1h"));
+            assert!(streams.iter().any(|s| s == "wifusdt@markPrice@1s"));
+        }
+        other => panic!("Expected Subscribe, got {other:?}"),
+    }
+    rt.maybe_unsubscribe_ws(&new_sym);
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        exchange_adapter::WsControlCmd::Unsubscribe(_)
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 15. Shadow Virtual Portfolio tracks virtual position & closes cleanly into SQLite `trades` with ZERO exchange orders!
+#[tokio::test]
+async fn shadow_virtual_portfolio_closes_position_into_trades_without_exchange_orders() {
+    let tmp = std::env::temp_dir().join(format!("qengine_shadow_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.mode = domain::ExecutionMode::Shadow;
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(1_000, 0),
+        &["SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    let entry = Decimal::new(100, 0);
+    let hard_sl = Decimal::new(98, 0);
+    let pos = PositionLifecycleFsm::open_position(
+        Symbol::new("SOLUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        Decimal::new(2, 0),
+        Decimal::new(3, 0),
+        hard_sl,
+        domain::TpPlan {
+            tp1_price: Decimal::new(104, 0),
+            tp1_close_pct: Decimal::new(100, 0),
+            tp1_first_passage_prob: 0.5,
+            tp2_price: Decimal::new(106, 0),
+            tp2_close_pct: Decimal::ZERO,
+            tp2_first_passage_prob: 0.3,
+            tp3_price: Decimal::new(108, 0),
+            tp3_close_pct: Decimal::ZERO,
+            tp3_first_passage_prob: 0.15,
+            expected_rr: Decimal::new(20, 1),
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "shadow virtual test".into(),
+            structural_invalidation_price: hard_sl,
+            min_momentum_score: 10.0,
+            min_order_flow_alignment: -0.5,
+            max_hold_secs: 3600,
+            created_at: Utc::now(),
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::new(10, 2),
+    );
+    store.upsert_position(&pos).unwrap();
+    rt.portfolio.write().unwrap().register_open_position(pos);
+
+    // Push live mark price below hard SL ($97.50) so Shadow Guardian triggers virtual Hard SL close!
+    let mut candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 30, -0.001, 0.005, 100.0);
+    if let Some(last) = candles.last_mut() {
+        last.close = Decimal::new(975, 1);
+        last.low = Decimal::new(974, 1);
+    }
+    {
+        let mut md = rt.market_data.write().unwrap();
+        for c in candles {
+            let _ = md.push_candle(c);
+        }
+        md.push_derivatives(DerivativesMetrics {
+            symbol: Symbol::new("SOLUSDT"),
+            mark_price: Decimal::new(975, 1),
+            index_price: Decimal::new(975, 1),
+            last_price: Decimal::new(975, 1),
+            open_interest: Decimal::new(1_000_000, 0),
+            open_interest_delta_pct: 0.0,
+            funding_rate: Decimal::ZERO,
+            next_funding_time: Utc::now() + Duration::hours(4),
+            long_short_ratio: 1.0,
+            basis_bps: 0.0,
+            timestamp: Utc::now(),
+        });
+    }
+
+    rt.run_position_guardian_tick().await.unwrap();
+
+    assert!(
+        rt.portfolio.read().unwrap().open_positions.is_empty(),
+        "Shadow Guardian must close virtual position upon breaching Hard SL"
+    );
+    let trades = store.list_recent_trades(10).unwrap();
+    assert_eq!(trades.len(), 1);
+    assert_eq!(trades[0].attribution["shadow_virtual"], serde_json::json!(true));
+    assert_eq!(
+        rt.metrics.orders_submitted.load(Ordering::Relaxed),
+        0,
+        "Shadow mode MUST place ZERO exchange orders!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 16. Strategy Evolution registers all 4 champions, SQLite persists `research_runs`, & Observatory exposes new read-only telemetry.
+#[tokio::test]
+async fn strategy_evolution_four_champions_research_runs_and_new_observatory_telemetry() {
+    let mgr = strategy_evolution::StrategyEvolutionManager::with_initial_champions();
+    let list = mgr.list_records();
+    assert!(list.len() >= 4, "All 4 active strategies must be initial Champion entries");
+    for id in [
+        "trend_continuation_v1",
+        "mean_reversion_range_v1",
+        "breakout_validated_v1",
+        "squeeze_reversal_v1",
+    ] {
+        assert!(
+            list.iter().any(|c| c.strategy_id == id),
+            "Missing initial champion {id}"
+        );
+    }
+
+    let tmp = std::env::temp_dir().join(format!("qengine_obs_tel_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    store
+        .insert_research_run(&persistence::ResearchRunRecord {
+            run_id: Uuid::new_v4(),
+            symbol: Symbol::new("BTCUSDT"),
+            data_source: "parquet_historical".into(),
+            bars_loaded: 1440,
+            folds: 4,
+            total_oos_trades: 18,
+            oos_expectancy_r: 0.42,
+            deflated_sharpe: 0.03,
+            max_drawdown_pct: 4.1,
+            verdict: "PASS".into(),
+            summary_json: serde_json::json!({ "note": "ok" }),
+            created_at: Utc::now(),
+        })
+        .unwrap();
+
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(100, 0),
+        &["BTCUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+    rt.set_symbol_cooldown(&Symbol::new("BTCUSDT"), ExitMechanism::HardStopLoss, CapitalTier::Micro);
+
+    let snap = rt.observatory_snapshot();
+    assert_eq!(snap.research_runs.len(), 1);
+    assert_eq!(snap.research_runs[0].verdict, "PASS");
+    assert_eq!(snap.active_cooldowns.len(), 1);
+    assert_eq!(snap.active_config.max_leverage_hard_cap, Decimal::new(10, 0));
+    assert_eq!(snap.rate_limit_max_weight, 2400);
+    assert!(!snap.insufficient_capital_floor);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+

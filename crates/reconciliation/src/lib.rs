@@ -103,46 +103,103 @@ impl ReconciliationEngine {
                 None => {
                     // Position already closed on exchange (e.g. Hard SL, Trailing SL, or Windfall TP Ceiling
                     // triggered between guardian ticks or during VPS downtime).
+                    // Query authoritative Binance userTrades & funding income so Windfall TP Ceiling (+4.5R)
+                    // closes are NEVER misrecorded as Hard SL losses!
                     if let Some(mut pos) = book.open_positions.remove(&sym) {
-                        let exit_px = pos.active_sl;
+                        let since_ms = pos.opened_at.timestamp_millis().saturating_sub(5_000);
+                        let exit_side = pos.side.exit_order_side();
+                        let recent_fills = self
+                            .exchange
+                            .fetch_recent_symbol_fills(&sym, since_ms)
+                            .await
+                            .unwrap_or_default();
+                        let exit_fills: Vec<_> = recent_fills
+                            .into_iter()
+                            .filter(|f| f.side == exit_side && f.filled_qty > Decimal::ZERO && f.avg_price > Decimal::ZERO)
+                            .collect();
+
+                        let (exit_px, exact_exit_fee, exit_basis) = if !exit_fills.is_empty() {
+                            let tot_qty: Decimal = exit_fills.iter().map(|f| f.filled_qty).sum();
+                            let tot_notional: Decimal = exit_fills
+                                .iter()
+                                .map(|f| f.filled_qty * f.avg_price)
+                                .sum();
+                            let tot_fee: Decimal = exit_fills.iter().map(|f| f.fee_usdt).sum();
+                            let wavg = if tot_qty > Decimal::ZERO {
+                                (tot_notional / tot_qty).round_dp(8)
+                            } else {
+                                pos.active_sl
+                            };
+                            (wavg, Some(tot_fee), "exchange_user_trades")
+                        } else {
+                            (pos.active_sl, None, "active_sl_snapshot")
+                        };
+
+                        // Sync realized funding paid/earned from exchange (`incomeType=FUNDING_FEE`)
+                        if let Ok(funding_income) = self.exchange.fetch_funding_income(&sym, since_ms).await {
+                            // Binance income is negative when paid, positive when received; `funding_paid` is positive cost
+                            let realized_funding_cost = -funding_income;
+                            if realized_funding_cost != Decimal::ZERO {
+                                pos.funding_paid = realized_funding_cost;
+                            }
+                        }
+
+                        let profitable_exit = match pos.side {
+                            Side::Long => exit_px > pos.entry_price,
+                            Side::Short => exit_px < pos.entry_price,
+                        };
+                        let hit_windfall = match pos.side {
+                            Side::Long => exit_px >= pos.windfall_ceiling_price() * Decimal::new(995, 3),
+                            Side::Short => exit_px <= pos.windfall_ceiling_price() * Decimal::new(1005, 3),
+                        };
+                        let hit_tp1 = match pos.side {
+                            Side::Long => exit_px >= pos.tp_plan.tp1_price * Decimal::new(997, 3),
+                            Side::Short => exit_px <= pos.tp_plan.tp1_price * Decimal::new(1003, 3),
+                        };
                         let tightened_stop = match pos.side {
                             Side::Long => pos.active_sl > pos.hard_sl,
                             Side::Short => pos.active_sl < pos.hard_sl,
                         };
-                        let mechanism = if tightened_stop {
-                            ExitMechanism::AdaptiveTrailing
+                        let (mechanism, tp_source_label) = if hit_windfall {
+                            (ExitMechanism::VolatilityExit, "exchange_windfall_tp_ceiling")
+                        } else if profitable_exit && hit_tp1 {
+                            (ExitMechanism::StaticR, "exchange_limit_tp")
+                        } else if tightened_stop || profitable_exit {
+                            (ExitMechanism::AdaptiveTrailing, "exchange_trailing_sl")
                         } else {
-                            ExitMechanism::HardStopLoss
+                            (ExitMechanism::HardStopLoss, "exchange_hard_sl")
                         };
-                        let est_exit_fee = ((pos.remaining_quantity * exit_px)
-                            * Decimal::new(50, 1)
-                            / Decimal::new(10_000, 0))
-                        .round_dp(6);
+                        let exit_fee = exact_exit_fee.unwrap_or_else(|| {
+                            ((pos.remaining_quantity * exit_px)
+                                * Decimal::new(50, 1)
+                                / Decimal::new(10_000, 0))
+                            .round_dp(6)
+                        });
                         let regime_at_entry = pos.thesis.regime_at_entry;
                         let mut record = PositionLifecycleFsm::finalize_trade(
                             &mut pos,
                             exit_px,
-                            est_exit_fee,
+                            exit_fee,
                             Decimal::ZERO,
                             mechanism,
                             regime_at_entry,
                             serde_json::json!({
                                 "source": "reconciliation",
                                 "exchange_side_close": true,
-                                "exit_price_basis": "active_sl_snapshot"
+                                "exit_price_basis": exit_basis
                             }),
                         );
-                        record.tp_source = "exchange_side_close".into();
+                        record.tp_source = tp_source_label.into();
                         record.partial_summary = format!(
-                            "{} (reconciled exchange-side close)",
-                            record.partial_summary
+                            "{} (reconciled {})",
+                            record.partial_summary, tp_source_label
                         );
                         let _ = self.store.insert_trade(&record);
                         let _ = self.store.upsert_position(&pos);
                         closed_trades.push(record);
                         stale_closed += 1;
                         actions.push(format!(
-                            "Closed stale local position on {sym} (confirmed flat on exchange; recorded reconciled trade)"
+                            "Closed stale local position on {sym} via {tp_source_label} @ {exit_px} (basis={exit_basis})"
                         ));
                     }
                 }

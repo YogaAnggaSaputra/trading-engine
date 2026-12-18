@@ -351,11 +351,12 @@ impl HierarchicalScanner {
                 Side::Long => pred.scenarios.bullish_continuation,
                 Side::Short => pred.scenarios.bearish_reversal,
             };
-            let est_cost_bps = taker_fee_bps * 2.0 + liq.spread_bps + liq.estimated_slippage_bps_10k;
+            let slip_bps = liq.effective_slippage_bps();
+            let est_cost_bps = taker_fee_bps * 2.0 + liq.spread_bps + slip_bps;
             let cost_r = (est_cost_bps / 100.0) * 0.25;
             let expected_net_r = (p_win * item.est_rr) - (1.0 - p_win) - cost_r;
 
-            let liq_quality = (100.0 - liq.spread_bps * 4.0 - liq.estimated_slippage_bps_10k * 2.5)
+            let liq_quality = (100.0 - liq.spread_bps * 4.0 - slip_bps * 2.5)
                 .clamp(0.0, 100.0);
             let corr_penalty = item.max_corr_with_open.abs().clamp(0.0, 1.0) * 0.40;
             let uncertainty_penalty = pred.uncertainty_score * 0.50;

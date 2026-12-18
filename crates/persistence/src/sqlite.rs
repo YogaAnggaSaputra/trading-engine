@@ -102,6 +102,22 @@ pub struct StoredOrder {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ResearchRunRecord {
+    pub run_id: Uuid,
+    pub symbol: Symbol,
+    pub data_source: String,
+    pub bars_loaded: usize,
+    pub folds: usize,
+    pub total_oos_trades: usize,
+    pub oos_expectancy_r: f64,
+    pub deflated_sharpe: f64,
+    pub max_drawdown_pct: f64,
+    pub verdict: String,
+    pub summary_json: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PositionMetaEnvelope {
     thesis: TradeThesis,
@@ -1090,6 +1106,131 @@ impl SqliteStore {
             .unwrap_or(0);
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(a + b)
+    }
+
+    pub fn resolve_prediction_in_db(
+        &self,
+        prediction_id: Uuid,
+        actual_outcome: &str,
+        brier_score: f64,
+        realized_r: Option<f64>,
+    ) -> Result<(), DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        conn.execute(
+            "UPDATE predictions SET resolved_at = ?2, actual_outcome = ?3, brier_score = ?4, realized_r = ?5
+             WHERE prediction_id = ?1",
+            params![
+                prediction_id.to_string(),
+                Utc::now().to_rfc3339(),
+                actual_outcome,
+                brier_score,
+                realized_r,
+            ],
+        )
+        .map_err(|e| DomainError::Persistence(format!("resolve_prediction_in_db: {e}")))?;
+        Ok(())
+    }
+
+    pub fn insert_research_run(&self, r: &ResearchRunRecord) -> Result<(), DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO research_runs (
+                run_id, symbol, data_source, bars_loaded, folds, total_oos_trades,
+                oos_expectancy_r, deflated_sharpe, max_drawdown_pct, verdict, summary_json, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                r.run_id.to_string(),
+                r.symbol.as_str(),
+                r.data_source,
+                r.bars_loaded as i64,
+                r.folds as i64,
+                r.total_oos_trades as i64,
+                r.oos_expectancy_r,
+                r.deflated_sharpe,
+                r.max_drawdown_pct,
+                r.verdict,
+                r.summary_json.to_string(),
+                r.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| DomainError::Persistence(format!("insert_research_run: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_recent_research_runs(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<ResearchRunRecord>, DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT run_id, symbol, data_source, bars_loaded, folds, total_oos_trades,
+                        oos_expectancy_r, deflated_sharpe, max_drawdown_pct, verdict, summary_json, created_at
+                 FROM research_runs ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let id: String = r.get(0)?;
+                let sym: String = r.get(1)?;
+                let summary_raw: String = r.get(10)?;
+                let created: String = r.get(11)?;
+                Ok(ResearchRunRecord {
+                    run_id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+                    symbol: Symbol::new(sym),
+                    data_source: r.get(2)?,
+                    bars_loaded: r.get::<_, i64>(3)?.max(0) as usize,
+                    folds: r.get::<_, i64>(4)?.max(0) as usize,
+                    total_oos_trades: r.get::<_, i64>(5)?.max(0) as usize,
+                    oos_expectancy_r: r.get(6)?,
+                    deflated_sharpe: r.get(7)?,
+                    max_drawdown_pct: r.get(8)?,
+                    verdict: r.get(9)?,
+                    summary_json: serde_json::from_str(&summary_raw)
+                        .unwrap_or(serde_json::Value::Null),
+                    created_at: DateTime::parse_from_rfc3339(&created)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| DomainError::Persistence(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    /// Creates a consistent, online WAL-safe backup of the SQLite database using `VACUUM INTO`.
+    pub fn backup_to_file(&self, dest: impl AsRef<Path>) -> Result<(), DomainError> {
+        let dest_path = dest.as_ref();
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| DomainError::Persistence(format!("create backup dir: {e}")))?;
+            }
+        }
+        if dest_path.exists() {
+            std::fs::remove_file(dest_path)
+                .map_err(|e| DomainError::Persistence(format!("remove old backup: {e}")))?;
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let dest_str = dest_path.to_string_lossy().replace('\'', "''");
+        conn.execute(&format!("VACUUM INTO '{dest_str}'"), [])
+            .map_err(|e| DomainError::Persistence(format!("backup VACUUM INTO failed: {e}")))?;
+        Ok(())
     }
 }
 

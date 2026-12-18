@@ -50,6 +50,43 @@ pub fn evaluate_entry_decision(
     funding_cost_bps: f64,
     taker_fee_bps: f64,
 ) -> DecisionOutput {
+    evaluate_entry_decision_full(
+        symbol,
+        mode,
+        limits,
+        signal,
+        timing,
+        prediction,
+        liquidity,
+        learning,
+        estimated_rr,
+        funding_cost_bps,
+        taker_fee_bps,
+        None,
+        None,
+    )
+}
+
+/// Full entry eligibility gate adding:
+/// - Account-notional-aware slippage (`liquidity.effective_slippage_bps()`)
+/// - Fee-to-Risk Ratio Guard (`FEE_DRAG_TOO_HIGH`: prevents tight SLs where fees eat >18% of 1R)
+/// - Pre-Funding Window Guard (`PRE_FUNDING_COST_WAIT`: defers entries <= 15m before expensive funding payout)
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_entry_decision_full(
+    symbol: &Symbol,
+    mode: OperationalMode,
+    limits: &RiskHardLimits,
+    signal: Option<&StrategySignal>,
+    timing: Option<&EntryTimingAssessment>,
+    prediction: &MultiScenarioPrediction,
+    liquidity: &LiquidityAnalysis,
+    learning: &AdaptiveLearningEngine,
+    estimated_rr: Decimal,
+    funding_cost_bps: f64,
+    taker_fee_bps: f64,
+    sl_dist_bps: Option<f64>,
+    secs_to_next_funding: Option<i64>,
+) -> DecisionOutput {
     let now = Utc::now();
     let make_wait = |code: &str, explanation: String, attr: serde_json::Value| DecisionOutput {
         decision_id: Uuid::new_v4(),
@@ -115,17 +152,60 @@ pub fn evaluate_entry_decision(
         Some(Side::Short) => (-funding_cost_bps).max(0.0),
         None => funding_cost_bps.abs(),
     };
+    // Pre-Funding Window Guard: avoid entering right before an expensive 8h funding payout (<= 15 min)
+    if let Some(secs_left) = secs_to_next_funding {
+        if (0..=900).contains(&secs_left) && directional_funding_cost_bps >= 5.0 {
+            return make_wait(
+                "PRE_FUNDING_COST_WAIT",
+                format!(
+                    "Adverse funding ({:.1} bps) settles in {}s (<= 15m); waiting until post-funding window",
+                    directional_funding_cost_bps, secs_left
+                ),
+                serde_json::json!({
+                    "secs_to_next_funding": secs_left,
+                    "directional_funding_cost_bps": directional_funding_cost_bps
+                }),
+            );
+        }
+    }
+    let eff_slippage_bps = liquidity.effective_slippage_bps();
     let total_roundtrip_cost_bps =
-        taker_fee_bps * 2.0 + liquidity.spread_bps + liquidity.estimated_slippage_bps_10k + directional_funding_cost_bps;
+        taker_fee_bps * 2.0 + liquidity.spread_bps + eff_slippage_bps + directional_funding_cost_bps;
     if total_roundtrip_cost_bps > 35.0 {
         return make_wait(
             "HIDDEN_COST_TOO_HIGH",
             format!(
-                "Estimated all-in cost {:.1} bps (fees+spread+slippage+directional funding {:.1}bps) erodes edge",
-                total_roundtrip_cost_bps, directional_funding_cost_bps
+                "Estimated all-in cost {:.1} bps (fees+spread+slippage {:.1}bps+directional funding {:.1}bps) erodes edge",
+                total_roundtrip_cost_bps, eff_slippage_bps, directional_funding_cost_bps
             ),
-            serde_json::json!({ "total_cost_bps": total_roundtrip_cost_bps, "directional_funding_cost_bps": directional_funding_cost_bps }),
+            serde_json::json!({
+                "total_cost_bps": total_roundtrip_cost_bps,
+                "effective_slippage_bps": eff_slippage_bps,
+                "directional_funding_cost_bps": directional_funding_cost_bps
+            }),
         );
+    }
+    // Fee-to-Risk Ratio Guard (crucial on Nano/Micro accounts): reject tight SLs where fees/spread consume >18% of 1R!
+    if let Some(sl_bps) = sl_dist_bps {
+        if sl_bps > 0.0 {
+            let cost_to_risk = total_roundtrip_cost_bps / sl_bps;
+            if cost_to_risk > 0.18 {
+                return make_wait(
+                    "FEE_DRAG_TOO_HIGH",
+                    format!(
+                        "Round-trip cost {:.1} bps consumes {:.1}% of 1R (SL {:.1} bps > 18% fee-drag ceiling)",
+                        total_roundtrip_cost_bps,
+                        cost_to_risk * 100.0,
+                        sl_bps
+                    ),
+                    serde_json::json!({
+                        "total_cost_bps": total_roundtrip_cost_bps,
+                        "sl_dist_bps": sl_bps,
+                        "cost_to_risk_pct": cost_to_risk * 100.0
+                    }),
+                );
+            }
+        }
     }
 
     // 4. Signal existence & Adaptive Learning decay gate

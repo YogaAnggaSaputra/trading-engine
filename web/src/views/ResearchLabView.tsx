@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { FlaskConical, Play, Send, Shield } from 'lucide-react';
+import { CalendarClock, FlaskConical, Play, Send, Shield } from 'lucide-react';
 import type {
   BacktestReport,
   ObservatoryEnvelope,
@@ -7,6 +7,7 @@ import type {
   StrategyProposalRecord,
   WalkForwardReport,
 } from '../types/observatory';
+import { InfoTip } from '../components/InfoTip';
 import {
   fmtPrice,
   fmtProfitFactor,
@@ -17,10 +18,12 @@ import {
   toNum,
   withAuthQuery,
 } from '../lib/format';
+import { tr, type Lang } from '../lib/i18n';
 
 interface Props {
   snapshot: ObservatorySnapshot;
   onRefresh: () => Promise<void>;
+  lang: Lang;
 }
 
 interface BacktestResponse {
@@ -35,13 +38,26 @@ interface WalkForwardResponse {
   walk_forward: WalkForwardReport;
 }
 
-const EquityCanvas: React.FC<{ report: BacktestReport }> = ({ report }) => {
-  const ref = useRef<HTMLCanvasElement | null>(null);
+const EquityCanvas: React.FC<{ report: BacktestReport; lang: Lang }> = ({ report, lang }) => {
+  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [width, setWidth] = useState(520);
 
   useEffect(() => {
-    const canvas = ref.current;
+    const el = wrapRef.current;
+    if (!el) return;
+    const ro = new ResizeObserver((entries) => {
+      for (const e of entries) {
+        if (e.contentRect.width > 60) setWidth(Math.floor(e.contentRect.width));
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
     if (!canvas) return;
-    const width = canvas.clientWidth || 600;
     const height = 160;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     canvas.width = width * dpr;
@@ -50,7 +66,7 @@ const EquityCanvas: React.FC<{ report: BacktestReport }> = ({ report }) => {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    ctx.fillStyle = '#0b1420';
+    ctx.fillStyle = '#090c11';
     ctx.fillRect(0, 0, width, height);
 
     const initialEq = toNum(report.final_equity_usdt) - toNum(report.net_pnl_usdt);
@@ -62,22 +78,29 @@ const EquityCanvas: React.FC<{ report: BacktestReport }> = ({ report }) => {
     }
 
     if (points.length < 2) {
-      ctx.fillStyle = '#849bb6';
+      ctx.fillStyle = '#8e9fb5';
       ctx.font = '12px "Public Sans", sans-serif';
-      ctx.fillText('No trades triggered on this sample window — equity remained flat.', 16, 84);
+      ctx.fillText(
+        tr(
+          lang,
+          'Tidak ada trade terpicu pada sampel ini — ekuitas tetap datar.',
+          'No trades triggered on this sample window — equity remained flat.',
+        ),
+        16,
+        84,
+      );
       return;
     }
 
     const minV = Math.min(...points);
     const maxV = Math.max(...points);
     const span = Math.max(maxV - minV, 1);
-    const pad = { top: 14, right: 16, bottom: 20, left: 66 };
+    const pad = { top: 14, right: 16, bottom: 20, left: width < 420 ? 52 : 66 };
     const plotW = width - pad.left - pad.right;
     const plotH = height - pad.top - pad.bottom;
 
-    // Baseline
     const baseY = pad.top + ((maxV - initialEq) / span) * plotH;
-    ctx.strokeStyle = 'rgba(224,236,250,0.14)';
+    ctx.strokeStyle = 'rgba(214,224,238,0.14)';
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
     ctx.moveTo(pad.left, baseY);
@@ -85,9 +108,8 @@ const EquityCanvas: React.FC<{ report: BacktestReport }> = ({ report }) => {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // Curve
     const netPos = cur >= initialEq;
-    ctx.strokeStyle = netPos ? '#2ebe7b' : '#e8544e';
+    ctx.strokeStyle = netPos ? '#2ec486' : '#f0645e';
     ctx.lineWidth = 2;
     ctx.beginPath();
     points.forEach((v, idx) => {
@@ -98,13 +120,17 @@ const EquityCanvas: React.FC<{ report: BacktestReport }> = ({ report }) => {
     });
     ctx.stroke();
 
-    ctx.fillStyle = '#849bb6';
+    ctx.fillStyle = '#8e9fb5';
     ctx.font = '10px "JetBrains Mono", monospace';
     ctx.fillText(fmtUsdt(maxV), 8, pad.top + 8);
     ctx.fillText(fmtUsdt(minV), 8, height - pad.bottom);
-  }, [report]);
+  }, [report, width, lang]);
 
-  return <canvas ref={ref} style={{ width: '100%', height: 160, display: 'block' }} />;
+  return (
+    <div ref={wrapRef} style={{ width: '100%' }}>
+      <canvas ref={canvasRef} style={{ width: '100%', height: 160, display: 'block' }} />
+    </div>
+  );
 };
 
 function sourceTagTone(src: string): 'emerald' | 'cobalt' | 'amber' {
@@ -113,7 +139,7 @@ function sourceTagTone(src: string): 'emerald' | 'cobalt' | 'amber' {
   return 'amber';
 }
 
-export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
+export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh, lang }) => {
   const defaultSym = snapshot.tracked_symbols[0]?.symbol ?? 'BTCUSDT';
   const [btSymbol, setBtSymbol] = useState(defaultSym);
   const [btDays, setBtDays] = useState(14);
@@ -133,6 +159,8 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
   const [propRationale, setPropRationale] = useState('');
   const [propSubmitting, setPropSubmitting] = useState(false);
   const [propFeedback, setPropFeedback] = useState<string | null>(null);
+
+  const researchRuns = snapshot.research_runs ?? [];
 
   const runBacktest = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -205,7 +233,11 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
       }
       const env: ObservatoryEnvelope<StrategyProposalRecord> = await res.json();
       setPropFeedback(
-        `Proposal ${env.data.proposal_id.slice(0, 8)} queued with status ${env.data.status}.`,
+        tr(
+          lang,
+          `Proposal ${env.data.proposal_id.slice(0, 8)} masuk antrean (${env.data.status}).`,
+          `Proposal ${env.data.proposal_id.slice(0, 8)} queued with status ${env.data.status}.`,
+        ),
       );
       setPropRationale('');
       await onRefresh();
@@ -230,11 +262,14 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
       {/* Explicit Safety Boundary Notice */}
       <div className="notice-banner cobalt">
         <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-          <Shield size={15} strokeWidth={1.65} />
+          <Shield size={15} strokeWidth={1.65} style={{ flexShrink: 0 }} />
           <span>
-            <strong>Isolated Research Sandbox:</strong> Backtests, purged walk-forward runs, and
-            PENDING_APPROVAL strategy proposals never touch live orders, kill-switch state, or
-            exchange keys.
+            <strong>{tr(lang, 'Sandbox Riset Terisolasi:', 'Isolated Research Sandbox:')}</strong>{' '}
+            {tr(
+              lang,
+              'Backtest, validasi Walk-Forward (PSR/DSR), dan proposal PENDING_APPROVAL tidak pernah menyentuh order live, kill switch, maupun kunci API.',
+              'Backtests, purged walk-forward runs, and PENDING_APPROVAL strategy proposals never touch live orders, kill-switch state, or exchange keys.',
+            )}
           </span>
         </div>
         <span className="tag cobalt mono">READ-ONLY CORE</span>
@@ -247,7 +282,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
           <div className="section-header">
             <h1 className="section-title">
               <FlaskConical size={15} strokeWidth={1.65} />
-              Historical Backtest Runner
+              {tr(lang, 'Backtest Historis (Parquet)', 'Historical Backtest Runner')}
             </h1>
             {btResult && (
               <span className={`tag ${sourceTagTone(btResult.data_source)} mono`}>
@@ -269,7 +304,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
           >
             <div>
               <label className="kv-label" style={{ display: 'block', marginBottom: 4 }}>
-                Symbol
+                Pair
               </label>
               <select
                 className="select mono"
@@ -285,7 +320,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
             </div>
             <div>
               <label className="kv-label" style={{ display: 'block', marginBottom: 4 }}>
-                Window (Days)
+                {tr(lang, 'Hari', 'Days')}
               </label>
               <input
                 type="number"
@@ -294,28 +329,25 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
                 max={90}
                 value={btDays}
                 onChange={(e) => setBtDays(Number(e.target.value) || 14)}
-                style={{ width: 90 }}
+                style={{ width: 84 }}
               />
             </div>
             <button type="submit" className="btn btn-primary" disabled={btLoading}>
               <Play size={13} />
-              {btLoading ? 'Running…' : 'Run Backtest'}
+              {btLoading
+                ? tr(lang, 'Menjalankan…', 'Running…')
+                : tr(lang, 'Jalankan Backtest', 'Run Backtest')}
             </button>
           </form>
 
-          {btError && (
-            <div className="notice-banner scarlet">{btError}</div>
-          )}
+          {btError && <div className="notice-banner scarlet">{btError}</div>}
 
           {btResult ? (
             <div>
-              <EquityCanvas report={btResult.report} />
+              <EquityCanvas report={btResult.report} lang={lang} />
               <div
-                className="mono"
+                className="grid-auto-4 mono"
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(4, 1fr)',
-                  gap: 10,
                   padding: '12px 16px',
                   fontSize: '0.78rem',
                   borderTop: '1px solid var(--seam-subtle)',
@@ -345,10 +377,10 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
                   </div>
                 </div>
                 <div>
-                  <div className="kv-label">Max DD / Red Flag</div>
+                  <div className="kv-label">Max DD</div>
                   <div className={btResult.report.too_good_red_flag ? 'ink-scarlet' : ''}>
-                    {btResult.report.max_drawdown_pct}%{' '}
-                    {btResult.report.too_good_red_flag ? '· RED FLAG' : ''}
+                    {btResult.report.max_drawdown_pct}%
+                    {btResult.report.too_good_red_flag ? ' · RED FLAG' : ''}
                   </div>
                 </div>
               </div>
@@ -385,9 +417,12 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
             </div>
           ) : (
             <div className="empty-state">
-              <strong>Parquet-first historical backtesting</strong>
-              Loads persisted Zstd Parquet 5m candles first, falls back to live ring buffer, and
-              explicitly labels `synthetic_fallback` if local history has not yet accumulated.
+              <strong>{tr(lang, 'Backtesting Historis Parquet-First', 'Parquet-first historical backtesting')}</strong>
+              {tr(
+                lang,
+                'Membaca candle 5m Zstd Parquet terlebih dahulu, lanjut live ring buffer, dan melabeli synthetic_fallback bila riwayat lokal belum terkumpul.',
+                'Loads persisted Zstd Parquet 5m candles first, falls back to live ring buffer, and explicitly labels synthetic_fallback if local history has not yet accumulated.',
+              )}
             </div>
           )}
         </section>
@@ -395,7 +430,10 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
         {/* Purged Walk-Forward Validator */}
         <section className="pane">
           <div className="section-header">
-            <h2 className="section-title">Purged Walk-Forward Validator (PSR / DSR)</h2>
+            <h2 className="section-title">
+              {tr(lang, 'Validasi Purged Walk-Forward (PSR / DSR)', 'Purged Walk-Forward Validator (PSR / DSR)')}
+              <InfoTip tipKey="dsr" lang={lang} />
+            </h2>
             {wfResult && (
               <span className={`tag ${wfResult.walk_forward.passed_gate ? 'emerald' : 'amber'} mono`}>
                 {wfResult.walk_forward.passed_gate ? 'GATE PASSED' : 'GATE REJECTED'} ·{' '}
@@ -417,7 +455,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
           >
             <div>
               <label className="kv-label" style={{ display: 'block', marginBottom: 4 }}>
-                Symbol
+                Pair
               </label>
               <select
                 className="select mono"
@@ -433,7 +471,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
             </div>
             <div>
               <label className="kv-label" style={{ display: 'block', marginBottom: 4 }}>
-                Days
+                {tr(lang, 'Hari', 'Days')}
               </label>
               <input
                 type="number"
@@ -442,7 +480,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
                 max={90}
                 value={wfDays}
                 onChange={(e) => setWfDays(Number(e.target.value) || 21)}
-                style={{ width: 80 }}
+                style={{ width: 76 }}
               />
             </div>
             <div>
@@ -456,12 +494,14 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
                 max={6}
                 value={wfFolds}
                 onChange={(e) => setWfFolds(Number(e.target.value) || 4)}
-                style={{ width: 70 }}
+                style={{ width: 68 }}
               />
             </div>
             <button type="submit" className="btn btn-primary" disabled={wfLoading}>
               <Play size={13} />
-              {wfLoading ? 'Validating…' : 'Run Walk-Forward'}
+              {wfLoading
+                ? tr(lang, 'Memvalidasi…', 'Validating…')
+                : tr(lang, 'Uji Walk-Forward', 'Run Walk-Forward')}
             </button>
           </form>
 
@@ -470,11 +510,8 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
           {wfResult ? (
             <div>
               <div
-                className="mono"
+                className="grid-auto-4 mono"
                 style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(4, 1fr)',
-                  gap: 10,
                   padding: '12px 16px',
                   fontSize: '0.78rem',
                   borderBottom: '1px solid var(--seam-subtle)',
@@ -503,7 +540,14 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
                   </div>
                 </div>
               </div>
-              <div style={{ padding: '10px 16px', fontSize: '0.78rem', color: '#b4c6dc', borderBottom: '1px solid var(--seam-subtle)' }}>
+              <div
+                style={{
+                  padding: '10px 16px',
+                  fontSize: '0.78rem',
+                  color: 'var(--ink-secondary)',
+                  borderBottom: '1px solid var(--seam-subtle)',
+                }}
+              >
                 {wfResult.walk_forward.summary} (Embargo ≥ {wfResult.walk_forward.embargo_bars_per_fold} bars/fold)
               </div>
               <div className="table-wrap">
@@ -535,26 +579,99 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
             </div>
           ) : (
             <div className="empty-state">
-              <strong>Anti-overfitting Purged Walk-Forward Gate</strong>
-              Enforces ≥ 12 embargo bars between train/test folds and computes Probabilistic Sharpe
-              (PSR), Deflated Sharpe (DSR), and 95% Bootstrap confidence intervals.
+              <strong>{tr(lang, 'Gerbang Anti-Overfitting Walk-Forward', 'Anti-overfitting Purged Walk-Forward Gate')}</strong>
+              {tr(
+                lang,
+                'Mewajibkan jeda embargo ≥ 12 bar antar train/test dan menghitung PSR, DSR, serta interval kepercayaan Bootstrap 95%.',
+                'Enforces ≥ 12 embargo bars between train/test folds and computes Probabilistic Sharpe (PSR), Deflated Sharpe (DSR), and 95% Bootstrap confidence intervals.',
+              )}
             </div>
           )}
         </section>
       </div>
 
+      {/* Scheduled Daily Research Worker History (SQLite) */}
+      <section className="section-band">
+        <div className="section-header">
+          <h2 className="section-title">
+            <CalendarClock size={15} strokeWidth={1.65} />
+            {tr(lang, 'Riwayat Riset Harian Otomatis (research-worker)', 'Scheduled Daily Research Runs (SQLite)')}
+          </h2>
+          <span className="mono ink-muted" style={{ fontSize: '0.74rem' }}>
+            {researchRuns.length} {tr(lang, 'laporan tersimpan', 'persisted runs')}
+          </span>
+        </div>
+        {researchRuns.length === 0 ? (
+          <div className="empty-state">
+            <strong>{tr(lang, 'Belum ada hasil riset harian tersimpan', 'No scheduled research runs recorded yet')}</strong>
+            {tr(
+              lang,
+              'Saat systemd timer research-worker berjalan (tiap 02:30 UTC), hasil walk-forward lintas simbol disimpan ke tabel SQLite research_runs dan tampil di sini.',
+              'When the daily research-worker timer runs (02:30 UTC), walk-forward audit results are persisted to SQLite research_runs and displayed here.',
+            )}
+          </div>
+        ) : (
+          <div className="table-wrap" style={{ maxHeight: 240, overflowY: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>{tr(lang, 'Waktu', 'Time')}</th>
+                  <th>Pair</th>
+                  <th>{tr(lang, 'Sumber Data', 'Source')}</th>
+                  <th className="text-right">Bars</th>
+                  <th className="text-right">OOS N</th>
+                  <th className="text-right">OOS Exp R</th>
+                  <th className="text-right">DSR p</th>
+                  <th className="text-right">Max DD</th>
+                  <th>Verdict</th>
+                </tr>
+              </thead>
+              <tbody>
+                {researchRuns.map((r) => (
+                  <tr key={r.run_id}>
+                    <td className="mono ink-muted">{fmtTime(r.created_at)}</td>
+                    <td className="mono" style={{ fontWeight: 600 }}>{r.symbol}</td>
+                    <td>
+                      <span className={`tag ${sourceTagTone(r.data_source)} mono`}>
+                        {r.data_source}
+                      </span>
+                    </td>
+                    <td className="mono text-right">{r.bars_loaded}</td>
+                    <td className="mono text-right">{r.total_oos_trades}</td>
+                    <td className={`mono text-right ${r.oos_expectancy_r >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}>
+                      {fmtSigned(r.oos_expectancy_r, 3, 'R')}
+                    </td>
+                    <td className="mono text-right">{r.deflated_sharpe.toFixed(3)}</td>
+                    <td className="mono text-right">{r.max_drawdown_pct.toFixed(2)}%</td>
+                    <td>
+                      <span className={`tag mono ${r.verdict === 'PASS' ? 'emerald' : 'amber'}`}>
+                        {r.verdict}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {/* Bottom Split: Strategy Evolution Registry + PENDING_APPROVAL Proposal Form */}
       <div className="split-2">
         <section className="pane">
           <div className="section-header">
-            <h2 className="section-title">Strategy Evolution Registry</h2>
+            <h2 className="section-title">
+              {tr(lang, 'Registri Evolusi Strategi', 'Strategy Evolution Registry')}
+            </h2>
             <span className="mono ink-muted" style={{ fontSize: '0.74rem' }}>
-              {snapshot.strategy_candidates.length} candidates
+              {snapshot.strategy_candidates.length} {tr(lang, 'kandidat', 'candidates')}
             </span>
           </div>
           <div className="table-wrap pane-scroll" style={{ maxHeight: 340 }}>
             {snapshot.strategy_candidates.length === 0 ? (
-              <div className="empty-state">No strategies registered in evolution store yet.</div>
+              <div className="empty-state">
+                {tr(lang, 'Belum ada strategi terdaftar.', 'No strategies registered in evolution store yet.')}
+              </div>
             ) : (
               <table className="data-table">
                 <thead>
@@ -604,9 +721,11 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
 
         <section className="pane">
           <div className="section-header">
-            <h2 className="section-title">Submit Strategy Proposal (PENDING_APPROVAL)</h2>
+            <h2 className="section-title">
+              {tr(lang, 'Ajukan Proposal Strategi (PENDING_APPROVAL)', 'Submit Strategy Proposal (PENDING_APPROVAL)')}
+            </h2>
             <span className="mono ink-muted" style={{ fontSize: '0.74rem' }}>
-              {snapshot.strategy_proposals.length} queued
+              {snapshot.strategy_proposals.length} {tr(lang, 'antrean', 'queued')}
             </span>
           </div>
           <form
@@ -619,7 +738,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
               borderBottom: '1px solid var(--seam-subtle)',
             }}
           >
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 110px', gap: 10 }}>
+            <div className="form-grid-2">
               <div>
                 <label className="kv-label" style={{ display: 'block', marginBottom: 4 }}>
                   Strategy ID
@@ -650,25 +769,35 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
             </div>
             <div>
               <label className="kv-label" style={{ display: 'block', marginBottom: 4 }}>
-                Evidence &amp; Rationale
+                {tr(lang, 'Bukti & Alasan', 'Evidence & Rationale')}
               </label>
               <textarea
                 className="textarea"
                 rows={2}
                 style={{ width: '100%', resize: 'vertical' }}
-                placeholder="Summarize OOS PSR/DSR improvement and regime motivation…"
+                placeholder={tr(
+                  lang,
+                  'Ringkas peningkatan OOS PSR/DSR dan alasan rezim…',
+                  'Summarize OOS PSR/DSR improvement and regime motivation…',
+                )}
                 value={propRationale}
                 onChange={(e) => setPropRationale(e.target.value)}
                 required
               />
             </div>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-              <span style={{ fontSize: '0.74rem', color: '#849bb6' }}>
-                Proposals never auto-activate; operator approval is required via CLI/config.
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: '0.74rem', color: 'var(--ink-muted)' }}>
+                {tr(
+                  lang,
+                  'Proposal tidak pernah aktif otomatis; persetujuan operator tetap via CLI/config.',
+                  'Proposals never auto-activate; operator approval is required via CLI/config.',
+                )}
               </span>
               <button type="submit" className="btn btn-primary" disabled={propSubmitting}>
                 <Send size={13} />
-                {propSubmitting ? 'Submitting…' : 'Queue Proposal'}
+                {propSubmitting
+                  ? tr(lang, 'Mengirim…', 'Submitting…')
+                  : tr(lang, 'Antrekan Proposal', 'Queue Proposal')}
               </button>
             </div>
             {propFeedback && (
@@ -683,7 +812,7 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh }) => {
               <table className="data-table">
                 <thead>
                   <tr>
-                    <th>Time</th>
+                    <th>{tr(lang, 'Waktu', 'Time')}</th>
                     <th>Strategy</th>
                     <th>Requested By</th>
                     <th>Status</th>

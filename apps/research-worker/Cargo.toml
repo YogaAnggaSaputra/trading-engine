@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 backtesting.workspace = true
+chrono.workspace = true
 clap.workspace = true
 domain.workspace = true
 persistence.workspace = true
@@ -17,4 +18,5 @@ rayon.workspace = true
 serde_json.workspace = true
 simulation.workspace = true
 strategy-evolution.workspace = true
+uuid.workspace = true
 validation.workspace = true

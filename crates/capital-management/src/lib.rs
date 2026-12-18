@@ -395,10 +395,12 @@ pub fn compute_position_sizing_with_kelly(
 
     let capped_qty = raw_qty.min(max_notional / entry_price);
     let mut rounded_qty = spec.round_quantity(capped_qty);
-    // Min-notional floor (operator decision 2026-12-18): when risk-based
-    // sizing lands just below the contract minimum, bump quantity up to the
-    // minimum provided the resulting actual risk stays <= 1% of equity and
-    // the minimum fits the tier notional ceiling. Otherwise reject as before.
+    // Min-notional floor (tier-aware Nano-to-Institutional): when risk-based
+    // sizing lands below the contract minimum (e.g. $5 on a $5.39 Nano account
+    // after Kelly/vol scaling), bump quantity up to the contract minimum provided
+    // the resulting actual risk stays within the tier's streak-adjusted cap (and
+    // at least 1% when operator hard cap is <= 1% per 2026-12-18 decision) AND
+    // fits within the tier's allocatable notional ceiling.
     let mut bumped_to_min_notional = false;
     if rounded_qty * entry_price < spec.min_notional
         && spec.min_notional <= max_notional
@@ -411,7 +413,10 @@ pub fn compute_position_sizing_with_kelly(
         let bumped_notional = bumped_qty * entry_price;
         let bumped_risk_pct =
             (bumped_qty * effective_sl_dist / equity_usdt) * Decimal::new(100, 0);
-        if bumped_notional <= max_notional && bumped_risk_pct <= Decimal::ONE {
+        let tier_bump_cap = (profile.effective_max_risk_per_trade_pct * streak_mult)
+            .min(limits.max_risk_per_trade_pct)
+            .max(Decimal::ONE);
+        if bumped_notional <= max_notional && bumped_risk_pct <= tier_bump_cap {
             rounded_qty = bumped_qty;
             bumped_to_min_notional = true;
         }

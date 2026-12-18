@@ -33,10 +33,26 @@ pub struct LiquidityAnalysis {
     pub estimated_buy_slippage_bps_10k: f64,
     #[serde(default)]
     pub estimated_sell_slippage_bps_10k: f64,
+    /// Account-notional-aware slippage estimate (e.g. $50 for Nano vs $10k for Institutional).
+    #[serde(default)]
+    pub target_notional_usdt: f64,
+    #[serde(default)]
+    pub estimated_slippage_bps_target: f64,
     pub volume_profile: VolumeProfileSummary,
     pub estimated_liquidation_zones: Vec<EstimatedLiquidationZone>,
     pub liquidity_sweep_detected: bool,
     pub liquidity_trap_warning: bool,
+}
+
+impl LiquidityAnalysis {
+    /// Returns account-notional-aware slippage when populated, falling back to `$10k` slippage.
+    pub fn effective_slippage_bps(&self) -> f64 {
+        if self.target_notional_usdt > 0.0 {
+            self.estimated_slippage_bps_target
+        } else {
+            self.estimated_slippage_bps_10k
+        }
+    }
 }
 
 pub fn analyze_liquidity(
@@ -44,13 +60,25 @@ pub fn analyze_liquidity(
     book: Option<&OrderBookSnapshot>,
     max_normal_spread_bps: f64,
 ) -> LiquidityAnalysis {
+    analyze_liquidity_for_notional(candles, book, max_normal_spread_bps, 10_000.0)
+}
+
+/// Liquidity analysis parameterized by the account's actual order notional (clamped to [$50, $10,000])
+/// so Nano/Micro accounts ($15-$50 orders) are NOT unfairly rejected for $10k institutional book impact.
+pub fn analyze_liquidity_for_notional(
+    candles: &[Candle],
+    book: Option<&OrderBookSnapshot>,
+    max_normal_spread_bps: f64,
+    target_notional_usdt: f64,
+) -> LiquidityAnalysis {
+    let eff_notional = target_notional_usdt.clamp(50.0, 10_000.0);
     let vp = compute_volume_profile(candles);
     let last_px = candles
         .last()
         .map(|c| c.close)
         .unwrap_or(Decimal::new(100, 0));
 
-    let (spread_bps, bid_usdt, ask_usdt, buy_slip_10k, sell_slip_10k) = if let Some(b) = book {
+    let (spread_bps, bid_usdt, ask_usdt, buy_slip_10k, sell_slip_10k, target_slip) = if let Some(b) = book {
         let sp = b
             .spread_bps()
             .and_then(|d| d.to_f64())
@@ -69,9 +97,11 @@ pub fn analyze_liquidity(
             .sum();
         let buy_slip = estimate_slippage_bps(b, OrderSide::Buy, 10_000.0);
         let sell_slip = estimate_slippage_bps(b, OrderSide::Sell, 10_000.0);
-        (sp, bd, ad, buy_slip, sell_slip)
+        let t_buy = estimate_slippage_bps(b, OrderSide::Buy, eff_notional);
+        let t_sell = estimate_slippage_bps(b, OrderSide::Sell, eff_notional);
+        (sp, bd, ad, buy_slip, sell_slip, t_buy.max(t_sell))
     } else {
-        (5.0, 250_000.0, 250_000.0, 3.0, 3.0)
+        (5.0, 250_000.0, 250_000.0, 3.0, 3.0, 2.0)
     };
     let slip_10k = buy_slip_10k.max(sell_slip_10k);
 
@@ -99,7 +129,10 @@ pub fn analyze_liquidity(
         false
     };
 
-    let liquidity_trap_warning = spread_widened || (bid_usdt.min(ask_usdt) < 25_000.0);
+    // For small accounts ($50-$250 target notional), require at least $10k top-10 depth on each side;
+    // for larger accounts, enforce the institutional $25k minimum depth floor.
+    let min_side_depth = if eff_notional <= 250.0 { 10_000.0 } else { 25_000.0 };
+    let liquidity_trap_warning = spread_widened || (bid_usdt.min(ask_usdt) < min_side_depth);
 
     // Estimated Liquidation Heatmap Zones (explicitly tagged as estimates per PRD Doc 01 Sec 8!)
     let mut zones = Vec::new();
@@ -135,6 +168,8 @@ pub fn analyze_liquidity(
         estimated_slippage_bps_10k: slip_10k,
         estimated_buy_slippage_bps_10k: buy_slip_10k,
         estimated_sell_slippage_bps_10k: sell_slip_10k,
+        target_notional_usdt: eff_notional,
+        estimated_slippage_bps_target: target_slip,
         volume_profile: vp,
         estimated_liquidation_zones: zones,
         liquidity_sweep_detected,

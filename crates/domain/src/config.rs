@@ -145,6 +145,10 @@ pub struct NotificationSection {
     pub enabled: bool,
     pub webhook_url: String,
     pub store_in_db: bool,
+    #[serde(default)]
+    pub telegram_bot_token: String,
+    #[serde(default)]
+    pub telegram_chat_id: String,
 }
 
 impl EngineConfig {
@@ -281,6 +285,8 @@ impl EngineConfig {
                 enabled: true,
                 webhook_url: String::new(),
                 store_in_db: true,
+                telegram_bot_token: String::new(),
+                telegram_chat_id: String::new(),
             },
         }
     }

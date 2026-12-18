@@ -1,11 +1,13 @@
-import React, { useEffect, useState } from 'react';
-import { Activity, BookOpen, RefreshCw } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Activity, BookOpen, Flame, RefreshCw, Search } from 'lucide-react';
 import { CandlestickChart } from '../components/CandlestickChart';
+import { InfoTip } from '../components/InfoTip';
 import type {
   ObservatoryEnvelope,
   ObservatorySnapshot,
   SymbolChartPayload,
 } from '../types/observatory';
+import type { DensityMode } from '../hooks/useUiPrefs';
 import {
   fmtCompactUsdt,
   fmtPct,
@@ -16,23 +18,59 @@ import {
   toNum,
   withAuthQuery,
 } from '../lib/format';
+import { tr, type Lang } from '../lib/i18n';
 
 interface Props {
   snapshot: ObservatorySnapshot;
   selectedSymbol: string;
   onSelectSymbol: (symbol: string) => void;
+  lang: Lang;
+  density: DensityMode;
 }
 
 export const MarketChartView: React.FC<Props> = ({
   snapshot,
   selectedSymbol,
   onSelectSymbol,
+  lang,
+  density,
 }) => {
   const [payload, setPayload] = useState<SymbolChartPayload | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [symbolQuery, setSymbolQuery] = useState('');
 
   const symbols = snapshot.tracked_symbols;
+
+  const filteredSymbols = useMemo(() => {
+    const q = symbolQuery.trim().toLowerCase();
+    const list = q
+      ? symbols.filter((s) => s.symbol.toLowerCase().includes(q))
+      : symbols;
+    return [...list].sort((a, b) => {
+      if (a.has_open_position !== b.has_open_position) return a.has_open_position ? -1 : 1;
+      if (a.in_pullback_watchlist !== b.in_pullback_watchlist) return a.in_pullback_watchlist ? -1 : 1;
+      return b.confidence - a.confidence;
+    });
+  }, [symbols, symbolQuery]);
+
+  const radarPairs = useMemo(() => {
+    return [...symbols]
+      .filter(
+        (s) =>
+          Math.abs(s.funding_rate_bps) >= 3.0 ||
+          s.short_squeeze_score >= 45 ||
+          s.long_squeeze_score >= 45,
+      )
+      .sort(
+        (a, b) =>
+          Math.max(b.short_squeeze_score, b.long_squeeze_score) +
+          Math.abs(b.funding_rate_bps) * 4 -
+          (Math.max(a.short_squeeze_score, a.long_squeeze_score) +
+            Math.abs(a.funding_rate_bps) * 4),
+      )
+      .slice(0, 6);
+  }, [symbols]);
 
   useEffect(() => {
     if (!selectedSymbol && symbols.length > 0) {
@@ -77,9 +115,31 @@ export const MarketChartView: React.FC<Props> = ({
 
   return (
     <div>
-      {/* Symbol Selector Rail */}
+      {/* Quick Pair Search + Pinned Symbol Selector Rail */}
+      <div className="symbol-toolbar">
+        <div className="symbol-search-wrap">
+          <Search size={14} className="ink-muted" />
+          <input
+            type="search"
+            className="input symbol-search-input"
+            placeholder={tr(lang, 'Cari pair (mis. SOL, ETH, DOGE)…', 'Search pair (e.g. SOL, ETH)…')}
+            value={symbolQuery}
+            onChange={(e) => setSymbolQuery(e.target.value)}
+            aria-label={tr(lang, 'Cari simbol pair', 'Search trading pair')}
+          />
+        </div>
+        <button
+          type="button"
+          className="btn"
+          onClick={() => fetchChart(selectedSymbol, true)}
+          disabled={loading}
+        >
+          <RefreshCw size={13} />
+          {tr(lang, 'Sinkron', 'Sync')}
+        </button>
+      </div>
       <div className="symbol-strip" role="tablist" aria-label="Tracked Symbols">
-        {symbols.map((s) => (
+        {filteredSymbols.map((s) => (
           <button
             key={s.symbol}
             type="button"
@@ -89,19 +149,15 @@ export const MarketChartView: React.FC<Props> = ({
             <span style={{ fontWeight: 600 }}>{s.symbol}</span>
             <span>{fmtPrice(s.last_price)}</span>
             {s.has_open_position && <span className="tag emerald">POS</span>}
+            {s.in_pullback_watchlist && <span className="tag amber">WL</span>}
             {s.quarantined && <span className="tag scarlet">Q</span>}
           </button>
         ))}
-        <button
-          type="button"
-          className="btn"
-          style={{ marginLeft: 'auto' }}
-          onClick={() => fetchChart(selectedSymbol, true)}
-          disabled={loading}
-        >
-          <RefreshCw size={13} />
-          Sync
-        </button>
+        {filteredSymbols.length === 0 && (
+          <span className="ink-muted" style={{ fontSize: '0.78rem' }}>
+            {tr(lang, 'Tidak ada pair cocok dengan pencarian.', 'No pairs match this search.')}
+          </span>
+        )}
       </div>
 
       {error && (
@@ -123,7 +179,7 @@ export const MarketChartView: React.FC<Props> = ({
           <div className="split-chart section-band">
             {/* Left: Interactive Canvas OHLCV Chart + Order Book */}
             <div className="pane">
-              <CandlestickChart payload={payload} />
+              <CandlestickChart payload={payload} lang={lang} />
 
               {/* Bottom L2 Order Book + Recent Ticks & Liquidations */}
               <div className="split-2-equal" style={{ borderTop: '1px solid var(--seam)' }}>
@@ -325,38 +381,30 @@ export const MarketChartView: React.FC<Props> = ({
                   {/* 3. Student-t Monte Carlo Quantiles */}
                   <div style={{ borderTop: '1px solid var(--seam-subtle)', paddingTop: 12 }}>
                     <div className="kv-label" style={{ marginBottom: 6 }}>
-                      Student-t Price Quantiles (ν = {a.features.student_t_df.toFixed(1)})
+                      {tr(lang, 'Rentang Proyeksi Harga', 'Student-t Price Quantiles')} (ν = {a.features.student_t_df.toFixed(1)})
                     </div>
-                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 8 }}>
+                    <div className="grid-auto-3">
                       <div>
-                        <div className="kv-sub">q10 Downside</div>
+                        <div className="kv-sub">q10 {tr(lang, 'Bawah', 'Down')}</div>
                         <div className="mono ink-scarlet">{fmtPrice(a.prediction.price_q10)}</div>
                       </div>
                       <div>
-                        <div className="kv-sub">q50 Median</div>
+                        <div className="kv-sub">q50 {tr(lang, 'Tengah', 'Median')}</div>
                         <div className="mono">{fmtPrice(a.prediction.price_q50)}</div>
                       </div>
                       <div>
-                        <div className="kv-sub">q90 Upside</div>
+                        <div className="kv-sub">q90 {tr(lang, 'Atas', 'Up')}</div>
                         <div className="mono ink-emerald">{fmtPrice(a.prediction.price_q90)}</div>
                       </div>
                     </div>
                   </div>
 
-                  {/* 4. Shared Quantitative Features Grid */}
-                  <div style={{ borderTop: '1px solid var(--seam-subtle)', paddingTop: 12 }}>
-                    <div className="kv-label" style={{ marginBottom: 8 }}>
-                      Shared Quantitative Features
-                    </div>
-                    <div
-                      className="mono"
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: '1fr 1fr',
-                        gap: '6px 14px',
-                        fontSize: '0.76rem',
-                      }}
-                    >
+                  {/* 4. Shared Quantitative Features Grid (expanded in Pro mode or via details in Simple mode) */}
+                  <details open={density === 'pro'} style={{ borderTop: '1px solid var(--seam-subtle)', paddingTop: 12 }}>
+                    <summary className="kv-label details-summary">
+                      {tr(lang, 'Fitur Kuantitatif & Volatilitas', 'Shared Quantitative Features')}
+                    </summary>
+                    <div className="grid-auto-2 mono" style={{ fontSize: '0.76rem', marginTop: 8 }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span className="ink-muted">Kalman Z</span>
                         <span>{fmtSigned(a.features.z_score_from_kalman, 2, 'σ')}</span>
@@ -390,12 +438,12 @@ export const MarketChartView: React.FC<Props> = ({
                         </span>
                       </div>
                     </div>
-                  </div>
+                  </details>
 
                   {/* 5. Structure & Order Flow */}
                   <div style={{ borderTop: '1px solid var(--seam-subtle)', paddingTop: 12 }}>
                     <div className="kv-label" style={{ marginBottom: 6 }}>
-                      Market Structure &amp; Order Flow
+                      {tr(lang, 'Struktur Pasar & Order Flow', 'Market Structure & Order Flow')}
                     </div>
                     <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 8 }}>
                       <span className="tag cobalt">{humanizeCode(a.structure.bias)}</span>
@@ -407,10 +455,7 @@ export const MarketChartView: React.FC<Props> = ({
                       {a.structure.bear_trap_detected && <span className="tag amber">Bear Trap</span>}
                       {a.order_flow.absorption_detected && <span className="tag cobalt">Absorption</span>}
                     </div>
-                    <div
-                      className="mono"
-                      style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px 14px', fontSize: '0.75rem' }}
-                    >
+                    <div className="grid-auto-2 mono" style={{ fontSize: '0.75rem' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span className="ink-muted">CVD</span>
                         <span>{fmtSigned(a.order_flow.cvd, 1)}</span>
@@ -426,25 +471,29 @@ export const MarketChartView: React.FC<Props> = ({
                         <span>{fmtPrice(a.order_flow.microprice)}</span>
                       </div>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                        <span className="ink-muted">Slip $10k</span>
-                        <span>{a.liquidity.estimated_slippage_bps_10k.toFixed(1)} bps</span>
+                        <span className="ink-muted">
+                          {tr(lang, 'Slip Tier', 'Tier Slip')} / $10k
+                        </span>
+                        <span>
+                          {(a.liquidity.estimated_slippage_bps_target ?? a.liquidity.estimated_slippage_bps_10k).toFixed(1)} / {a.liquidity.estimated_slippage_bps_10k.toFixed(1)} bps
+                        </span>
                       </div>
                     </div>
                   </div>
 
                   {/* 6. Contextual Derivatives & Hawkes Cascade */}
                   <div style={{ borderTop: '1px solid var(--seam-subtle)', paddingTop: 12 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-                      <span className="kv-label">Contextual Derivatives</span>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, gap: 6, flexWrap: 'wrap' }}>
+                      <span className="kv-label">
+                        {tr(lang, 'Derivatif & Funding', 'Contextual Derivatives')}
+                        <InfoTip tipKey="funding" lang={lang} />
+                      </span>
                       <span className="tag cobalt">{humanizeCode(a.derivatives.driver)}</span>
                     </div>
-                    <div style={{ fontSize: '0.76rem', color: '#b4c6dc', marginBottom: 8 }}>
+                    <div style={{ fontSize: '0.76rem', color: 'var(--ink-secondary)', marginBottom: 8 }}>
                       {a.derivatives.explanation}
                     </div>
-                    <div
-                      className="mono"
-                      style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '5px 14px', fontSize: '0.75rem' }}
-                    >
+                    <div className="grid-auto-2 mono" style={{ fontSize: '0.75rem' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                         <span className="ink-muted">OI Delta</span>
                         <span>{fmtPct(a.derivatives.oi_delta_pct, 2, true)}</span>
@@ -481,6 +530,44 @@ export const MarketChartView: React.FC<Props> = ({
               )}
             </aside>
           </div>
+
+          {/* Funding & Squeeze Radar across all tracked symbols */}
+          {radarPairs.length > 0 && (
+            <section className="section-band">
+              <div className="section-header">
+                <h2 className="section-title">
+                  <Flame size={15} strokeWidth={1.7} />
+                  {tr(lang, 'Radar Funding Ekstrem & Potensi Squeeze', 'Extreme Funding & Squeeze Radar')}
+                </h2>
+                <span className="mono ink-muted" style={{ fontSize: '0.74rem' }}>
+                  {radarPairs.length} {tr(lang, 'pair disorot', 'flagged pairs')}
+                </span>
+              </div>
+              <div className="pane-body">
+                <div className="grid-auto-3">
+                  {radarPairs.map((s) => (
+                    <button
+                      key={s.symbol}
+                      type="button"
+                      className={`radar-card ${s.symbol === selectedSymbol ? 'active' : ''}`}
+                      onClick={() => onSelectSymbol(s.symbol)}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <strong className="mono">{s.symbol}</strong>
+                        <span className={`mono ${s.funding_rate_bps >= 0 ? 'ink-amber' : 'ink-emerald'}`} style={{ fontSize: '0.76rem' }}>
+                          {fmtSigned(s.funding_rate_bps, 2, ' bps')}
+                        </span>
+                      </div>
+                      <div className="mono ink-muted" style={{ fontSize: '0.72rem', display: 'flex', justifyContent: 'space-between', marginTop: 6 }}>
+                        <span>Short Sq: {s.short_squeeze_score.toFixed(0)}</span>
+                        <span>Long Sq: {s.long_squeeze_score.toFixed(0)}</span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </section>
+          )}
         </>
       )}
     </div>
