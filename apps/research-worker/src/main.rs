@@ -2,7 +2,7 @@ use anyhow::Context;
 use backtesting::BacktestConfig;
 use clap::Parser;
 use domain::{EngineConfig, MarketRegime, Symbol, Timeframe};
-use persistence::DuckDbAnalyticsRunner;
+use persistence::{DuckDbAnalyticsRunner, ParquetHistoricalStore};
 use simulation::{generate_synthetic_candles, ExecutionCostModel};
 use std::path::PathBuf;
 use strategy_evolution::StrategyEvolutionManager;
@@ -45,8 +45,19 @@ fn main() -> anyhow::Result<()> {
     let analytical_summary = duckdb.query_parquet_summary(&parquet_glob)?;
 
     let sym = Symbol::new(args.symbol);
-    let candles =
-        generate_synthetic_candles(sym.as_str(), Timeframe::M5, 640, 90_000.0, 0.0005, 0.004);
+    let parquet =
+        ParquetHistoricalStore::new(&cfg.storage.parquet_dir, cfg.storage.retention_days)?;
+    let parquet_candles = parquet
+        .read_candles_for_symbol(&sym, Timeframe::M5, 1440)
+        .unwrap_or_default();
+    let (candles, data_source) = if parquet_candles.len() >= 180 {
+        (parquet_candles, "parquet_historical")
+    } else {
+        (
+            generate_synthetic_candles(sym.as_str(), Timeframe::M5, 640, 90_000.0, 0.0005, 0.004),
+            "synthetic_fallback",
+        )
+    };
     let bt_cfg = BacktestConfig {
         symbol: sym.clone(),
         initial_equity_usdt: cfg.engine.initial_equity_usdt,
@@ -79,6 +90,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     let report = serde_json::json!({
+        "candle_data_source": data_source,
+        "bars_loaded": candles.len(),
         "worker_budget": {
             "max_ram_mb": cfg.storage.duckdb_memory_limit_mb,
             "max_threads": cfg.storage.duckdb_threads,

@@ -405,11 +405,13 @@ pub fn compute_position_sizing_with_kelly(
         && spec.lot_size > Decimal::ZERO
     {
         let qty_needed = spec.min_notional / entry_price;
-        let steps = (qty_needed / spec.lot_size).ceil();
-        let bumped_qty = steps * spec.lot_size;
+        let lot = spec.lot_size.normalize();
+        let steps = (qty_needed / lot).ceil();
+        let bumped_qty = (steps * lot).normalize();
+        let bumped_notional = bumped_qty * entry_price;
         let bumped_risk_pct =
             (bumped_qty * effective_sl_dist / equity_usdt) * Decimal::new(100, 0);
-        if bumped_risk_pct <= Decimal::ONE {
+        if bumped_notional <= max_notional && bumped_risk_pct <= Decimal::ONE {
             rounded_qty = bumped_qty;
             bumped_to_min_notional = true;
         }

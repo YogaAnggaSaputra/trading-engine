@@ -143,6 +143,8 @@ dependencies = [
  "chrono",
  "derivatives",
  "domain",
+ "event-bus",
+ "futures-util",
  "liquidity",
  "opportunity",
  "persistence",
@@ -152,12 +154,14 @@ dependencies = [
  "security",
  "serde",
  "serde_json",
+ "simulation",
  "strategy-evolution",
  "tokio",
  "tower-http",
  "tracing",
  "utoipa",
  "uuid",
+ "validation",
 ]
 
 [[package]]

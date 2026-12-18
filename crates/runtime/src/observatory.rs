@@ -1,0 +1,198 @@
+use adaptive_learning::AdaptiveLearningSummary;
+use capital_management::CapitalTier;
+use chrono::{DateTime, Utc};
+use domain::{
+    Candle, ContractSpec, LiquidationEvent, MarketRegime, OperationalMode, OrderBookSnapshot,
+    Position, RiskHardLimits, Side, Symbol, TickTrade, TradeRecord,
+};
+use entry_intelligence::PendingPullbackSetup;
+use opportunity::{BreadthRegime, BroadScanCandidate, MarketBreadthContext, RankedOpportunity};
+use persistence::{
+    DecisionLogRecord, StoredCounterfactual, StoredNotification, StoredOrder,
+    StrategyProposalRecord,
+};
+use portfolio::PortfolioRiskSnapshot;
+use quantitative::HmmRegimeProbs;
+use reconciliation::ReconciliationReport;
+use rust_decimal::Decimal;
+use self_healing::HealingActionRecord;
+use serde::{Deserialize, Serialize};
+use strategy_evolution::StrategyCandidateRecord;
+use utoipa::ToSchema;
+
+use crate::{PerformanceSummary, SymbolFullAnalysis, SystemHealthReport};
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PairwiseCorrEntry {
+    pub symbol_a: Symbol,
+    pub symbol_b: Symbol,
+    pub stress_corr: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct ScannerFunnelSummary {
+    pub total_tickers_fetched: usize,
+    pub excluded_stable_or_fiat: usize,
+    pub excluded_non_trading: usize,
+    pub excluded_unaffordable_notional: usize,
+    pub excluded_low_volume_or_invalid: usize,
+    pub excluded_dead_or_flat: usize,
+    pub excluded_blowoff: usize,
+    pub candidates_selected: usize,
+    pub deep_pool_count: usize,
+    pub skipped_quarantined: usize,
+    pub skipped_tradfi: usize,
+    pub skipped_size_infeasible: usize,
+    pub ranked_opportunities: usize,
+    pub cluster_deduplicated_count: usize,
+    pub breadth: MarketBreadthContext,
+    pub top_candidates: Vec<BroadScanCandidate>,
+    pub ranked: Vec<RankedOpportunity>,
+    pub pairwise_top_correlations: Vec<PairwiseCorrEntry>,
+    pub cov_shrinkage_intensity: Option<f64>,
+    pub cov_assets: Vec<String>,
+    pub cov_matrix: Vec<Vec<f64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CandidatePipelineTrace {
+    pub symbol: Symbol,
+    pub from_pullback_watchlist: bool,
+    /// Exact stage where this symbol terminated or succeeded:
+    /// `freshness` | `analysis` | `strategy` | `timing` | `decision` | `risk` | `shadow` | `execution` | `entered`
+    pub terminal_stage: String,
+    pub passed_freshness: bool,
+    pub freshness_note: Option<String>,
+    pub last_price: Option<f64>,
+    pub regime: Option<MarketRegime>,
+    pub hmm_probs: Option<HmmRegimeProbs>,
+    pub preferred_side: Option<Side>,
+    pub p_bullish: f64,
+    pub p_sideways: f64,
+    pub p_bearish: f64,
+    pub confidence: f64,
+    pub uncertainty: f64,
+    pub matched_strategy: Option<String>,
+    pub strategy_rationale: Option<String>,
+    pub timing_verdict: Option<String>,
+    pub timing_reason: Option<String>,
+    pub decision_action: Option<String>,
+    pub decision_reason_code: Option<String>,
+    pub decision_explanation: Option<String>,
+    pub fused_score: Option<f64>,
+    pub estimated_rr: Option<Decimal>,
+    pub risk_approved: Option<bool>,
+    pub risk_rejection_reason: Option<String>,
+    pub sizing_notional_usdt: Option<Decimal>,
+    pub sizing_leverage: Option<Decimal>,
+    pub sizing_risk_pct: Option<Decimal>,
+    pub sizing_partial_mode: Option<String>,
+    pub routing_mode: Option<String>,
+    pub execution_outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PipelineCycleTrace {
+    pub cycle_id: u64,
+    pub started_at: DateTime<Utc>,
+    pub duration_ms: u64,
+    pub paused_by_resource_guardian: bool,
+    pub operational_mode: OperationalMode,
+    pub capital_tier: CapitalTier,
+    pub equity_usdt: Decimal,
+    pub funnel: ScannerFunnelSummary,
+    pub evaluations: Vec<CandidatePipelineTrace>,
+    pub pullback_watchlist_count: usize,
+    pub entries_executed: usize,
+    pub shadow_signals: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PipelineCycleSummary {
+    pub cycle_id: u64,
+    pub started_at: DateTime<Utc>,
+    pub duration_ms: u64,
+    pub total_tickers: usize,
+    pub candidates_selected: usize,
+    pub deep_pool_count: usize,
+    pub ranked_count: usize,
+    pub evaluated_count: usize,
+    pub entries_executed: usize,
+    pub shadow_signals: usize,
+    pub paused_by_resource_guardian: bool,
+    pub operational_mode: OperationalMode,
+    pub breadth_regime: BreadthRegime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct LiveEventFeedItem {
+    pub seq: u64,
+    pub timestamp: DateTime<Utc>,
+    pub category: String,
+    pub severity: String,
+    pub symbol: Option<Symbol>,
+    pub title: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SymbolStatusSummary {
+    pub symbol: Symbol,
+    pub last_price: Option<Decimal>,
+    pub regime: Option<MarketRegime>,
+    pub preferred_side: Option<Side>,
+    pub confidence: f64,
+    pub uncertainty: f64,
+    pub spread_bps: f64,
+    pub funding_rate_bps: f64,
+    pub short_squeeze_score: f64,
+    pub long_squeeze_score: f64,
+    pub quarantined: bool,
+    pub quarantine_reason: Option<String>,
+    pub has_open_position: bool,
+    pub in_pullback_watchlist: bool,
+    pub last_update_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolChartPayload {
+    pub symbol: Symbol,
+    pub candles_5m: Vec<Candle>,
+    pub candles_1h: Vec<Candle>,
+    pub order_book: Option<OrderBookSnapshot>,
+    pub recent_trades: Vec<TickTrade>,
+    pub recent_liquidations: Vec<LiquidationEvent>,
+    pub analysis: SymbolFullAnalysis,
+    pub active_position: Option<Position>,
+    pub pending_pullback: Option<PendingPullbackSetup>,
+    pub contract_spec: Option<ContractSpec>,
+    pub quarantined: bool,
+    pub quarantine_reason: Option<String>,
+    pub last_update_utc: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ObservatorySnapshot {
+    pub health: SystemHealthReport,
+    pub portfolio: PortfolioRiskSnapshot,
+    pub risk_limits: RiskHardLimits,
+    pub performance: PerformanceSummary,
+    pub learning: AdaptiveLearningSummary,
+    pub strategy_candidates: Vec<StrategyCandidateRecord>,
+    pub strategy_proposals: Vec<StrategyProposalRecord>,
+    pub active_positions: Vec<Position>,
+    pub pullback_watchlist: Vec<PendingPullbackSetup>,
+    pub latest_cycle: Option<PipelineCycleTrace>,
+    pub recent_cycles: Vec<PipelineCycleSummary>,
+    pub recent_decisions: Vec<DecisionLogRecord>,
+    pub recent_trades: Vec<TradeRecord>,
+    pub recent_counterfactuals: Vec<StoredCounterfactual>,
+    pub recent_orders: Vec<StoredOrder>,
+    pub recent_notifications: Vec<StoredNotification>,
+    pub last_reconciliation: Option<ReconciliationReport>,
+    pub recent_healing: Vec<HealingActionRecord>,
+    pub live_feed: Vec<LiveEventFeedItem>,
+    pub tracked_symbols: Vec<SymbolStatusSummary>,
+    pub ws_fast_path_wakeups: u64,
+    pub server_time_utc: DateTime<Utc>,
+}

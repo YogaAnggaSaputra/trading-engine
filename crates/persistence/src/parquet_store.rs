@@ -69,6 +69,23 @@ impl ParquetHistoricalStore {
             .map_err(|e| DomainError::Persistence(format!("create partition dir: {e}")))?;
         let file_path = dir.join(format!("{partition_tag}.parquet"));
 
+        // Merge with existing candles in the same partition (deduplicated by open_time_ms)
+        // so frequent 120-bar refreshes accumulate full daily history instead of overwriting earlier bars.
+        let mut merged_map: std::collections::BTreeMap<i64, Candle> =
+            std::collections::BTreeMap::new();
+        if file_path.exists() {
+            if let Ok(existing) = self.read_candles(&file_path) {
+                for c in existing {
+                    merged_map.insert(c.open_time.timestamp_millis(), c);
+                }
+            }
+        }
+        for c in candles {
+            merged_map.insert(c.open_time.timestamp_millis(), c.clone());
+        }
+        let merged: Vec<Candle> = merged_map.into_values().collect();
+        let candles = &merged;
+
         let symbols: Vec<&str> = candles.iter().map(|c| c.symbol.as_str()).collect();
         let tfs: Vec<&str> = candles
             .iter()
@@ -130,7 +147,8 @@ impl ParquetHistoricalStore {
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
             .build();
-        let file = File::create(&file_path)
+        let tmp_path = dir.join(format!(".{partition_tag}.parquet.tmp"));
+        let file = File::create(&tmp_path)
             .map_err(|e| DomainError::Persistence(format!("create parquet file: {e}")))?;
         let mut writer = ArrowWriter::try_new(file, schema, Some(props))
             .map_err(|e| DomainError::Persistence(format!("parquet writer: {e}")))?;
@@ -140,7 +158,49 @@ impl ParquetHistoricalStore {
         writer
             .close()
             .map_err(|e| DomainError::Persistence(format!("parquet close: {e}")))?;
+        std::fs::rename(&tmp_path, &file_path)
+            .map_err(|e| DomainError::Persistence(format!("rename parquet file: {e}")))?;
         Ok(file_path)
+    }
+
+    /// Reads historical candles across all daily Parquet partitions for a symbol & timeframe,
+    /// sorted chronologically, deduplicated by `open_time`, and bounded to the most recent `max_bars`.
+    pub fn read_candles_for_symbol(
+        &self,
+        symbol: &Symbol,
+        timeframe: Timeframe,
+        max_bars: usize,
+    ) -> Result<Vec<Candle>, DomainError> {
+        let dir = self
+            .root_dir
+            .join("candles")
+            .join(symbol.as_str())
+            .join(timeframe.as_binance_str());
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .map_err(|e| DomainError::Persistence(format!("read parquet symbol dir: {e}")))?
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("parquet"))
+            .collect();
+        files.sort();
+
+        let mut by_open: std::collections::BTreeMap<i64, Candle> =
+            std::collections::BTreeMap::new();
+        for f in files {
+            if let Ok(batch) = self.read_candles(&f) {
+                for c in batch {
+                    by_open.insert(c.open_time.timestamp_millis(), c);
+                }
+            }
+        }
+        let mut all: Vec<Candle> = by_open.into_values().collect();
+        if max_bars > 0 && all.len() > max_bars {
+            let start = all.len() - max_bars;
+            all.drain(0..start);
+        }
+        Ok(all)
     }
 
     pub fn read_candles(&self, file_path: impl AsRef<Path>) -> Result<Vec<Candle>, DomainError> {

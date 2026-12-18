@@ -12,8 +12,9 @@ api.yourdomain.com {
     }
 
     # Explicit block at edge proxy as defense-in-depth for forbidden external operations
+    # AND keep the private Tailscale Web Observatory strictly off the public internet domain.
     @forbidden {
-        path /api/v1/live/* /api/v1/system/kill-switch/* /api/v1/exchange/secrets* /api/v1/wallet/*
+        path /api/v1/live/* /api/v1/system/kill-switch/* /api/v1/exchange/secrets* /api/v1/wallet/* /ui/* /assets/* /favicon.svg /
     }
     respond @forbidden "Forbidden by Edge Security Policy" 403
 

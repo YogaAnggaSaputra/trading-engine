@@ -1,3 +1,5 @@
+pub mod observatory;
+
 use adaptive_learning::AdaptiveLearningSummary;
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
@@ -174,6 +176,7 @@ impl Modify for SecurityAddon {
         post_strategy_proposal,
         get_active_positions,
         get_recent_notifications,
+        get_recent_counterfactuals,
         forbidden_live_execution
     ),
     components(schemas(
@@ -225,16 +228,21 @@ pub fn build_router(state: ApiState) -> Router {
         .route("/api/v1/strategies/propose", post(post_strategy_proposal))
         .route("/api/v1/positions/active", get(get_active_positions))
         .route("/api/v1/notifications/recent", get(get_recent_notifications))
+        .route(
+            "/api/v1/counterfactuals/recent",
+            get(get_recent_counterfactuals),
+        )
         // Explicit hard-deny trap routes proving Muse security boundaries (PRD Doc 06 Sec 2)
         .route("/api/v1/live/order", post(forbidden_live_execution))
         .route("/api/v1/system/kill-switch/reset", post(forbidden_live_execution))
         .route("/api/v1/exchange/secrets", get(forbidden_live_execution))
         .route("/api/v1/wallet/withdraw", post(forbidden_live_execution))
+        .merge(observatory::observatory_routes())
         .layer(RequestBodyLimitLayer::new(256 * 1024))
         .with_state(state)
 }
 
-fn err_response(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
+pub(crate) fn err_response(status: StatusCode, code: &str, msg: impl Into<String>) -> Response {
     (
         status,
         Json(ApiErrorBody {
@@ -1032,6 +1040,41 @@ async fn get_recent_notifications(
     Json(EvidenceEnvelope::factual(
         "sqlite_wal_notifications",
         "structured_setup_update_close_reports",
+        0.0,
+        1.0,
+        items,
+    ))
+    .into_response()
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/v1/counterfactuals/recent",
+    responses((status = 200, description = "Persisted post-trade counterfactual alternative exit comparisons"))
+)]
+async fn get_recent_counterfactuals(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    Query(q): Query<LimitQuery>,
+) -> Response {
+    let started = Instant::now();
+    if let Err(resp) = authorize_and_audit(
+        &state,
+        &headers,
+        "GET",
+        "/api/v1/counterfactuals/recent",
+        b"",
+        ApiScope::ReadPerformance,
+        started,
+    ) {
+        return resp;
+    }
+    let items = state
+        .runtime
+        .recent_counterfactuals(q.limit.unwrap_or(20).min(100));
+    Json(EvidenceEnvelope::factual(
+        "sqlite_wal_counterfactuals",
+        "post_trade_alternative_exit_regret",
         0.0,
         1.0,
         items,

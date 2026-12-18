@@ -124,12 +124,20 @@ pub struct ResourceBudgetSection {
     pub ram_critical_threshold_pct: f64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiSection {
     pub bind_addr: String,
     pub enable_openapi: bool,
     pub hmac_window_secs: i64,
     pub rate_limit_rpm: u32,
+    #[serde(default = "default_true")]
+    pub enable_observatory_ui: bool,
+    #[serde(default)]
+    pub web_dist_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +274,8 @@ impl EngineConfig {
                 enable_openapi: true,
                 hmac_window_secs: 60,
                 rate_limit_rpm: 120,
+                enable_observatory_ui: true,
+                web_dist_dir: None,
             },
             notification: NotificationSection {
                 enabled: true,

@@ -7,6 +7,7 @@ use observability::init_logging;
 use persistence::{ParquetHistoricalStore, SqliteStore};
 use runtime::EngineRuntime;
 use security::{ApiScope, AuthRegistry};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use tracing::{info, warn};
@@ -149,13 +150,17 @@ async fn main() -> anyhow::Result<()> {
     info!(
         bind_addr = %cfg.api.bind_addr,
         openapi = format!("http://{}/openapi.json", cfg.api.bind_addr),
+        observatory_ui = format!("http://{}/", cfg.api.bind_addr),
         mode = ?cfg.engine.mode,
-        "Autonomous Quantitative Trading Engine online (Zero AI, 24/7 Headless)"
+        "Autonomous Quantitative Trading Engine online (Zero AI, 24/7 Headless + Tailscale Observatory)"
     );
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await?;
 
     for h in bg_handles {
         h.abort();

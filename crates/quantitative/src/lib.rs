@@ -565,7 +565,6 @@ pub fn change_point_metrics(returns: &[f64]) -> (f64, bool) {
     let mut ph_neg = 0.0_f64;
     let ph_delta = 0.25 * sd;
     let ph_lambda = 4.0 * sd;
-    let mut ph_triggered = false;
 
     for &r in returns {
         s_pos = (s_pos + (r - m - slack)).max(0.0);
@@ -576,7 +575,7 @@ pub fn change_point_metrics(returns: &[f64]) -> (f64, bool) {
     }
     // Trigger reflects the CURRENT cumulative deviation only; latching on any
     // historical exceedance would keep the flag on forever on long series.
-    ph_triggered = ph_pos > ph_lambda || ph_neg > ph_lambda;
+    let ph_triggered = ph_pos > ph_lambda || ph_neg > ph_lambda;
 
     let normalized_cusum = (s_pos.max(s_neg) / sd).min(10.0);
     (normalized_cusum, ph_triggered)

@@ -9,3 +9,6 @@
 config/production.toml
 *.pem
 *.key
+/web/node_modules/
+/.impeccable/mocks/
+/.impeccable/review/

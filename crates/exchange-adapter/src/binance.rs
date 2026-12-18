@@ -851,6 +851,16 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
             .signed_request(reqwest::Method::POST, endpoint, params, 1, priority)
             .await?;
         let mut fill = parse_order_fill(&v);
+        // Backfill compact Algo Order API responses (which may omit symbol/origQty/clientOrderId)
+        if fill.client_order_id.is_empty() {
+            fill.client_order_id = req.client_order_id.clone();
+        }
+        if fill.symbol.as_str().is_empty() {
+            fill.symbol = req.symbol.clone();
+        }
+        if fill.requested_qty <= Decimal::ZERO {
+            fill.requested_qty = req.quantity;
+        }
         // Market RESULT responses can carry avgPrice=0 and cumQuote=0.
         // Re-read the order so entry price is never recorded as zero
         // (a zero entry price collapses portfolio equity math and trips
@@ -921,15 +931,71 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         symbol: &Symbol,
         priority: PriorityLevel,
     ) -> Result<(), DomainError> {
+        let sym_str = symbol.as_str().to_string();
         let _ = self
             .signed_request(
                 reqwest::Method::DELETE,
                 "/fapi/v1/allOpenOrders",
-                vec![("symbol".into(), symbol.as_str().to_string())],
+                vec![("symbol".into(), sym_str.clone())],
                 1,
                 priority,
             )
             .await?;
+
+        // Binance migrated conditional SL/TP orders to the Algo Order API (2025-12-09),
+        // so /fapi/v1/allOpenOrders does NOT cancel resting STOP_MARKET / TAKE_PROFIT_MARKET
+        // algo orders. Cancel them explicitly via /fapi/v1/algoOpenOrders with per-order fallback.
+        let bulk_algo = self
+            .signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/algoOpenOrders",
+                vec![("symbol".into(), sym_str.clone())],
+                1,
+                priority,
+            )
+            .await;
+        if let Err(bulk_err) = bulk_algo {
+            warn!(
+                symbol = %symbol,
+                error = %bulk_err,
+                "Bulk algoOpenOrders cancel declined; falling back to individual openAlgoOrders cleanup"
+            );
+            if let Ok(av) = self
+                .signed_request(
+                    reqwest::Method::GET,
+                    "/fapi/v1/openAlgoOrders",
+                    vec![("symbol".into(), sym_str.clone())],
+                    5,
+                    priority,
+                )
+                .await
+            {
+                if let Some(aarr) = av.as_array() {
+                    for item in aarr {
+                        let mut cancel_params = vec![("symbol".into(), sym_str.clone())];
+                        if let Some(cid) = item["clientAlgoId"].as_str().filter(|s| !s.is_empty()) {
+                            cancel_params.push(("clientAlgoId".into(), cid.to_string()));
+                        } else if !item["algoId"].is_null() {
+                            cancel_params.push((
+                                "algoId".into(),
+                                item["algoId"].to_string().trim_matches('"').to_string(),
+                            ));
+                        } else {
+                            continue;
+                        }
+                        let _ = self
+                            .signed_request(
+                                reqwest::Method::DELETE,
+                                "/fapi/v1/algoOrder",
+                                cancel_params,
+                                1,
+                                priority,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -950,8 +1016,12 @@ fn parse_dec_val(v: &Value) -> Decimal {
 }
 
 fn parse_order_fill(v: &Value) -> OrderFill {
-    let status = match v["status"].as_str().unwrap_or("NEW") {
-        "FILLED" => OrderStatus::Filled,
+    let status = match v["status"]
+        .as_str()
+        .or_else(|| v["algoStatus"].as_str())
+        .unwrap_or("NEW")
+    {
+        "FILLED" | "FINISHED" => OrderStatus::Filled,
         "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
         "CANCELED" => OrderStatus::Canceled,
         "REJECTED" => OrderStatus::Rejected,
@@ -976,7 +1046,14 @@ fn parse_order_fill(v: &Value) -> OrderFill {
         },
         symbol: Symbol::new(v["symbol"].as_str().unwrap_or_default()),
         side,
-        requested_qty: parse_dec_val(&v["origQty"]),
+        requested_qty: {
+            let orig = parse_dec_val(&v["origQty"]);
+            if orig > Decimal::ZERO {
+                orig
+            } else {
+                parse_dec_val(&v["quantity"])
+            }
+        },
         filled_qty: parse_dec_val(&v["executedQty"]),
         avg_price: {
             // Binance market-order RESULT responses often carry avgPrice=0;
@@ -998,6 +1075,7 @@ fn parse_order_fill(v: &Value) -> OrderFill {
         status,
         timestamp: v["updateTime"]
             .as_i64()
+            .or_else(|| v["createTime"].as_i64())
             .or_else(|| v["time"].as_i64())
             .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
             .unwrap_or_else(Utc::now),

@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 const INITIAL_SCHEMA_SQL: &str = include_str!("../../../migrations/001_initial.sql");
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredPrediction {
     pub prediction_id: Uuid,
     pub symbol: Symbol,
@@ -33,7 +33,7 @@ pub struct StoredPrediction {
     pub realized_r: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DecisionLogRecord {
     pub decision_id: Uuid,
     pub symbol: Symbol,
@@ -44,7 +44,7 @@ pub struct DecisionLogRecord {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StoredNotification {
     pub notification_id: Uuid,
     pub kind: String,
@@ -54,7 +54,7 @@ pub struct StoredNotification {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct StrategyProposalRecord {
     pub proposal_id: Uuid,
     pub strategy_id: String,
@@ -63,6 +63,43 @@ pub struct StrategyProposalRecord {
     pub rationale: String,
     pub status: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredCounterfactual {
+    pub cf_id: Uuid,
+    pub trade_id: Uuid,
+    pub symbol: Symbol,
+    pub actual_net_r: f64,
+    pub tp1_full_r: f64,
+    pub tp2_full_r: f64,
+    pub trailing_only_r: f64,
+    pub hold_tp3_r: f64,
+    pub no_trade_r: f64,
+    pub best_alternative: String,
+    pub regret_r: f64,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct StoredOrder {
+    pub client_order_id: String,
+    pub idempotency_key: String,
+    pub exchange_order_id: Option<String>,
+    pub position_id: Option<Uuid>,
+    pub symbol: Symbol,
+    pub side: String,
+    pub order_type: String,
+    pub reduce_only: bool,
+    pub price: Option<Decimal>,
+    pub stop_price: Option<Decimal>,
+    pub quantity: Decimal,
+    pub filled_quantity: Decimal,
+    pub avg_fill_price: Option<Decimal>,
+    pub fee: Decimal,
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -793,6 +830,235 @@ impl SqliteStore {
             )
             .map_err(|e| DomainError::Persistence(e.to_string()))?;
         Ok(changed > 0)
+    }
+
+    pub fn list_strategy_proposals(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StrategyProposalRecord>, DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT proposal_id, strategy_id, target_version, requested_by, rationale, status, created_at
+                 FROM strategy_proposals ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let id: String = r.get(0)?;
+                let created: String = r.get(6)?;
+                Ok(StrategyProposalRecord {
+                    proposal_id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+                    strategy_id: r.get(1)?,
+                    target_version: r.get(2)?,
+                    requested_by: r.get(3)?,
+                    rationale: r.get(4)?,
+                    status: r.get(5)?,
+                    created_at: DateTime::parse_from_rfc3339(&created)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| DomainError::Persistence(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn insert_counterfactual(&self, cf: &StoredCounterfactual) -> Result<(), DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        conn.execute(
+            "INSERT INTO counterfactuals (
+                cf_id, trade_id, symbol, actual_net_r, tp1_full_r, tp2_full_r,
+                trailing_only_r, hold_tp3_r, no_trade_r, best_alternative, regret_r, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                cf.cf_id.to_string(),
+                cf.trade_id.to_string(),
+                cf.symbol.as_str(),
+                cf.actual_net_r,
+                cf.tp1_full_r,
+                cf.tp2_full_r,
+                cf.trailing_only_r,
+                cf.hold_tp3_r,
+                cf.no_trade_r,
+                cf.best_alternative,
+                cf.regret_r,
+                cf.created_at.to_rfc3339(),
+            ],
+        )
+        .map_err(|e| DomainError::Persistence(format!("insert_counterfactual: {e}")))?;
+        Ok(())
+    }
+
+    pub fn list_recent_counterfactuals(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredCounterfactual>, DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT cf_id, trade_id, symbol, actual_net_r, tp1_full_r, tp2_full_r,
+                        trailing_only_r, hold_tp3_r, no_trade_r, best_alternative, regret_r, created_at
+                 FROM counterfactuals ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let cf_id: String = r.get(0)?;
+                let trade_id: String = r.get(1)?;
+                let symbol: String = r.get(2)?;
+                let created: String = r.get(11)?;
+                Ok(StoredCounterfactual {
+                    cf_id: Uuid::parse_str(&cf_id).unwrap_or_else(|_| Uuid::new_v4()),
+                    trade_id: Uuid::parse_str(&trade_id).unwrap_or_else(|_| Uuid::new_v4()),
+                    symbol: Symbol::new(symbol),
+                    actual_net_r: r.get(3)?,
+                    tp1_full_r: r.get(4)?,
+                    tp2_full_r: r.get(5)?,
+                    trailing_only_r: r.get(6)?,
+                    hold_tp3_r: r.get(7)?,
+                    no_trade_r: r.get(8)?,
+                    best_alternative: r.get(9)?,
+                    regret_r: r.get(10)?,
+                    created_at: DateTime::parse_from_rfc3339(&created)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| DomainError::Persistence(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_recent_orders(&self, limit: usize) -> Result<Vec<StoredOrder>, DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT client_order_id, idempotency_key, exchange_order_id, position_id,
+                        symbol, side, order_type, reduce_only, price, stop_price,
+                        quantity, filled_quantity, avg_fill_price, fee, status, created_at, updated_at
+                 FROM orders ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let pos_id: Option<String> = r.get(3)?;
+                let symbol: String = r.get(4)?;
+                let price: Option<String> = r.get(8)?;
+                let stop_price: Option<String> = r.get(9)?;
+                let qty: String = r.get(10)?;
+                let filled: String = r.get(11)?;
+                let avg: Option<String> = r.get(12)?;
+                let fee: String = r.get(13)?;
+                let created: String = r.get(15)?;
+                let updated: String = r.get(16)?;
+                Ok(StoredOrder {
+                    client_order_id: r.get(0)?,
+                    idempotency_key: r.get(1)?,
+                    exchange_order_id: r.get(2)?,
+                    position_id: pos_id.and_then(|s| Uuid::parse_str(&s).ok()),
+                    symbol: Symbol::new(symbol),
+                    side: r.get(5)?,
+                    order_type: r.get(6)?,
+                    reduce_only: r.get::<_, i32>(7)? != 0,
+                    price: price.and_then(|s| Decimal::from_str(&s).ok()),
+                    stop_price: stop_price.and_then(|s| Decimal::from_str(&s).ok()),
+                    quantity: Decimal::from_str(&qty).unwrap_or(Decimal::ZERO),
+                    filled_quantity: Decimal::from_str(&filled).unwrap_or(Decimal::ZERO),
+                    avg_fill_price: avg.and_then(|s| Decimal::from_str(&s).ok()),
+                    fee: Decimal::from_str(&fee).unwrap_or(Decimal::ZERO),
+                    status: r.get(14)?,
+                    created_at: DateTime::parse_from_rfc3339(&created)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                    updated_at: DateTime::parse_from_rfc3339(&updated)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                })
+            })
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| DomainError::Persistence(e.to_string()))?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_recent_predictions(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<StoredPrediction>, DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT prediction_id, symbol, strategy_id, regime, predicted_direction,
+                        p_bullish, p_sideways, p_bearish, confidence, uncertainty,
+                        horizon_secs, entry_ref_price, created_at, resolved_at,
+                        actual_outcome, brier_score, realized_r
+                 FROM predictions ORDER BY created_at DESC LIMIT ?1",
+            )
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| {
+                let id: String = r.get(0)?;
+                let sym: String = r.get(1)?;
+                let reg: String = r.get(3)?;
+                let ref_px: String = r.get(11)?;
+                let created: String = r.get(12)?;
+                let resolved: Option<String> = r.get(13)?;
+                Ok(StoredPrediction {
+                    prediction_id: Uuid::parse_str(&id).unwrap_or_else(|_| Uuid::new_v4()),
+                    symbol: Symbol::new(sym),
+                    strategy_id: r.get(2)?,
+                    regime: serde_json::from_str(&reg).unwrap_or(MarketRegime::Transition),
+                    predicted_direction: r.get(4)?,
+                    p_bullish: r.get(5)?,
+                    p_sideways: r.get(6)?,
+                    p_bearish: r.get(7)?,
+                    confidence: r.get(8)?,
+                    uncertainty: r.get(9)?,
+                    horizon_secs: r.get(10)?,
+                    entry_ref_price: Decimal::from_str(&ref_px).unwrap_or(Decimal::ZERO),
+                    created_at: DateTime::parse_from_rfc3339(&created)
+                        .map(|d| d.with_timezone(&Utc))
+                        .unwrap_or_else(|_| Utc::now()),
+                    resolved_at: resolved.and_then(|s| {
+                        DateTime::parse_from_rfc3339(&s)
+                            .ok()
+                            .map(|d| d.with_timezone(&Utc))
+                    }),
+                    actual_outcome: r.get(14)?,
+                    brier_score: r.get(15)?,
+                    realized_r: r.get(16)?,
+                })
+            })
+            .map_err(|e| DomainError::Persistence(e.to_string()))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(|e| DomainError::Persistence(e.to_string()))?);
+        }
+        Ok(out)
     }
 
     pub fn count_open_orders_for_symbol(&self, symbol: &Symbol) -> Result<usize, DomainError> {

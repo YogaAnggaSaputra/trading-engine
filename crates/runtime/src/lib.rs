@@ -1,3 +1,6 @@
+pub mod observatory;
+pub use observatory::*;
+
 use accountability::{AccountabilityReport, PredictionAccountabilityEngine};
 use adaptive_learning::{AdaptiveLearningEngine, AdaptiveLearningSummary};
 use backtesting::{run_backtest, BacktestConfig, BacktestReport};
@@ -7,8 +10,8 @@ use counterfactual::evaluate_counterfactual;
 use decision::{evaluate_entry_decision, TradeAction};
 use derivatives::{analyze_derivatives_with_history, DerivativesAnalysis};
 use domain::{
-    ContractSpec, DerivativesMetrics, DomainError, EngineConfig, OperationalMode, Position,
-    PriorityLevel, Symbol, Timeframe,
+    ContractSpec, ContractStatus, DerivativesMetrics, DomainError, EngineConfig, OperationalMode,
+    Position, PriorityLevel, Symbol, Timeframe,
 };
 use entry_intelligence::{evaluate_entry_timing, EntryTimingVerdict, PullbackWatchlist};
 use event_bus::{EngineEvent, EventBus};
@@ -27,12 +30,13 @@ use market_structure::{analyze_market_structure, StructureAnalysis};
 use notification::NotificationService;
 use observability::{InternalMetrics, MetricsSnapshot};
 use opportunity::{
-    HierarchicalScanner, MarketBreadthContext, OpportunityInput, RankedOpportunity,
+    is_excluded_stable_or_fiat_pair, HierarchicalScanner, MarketBreadthContext, OpportunityInput,
+    RankedOpportunity,
 };
 use order_flow::{analyze_order_flow, OrderFlowAnalysis};
 use persistence::{
-    DecisionLogRecord, ParquetHistoricalStore, SqliteStore, StoredNotification, StoredPrediction,
-    StrategyProposalRecord,
+    DecisionLogRecord, ParquetHistoricalStore, SqliteStore, StoredCounterfactual,
+    StoredNotification, StoredPrediction, StrategyProposalRecord,
 };
 use portfolio::{PortfolioBook, PortfolioRiskSnapshot};
 use position::PositionLifecycleFsm;
@@ -49,7 +53,7 @@ use self_healing::{HealingTrigger, SelfHealingCoordinator};
 use serde::{Deserialize, Serialize};
 use simulation::{generate_synthetic_candles, ExecutionCostModel};
 use statistics::ewma_ledoit_wolf_covariance;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -132,6 +136,12 @@ pub struct EngineRuntime {
     pub last_reconciliation: RwLock<Option<ReconciliationReport>>,
     pub pullback_watchlist: RwLock<PullbackWatchlist>,
     pub last_breadth: RwLock<MarketBreadthContext>,
+    pub latest_funnel: RwLock<ScannerFunnelSummary>,
+    pub latest_cycle: RwLock<Option<PipelineCycleTrace>>,
+    pub recent_cycles: RwLock<VecDeque<PipelineCycleSummary>>,
+    pub live_feed: RwLock<VecDeque<LiveEventFeedItem>>,
+    cycle_counter: AtomicU64,
+    feed_seq: AtomicU64,
     pub guardian_wakeup: Arc<Notify>,
     pub ws_fast_path_wakeups: Arc<AtomicU64>,
     last_book_rebuild_ms: RwLock<HashMap<Symbol, i64>>,
@@ -218,11 +228,42 @@ impl EngineRuntime {
             last_reconciliation: RwLock::new(None),
             pullback_watchlist: RwLock::new(PullbackWatchlist::default()),
             last_breadth: RwLock::new(MarketBreadthContext::default()),
+            latest_funnel: RwLock::new(ScannerFunnelSummary::default()),
+            latest_cycle: RwLock::new(None),
+            recent_cycles: RwLock::new(VecDeque::with_capacity(24)),
+            live_feed: RwLock::new(VecDeque::with_capacity(120)),
+            cycle_counter: AtomicU64::new(0),
+            feed_seq: AtomicU64::new(0),
             guardian_wakeup: Arc::new(Notify::new()),
             ws_fast_path_wakeups: Arc::new(AtomicU64::new(0)),
             last_book_rebuild_ms: RwLock::new(HashMap::new()),
             trade_lock: AsyncMutex::new(()),
         }))
+    }
+
+    pub fn push_live_event(
+        &self,
+        category: &str,
+        severity: &str,
+        symbol: Option<Symbol>,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+    ) {
+        let seq = self.feed_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let item = LiveEventFeedItem {
+            seq,
+            timestamp: Utc::now(),
+            category: category.to_string(),
+            severity: severity.to_string(),
+            symbol,
+            title: title.into(),
+            detail: detail.into(),
+        };
+        let mut q = self.live_feed.write().unwrap();
+        if q.len() >= 120 {
+            q.pop_front();
+        }
+        q.push_back(item);
     }
 
     /// Startup bootstrap: sync clock drift, load contract specs, ingest initial market data, and reconcile state.
@@ -307,6 +348,13 @@ impl EngineRuntime {
 
         // 4. Reconcile SQLite WAL FSM state with authoritative Binance Futures positions
         if self.config.engine.mode == domain::ExecutionMode::Shadow {
+            self.push_live_event(
+                "reconcile",
+                "info",
+                None,
+                "Shadow bootstrap online",
+                "Connected to live Binance public feeds; private exchange calls disabled",
+            );
             return Ok(ReconciliationReport {
                 reconciled: true,
                 local_positions_loaded: 0,
@@ -317,10 +365,23 @@ impl EngineRuntime {
                 missing_sl_restored: 0,
                 duplicate_orders_canceled: 0,
                 actions: vec!["Shadow mode: skipped private exchange reconciliation".into()],
+                closed_trades: Vec::new(),
                 executed_at: Utc::now(),
             });
         }
         let report = self.run_reconciliation().await?;
+        self.push_live_event(
+            "reconcile",
+            "success",
+            None,
+            "Engine bootstrap complete",
+            format!(
+                "Loaded {} contract specs, {} universe symbols, reconciled {} exchange positions",
+                self.specs.read().unwrap().len(),
+                universe.len(),
+                report.exchange_positions_found
+            ),
+        );
         Ok(report)
     }
 
@@ -479,6 +540,51 @@ impl EngineRuntime {
         let specs_snap = self.specs.read().unwrap().clone();
         let live_eq = self.portfolio.read().unwrap().equity_usdt;
         let cap_profile = resolve_capital_profile(live_eq, &self.config.risk);
+
+        // Compute exact Stage 1->2 hygiene breakdown for glass-box observability
+        let mut ex_stable = 0usize;
+        let mut ex_non_trading = 0usize;
+        let mut ex_unaffordable = 0usize;
+        let mut ex_low_vol = 0usize;
+        let mut ex_dead = 0usize;
+        let mut ex_blowoff = 0usize;
+        for t in &tickers {
+            if is_excluded_stable_or_fiat_pair(&t.symbol) {
+                ex_stable += 1;
+                continue;
+            }
+            if let Some(sp) = specs_snap.get(&t.symbol) {
+                if sp.status != ContractStatus::Trading {
+                    ex_non_trading += 1;
+                    continue;
+                }
+                if sp.min_notional > cap_profile.max_affordable_notional_usdt {
+                    ex_unaffordable += 1;
+                    continue;
+                }
+            }
+            if t.quote_volume_24h < self.config.scanner.min_24h_quote_volume_usdt
+                || t.last_price <= Decimal::ZERO
+                || t.low_24h <= Decimal::ZERO
+                || t.high_24h < t.low_24h
+            {
+                ex_low_vol += 1;
+                continue;
+            }
+            let range_pct = ((t.high_24h - t.low_24h) / t.low_24h)
+                .to_f64()
+                .unwrap_or(0.0)
+                * 100.0;
+            let abs_chg = t.price_change_pct_24h.abs();
+            if range_pct < 1.2 && abs_chg < 0.4 {
+                ex_dead += 1;
+                continue;
+            }
+            if abs_chg > 45.0 && range_pct > 55.0 {
+                ex_blowoff += 1;
+            }
+        }
+
         let (candidates, breadth) = self.scanner.select_candidates_for_capital(
             &tickers,
             Some(&specs_snap),
@@ -528,9 +634,13 @@ impl EngineRuntime {
         let pairwise_stress = self.refresh_pairwise_stress_correlations(&deep_syms);
 
         let mut inputs = Vec::new();
+        let mut skipped_quarantined = 0usize;
+        let mut skipped_tradfi = 0usize;
+        let mut skipped_size_infeasible = 0usize;
         for sym in &deep_syms {
             // Skip quarantined symbols so broken feeds NEVER hog Top-3 ranking slots!
             if self.market_data.read().unwrap().is_quarantined(sym) {
+                skipped_quarantined += 1;
                 continue;
             }
             if let Ok(a) = self.analyze_symbol(sym) {
@@ -548,12 +658,15 @@ impl EngineRuntime {
                     .unwrap_or(5.0);
                 let sl_pct = (a.features.atr_pct * 1.8).max(0.004);
                 if specs_snap.get(sym).map(|sp| sp.requires_tradfi_agreement).unwrap_or(false) {
+                    skipped_tradfi += 1;
                     continue;
                 }
                 if min_notional > cap_profile.max_affordable_notional_usdt.to_f64().unwrap_or(0.0) {
+                    skipped_size_infeasible += 1;
                     continue;
                 }
                 if risk_budget > 0.0 && risk_budget / sl_pct < min_notional * 1.12 {
+                    skipped_size_infeasible += 1;
                     continue;
                 }
                 let max_corr = self.portfolio.read().unwrap().max_correlation_with_open(sym);
@@ -588,12 +701,67 @@ impl EngineRuntime {
             .taker_fee_bps
             .to_f64()
             .unwrap_or(5.0);
-        Ok(self.scanner.rank_opportunities_smart(
+        let ranked = self.scanner.rank_opportunities_smart(
             &inputs,
             &breadth,
             &pairwise_stress,
             taker_bps,
-        ))
+        );
+
+        let mut pair_list: Vec<PairwiseCorrEntry> = pairwise_stress
+            .iter()
+            .filter(|((a, b), _)| a.as_str() < b.as_str())
+            .map(|((a, b), &c)| PairwiseCorrEntry {
+                symbol_a: a.clone(),
+                symbol_b: b.clone(),
+                stress_corr: c,
+            })
+            .collect();
+        pair_list.sort_by(|a, b| {
+            b.stress_corr
+                .partial_cmp(&a.stress_corr)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        pair_list.truncate(20);
+
+        let (cov_shrink, cov_assets, cov_matrix) = {
+            let book = self.portfolio.read().unwrap();
+            match &book.shrinkage_cov {
+                Some(cov) => (
+                    Some(cov.shrinkage_intensity),
+                    cov.assets.clone(),
+                    cov.matrix.clone(),
+                ),
+                None => (None, Vec::new(), Vec::new()),
+            }
+        };
+
+        let funnel = ScannerFunnelSummary {
+            total_tickers_fetched: tickers.len(),
+            excluded_stable_or_fiat: ex_stable,
+            excluded_non_trading: ex_non_trading,
+            excluded_unaffordable_notional: ex_unaffordable,
+            excluded_low_volume_or_invalid: ex_low_vol,
+            excluded_dead_or_flat: ex_dead,
+            excluded_blowoff: ex_blowoff,
+            candidates_selected: candidates.len(),
+            deep_pool_count: deep_syms.len(),
+            skipped_quarantined,
+            skipped_tradfi,
+            skipped_size_infeasible,
+            ranked_opportunities: ranked.len(),
+            cluster_deduplicated_count: ranked.iter().filter(|r| r.cluster_deduplicated).count(),
+            breadth,
+            top_candidates: candidates.into_iter().take(20).collect(),
+            ranked: ranked.clone(),
+            pairwise_top_correlations: pair_list,
+            cov_shrinkage_intensity: cov_shrink,
+            cov_assets,
+            cov_matrix,
+        };
+        *self.latest_funnel.write().unwrap() = funnel;
+
+        Ok(ranked)
     }
 
     /// Computes conservative stress correlations (`max(|pearson|, |spearman|, lower_tail_dependence)`)
@@ -691,7 +859,8 @@ impl EngineRuntime {
         let mut book = self.portfolio.read().unwrap().clone();
         let report = self.reconciliation.reconcile_all(&mut book, &specs).await?;
         // If exchange-side Hard SL or Windfall TP Ceiling closed a position between guardian ticks,
-        // synchronize authoritative wallet balance so realized PnL, drawdown, and loss streak stay exact!
+        // synchronize authoritative wallet balance so realized PnL, drawdown, and loss streak stay exact,
+        // and feed every reconciled trade into adaptive learning, notifications, and live event bus!
         if report.stale_local_positions_closed > 0 {
             if let Ok(bal) = self.exchange.fetch_account_balance().await {
                 if bal.total_wallet_balance > Decimal::ZERO {
@@ -705,6 +874,34 @@ impl EngineRuntime {
                         "Synced authoritative exchange wallet balance after exchange-side position close"
                     );
                 }
+            }
+            for record in &report.closed_trades {
+                self.learning.write().unwrap().record_trade(record);
+                let close_body = NotificationService::format_close_report(
+                    record,
+                    "Closed on exchange (detected and reconciled against Binance positions)",
+                );
+                self.notifications.emit(
+                    "CLOSE",
+                    record.symbol.clone(),
+                    Some(record.position_id),
+                    close_body,
+                );
+                self.push_live_event(
+                    "trade",
+                    if record.net_pnl >= Decimal::ZERO {
+                        "success"
+                    } else {
+                        "warn"
+                    },
+                    Some(record.symbol.clone()),
+                    format!("Reconciled exchange close ({:?})", record.exit_reason),
+                    format!(
+                        "{} net={} USDT ({}R)",
+                        record.side, record.net_pnl, record.r_multiple
+                    ),
+                );
+                self.bus.publish(EngineEvent::TradeClosed(record.clone()));
             }
         }
         *self.portfolio.write().unwrap() = book;
@@ -841,6 +1038,19 @@ impl EngineRuntime {
             if pos.active_sl != old_active_sl {
                 let new_sl = pos.active_sl;
                 let rem_qty = pos.remaining_quantity;
+                self.push_live_event(
+                    "position",
+                    "info",
+                    Some(sym.clone()),
+                    if prot.moved_to_breakeven {
+                        "Break-even SL locked (0.7R+)"
+                    } else if prot.ultra_tight_spike_trailing {
+                        "Ultra-tight Windfall trailing SL (0.45x ATR)"
+                    } else {
+                        "Adaptive trailing SL tightened"
+                    },
+                    format!("{} -> {} ({})", old_active_sl, new_sl, prot.reason),
+                );
                 let _ = self
                     .execution
                     .replace_protective_sl(&mut pos, &spec, new_sl, rem_qty, "trail")
@@ -978,6 +1188,8 @@ impl EngineRuntime {
                             let _ = self.exchange.cancel_all_orders(&sym, PriorityLevel::P1).await;
                             let slip = (fill.avg_price - mark_px).abs() * fill.filled_qty;
                             let regime_at_entry = pos.thesis.regime_at_entry;
+                            let hard_sl = pos.hard_sl;
+                            let tp_plan = pos.tp_plan.clone();
                             let record = PositionLifecycleFsm::finalize_trade(
                                 &mut pos,
                                 fill.avg_price,
@@ -991,9 +1203,40 @@ impl EngineRuntime {
                             let _ = self.store.insert_trade(&record);
                             self.portfolio.write().unwrap().record_closed_trade(&record);
                             self.learning.write().unwrap().record_trade(&record);
+                            if let Some(candles) = self
+                                .market_data
+                                .read()
+                                .unwrap()
+                                .get(&sym)
+                                .and_then(|s| s.candles_by_tf.get(&Timeframe::M5))
+                                .map(|b| b.as_vec())
+                            {
+                                let cf = evaluate_counterfactual(&record, hard_sl, &tp_plan, &candles, 0.05);
+                                let _ = self.store.insert_counterfactual(&StoredCounterfactual {
+                                    cf_id: cf.cf_id,
+                                    trade_id: cf.trade_id,
+                                    symbol: cf.symbol.clone(),
+                                    actual_net_r: cf.actual_net_r,
+                                    tp1_full_r: cf.tp1_full_r,
+                                    tp2_full_r: cf.tp2_full_r,
+                                    trailing_only_r: cf.trailing_only_r,
+                                    hold_tp3_r: cf.hold_tp3_r,
+                                    no_trade_r: cf.no_trade_r,
+                                    best_alternative: cf.best_alternative.clone(),
+                                    regret_r: cf.regret_r,
+                                    created_at: cf.created_at,
+                                });
+                            }
                             let close_body = NotificationService::format_close_report(&record, &note);
                             self.notifications
                                 .emit("CLOSE", sym.clone(), Some(record.position_id), close_body);
+                            self.push_live_event(
+                                "trade",
+                                if record.net_pnl >= Decimal::ZERO { "success" } else { "warn" },
+                                Some(sym.clone()),
+                                format!("Closed {} via Partial TP", record.side),
+                                format!("Net {} USDT ({}R) — {}", record.net_pnl, record.r_multiple, note),
+                            );
                             self.bus.publish(EngineEvent::TradeClosed(record));
                         }
                     }
@@ -1050,7 +1293,7 @@ impl EngineRuntime {
                             .unwrap()
                             .record_resolved(pred_prob, record.net_pnl > Decimal::ZERO);
 
-                        // Counterfactual Intelligence post-trade evaluation
+                        // Counterfactual Intelligence post-trade evaluation -> persisted to SQLite WAL
                         if let Some(candles) = self
                             .market_data
                             .read()
@@ -1060,18 +1303,39 @@ impl EngineRuntime {
                             .map(|b| b.as_vec())
                         {
                             let cf = evaluate_counterfactual(&record, hard_sl, &tp_plan, &candles, 0.05);
+                            let _ = self.store.insert_counterfactual(&StoredCounterfactual {
+                                cf_id: cf.cf_id,
+                                trade_id: cf.trade_id,
+                                symbol: cf.symbol.clone(),
+                                actual_net_r: cf.actual_net_r,
+                                tp1_full_r: cf.tp1_full_r,
+                                tp2_full_r: cf.tp2_full_r,
+                                trailing_only_r: cf.trailing_only_r,
+                                hold_tp3_r: cf.hold_tp3_r,
+                                no_trade_r: cf.no_trade_r,
+                                best_alternative: cf.best_alternative.clone(),
+                                regret_r: cf.regret_r,
+                                created_at: cf.created_at,
+                            });
                             info!(
                                 symbol = %sym,
                                 actual_r = cf.actual_net_r,
                                 best_alt = %cf.best_alternative,
                                 regret_r = cf.regret_r,
-                                "Counterfactual evaluation completed"
+                                "Counterfactual evaluation completed & persisted"
                             );
                         }
 
                         let body = NotificationService::format_close_report(&record, &note);
                         self.notifications
                             .emit("CLOSE", sym.clone(), Some(record.position_id), body);
+                        self.push_live_event(
+                            "trade",
+                            if record.net_pnl >= Decimal::ZERO { "success" } else { "danger" },
+                            Some(sym.clone()),
+                            format!("Closed {} ({:?})", record.side, record.exit_reason),
+                            format!("Net {} USDT ({}R) — {}", record.net_pnl, record.r_multiple, note),
+                        );
                         self.bus.publish(EngineEvent::TradeClosed(record));
                         // In Live mode when flat after closing, reconcile exact Binance wallet balance (actual fee & funding)
                         if self.config.engine.mode == domain::ExecutionMode::Live
@@ -1095,12 +1359,45 @@ impl EngineRuntime {
 
     /// Evaluates top ranked opportunities for new autonomous entry (P3 priority).
     pub async fn run_entry_scan_cycle(&self) -> Result<(), DomainError> {
+        let cycle_started = Utc::now();
+        let cycle_timer = Instant::now();
+        let cycle_id = self.cycle_counter.fetch_add(1, Ordering::Relaxed) + 1;
+
         let res_snap = self.resource_guardian.write().unwrap().sample();
         if matches!(
             ResourceGuardian::evaluate_priority(res_snap.pressure, PriorityLevel::P3),
             ThrottleDecision::Pause
         ) {
             warn!("Resource Guardian paused P3 entry scan due to high VPS pressure");
+            let eq = self.portfolio.read().unwrap().equity_usdt;
+            let cap = resolve_capital_profile(eq, &self.config.risk);
+            let mode = self.risk.read().unwrap().mode();
+            let funnel = self.latest_funnel.read().unwrap().clone();
+            let wl_cnt = self.pullback_watchlist.read().unwrap().len();
+            self.record_pipeline_cycle(PipelineCycleTrace {
+                cycle_id,
+                started_at: cycle_started,
+                duration_ms: cycle_timer.elapsed().as_millis() as u64,
+                paused_by_resource_guardian: true,
+                operational_mode: mode,
+                capital_tier: cap.tier,
+                equity_usdt: eq,
+                funnel,
+                evaluations: Vec::new(),
+                pullback_watchlist_count: wl_cnt,
+                entries_executed: 0,
+                shadow_signals: 0,
+            });
+            self.push_live_event(
+                "cycle",
+                "warn",
+                None,
+                format!("Cycle #{cycle_id} paused by Resource Guardian"),
+                format!(
+                    "Pressure={:?} (CPU {:.1}%, RAM {:.1}%)",
+                    res_snap.pressure, res_snap.cpu_usage_pct, res_snap.ram_usage_pct
+                ),
+            );
             return Ok(());
         }
 
@@ -1109,13 +1406,14 @@ impl EngineRuntime {
         let marks = self.collect_mark_prices();
 
         // Prune expired deferred pullback setups and assemble evaluation list:
-        // active PullbackWatchlist symbols first, followed by top 3 non-redundant ranked opportunities.
+        // active PullbackWatchlist symbols first, followed by top ranked opportunities.
         let now_scan = Utc::now();
         let wl_syms: Vec<Symbol> = {
             let mut wl = self.pullback_watchlist.write().unwrap();
             wl.prune_expired(now_scan);
             wl.list().into_iter().map(|s| s.symbol).collect()
         };
+        let wl_set: std::collections::HashSet<Symbol> = wl_syms.iter().cloned().collect();
         // Proactively refresh stale PullbackWatchlist symbols so queued setups that temporarily dropped
         // below Top 10 in broad scan are still checked when price taps their VWAP pullback zone!
         let half_stale_ms = (self.config.engine.stale_data_max_age_ms * 9 / 10).max(2_000);
@@ -1138,14 +1436,52 @@ impl EngineRuntime {
             }
         }
 
-        // Evaluate up to 3 healthy, fresh candidates per cycle (plus any active watchlist items),
-        // automatically falling back to #4, #5, ... if top candidates fail freshness/quarantine
-        // AND explicitly logging warnings so scan skips are NEVER silent!
+        // Evaluate up to 8 healthy, fresh candidates per cycle (plus any active watchlist items),
+        // capturing full end-to-end CandidatePipelineTrace for live glass-box observability!
         let mut evaluated_count = 0usize;
+        let mut evaluations: Vec<CandidatePipelineTrace> = Vec::new();
+        let mut entries_executed = 0usize;
+        let mut shadow_signals = 0usize;
+
         for sym in candidate_syms {
             if evaluated_count >= 8 {
                 break;
             }
+            let from_wl = wl_set.contains(&sym);
+            let mut trace = CandidatePipelineTrace {
+                symbol: sym.clone(),
+                from_pullback_watchlist: from_wl,
+                terminal_stage: "freshness".into(),
+                passed_freshness: false,
+                freshness_note: None,
+                last_price: None,
+                regime: None,
+                hmm_probs: None,
+                preferred_side: None,
+                p_bullish: 0.0,
+                p_sideways: 0.0,
+                p_bearish: 0.0,
+                confidence: 0.0,
+                uncertainty: 0.0,
+                matched_strategy: None,
+                strategy_rationale: None,
+                timing_verdict: None,
+                timing_reason: None,
+                decision_action: None,
+                decision_reason_code: None,
+                decision_explanation: None,
+                fused_score: None,
+                estimated_rr: None,
+                risk_approved: None,
+                risk_rejection_reason: None,
+                sizing_notional_usdt: None,
+                sizing_leverage: None,
+                sizing_risk_pct: None,
+                sizing_partial_mode: None,
+                routing_mode: None,
+                execution_outcome: None,
+            };
+
             if let Err(e) = self
                 .market_data
                 .read()
@@ -1157,12 +1493,28 @@ impl EngineRuntime {
                     reason = %e,
                     "Skipped candidate in entry scan (trying next ranked fallback)"
                 );
+                trace.freshness_note = Some(e.to_string());
+                evaluations.push(trace);
                 continue;
             }
+            trace.passed_freshness = true;
+            trace.terminal_stage = "analysis".into();
+
             let Ok(analysis) = self.analyze_symbol(&sym) else {
+                evaluations.push(trace);
                 continue;
             };
             evaluated_count += 1;
+            trace.last_price = Some(analysis.features.last_price);
+            trace.regime = Some(analysis.regime.regime);
+            trace.hmm_probs = Some(analysis.regime.hmm_probs.clone());
+            trace.preferred_side = analysis.prediction.preferred_side;
+            trace.p_bullish = analysis.prediction.scenarios.bullish_continuation;
+            trace.p_sideways = analysis.prediction.scenarios.sideways_consolidation;
+            trace.p_bearish = analysis.prediction.scenarios.bearish_reversal;
+            trace.confidence = analysis.prediction.directional_confidence_0_100;
+            trace.uncertainty = analysis.prediction.uncertainty_score;
+
             let m5_candles = self
                 .market_data
                 .read()
@@ -1226,6 +1578,14 @@ impl EngineRuntime {
             };
             let signal = triggered_pullback
                 .or_else(|| self.strategies.iter().find_map(|s| s.evaluate(&ctx)));
+            if let Some(ref sig) = signal {
+                trace.matched_strategy = Some(sig.strategy_id.clone());
+                trace.strategy_rationale = Some(sig.rationale.clone());
+                trace.terminal_stage = "timing".into();
+            } else {
+                trace.terminal_stage = "strategy".into();
+            }
+
             let timing = signal.as_ref().map(|sig| {
                 evaluate_entry_timing(
                     sig,
@@ -1237,6 +1597,10 @@ impl EngineRuntime {
                     sig.max_z_overextension,
                 )
             });
+            if let Some(ref t) = timing {
+                trace.timing_verdict = Some(format!("{:?}", t.verdict));
+                trace.timing_reason = Some(t.reason.clone());
+            }
 
             // Persist valid WaitForPullback setups into Stateful PullbackWatchlist instead of discarding!
             if let (Some(sig), Some(t)) = (signal.as_ref(), timing.as_ref()) {
@@ -1262,6 +1626,9 @@ impl EngineRuntime {
                 .as_ref()
                 .map(|p| p.expected_rr)
                 .unwrap_or(Decimal::ZERO);
+            if tp_plan.is_some() {
+                trace.estimated_rr = Some(est_rr);
+            }
 
             let mode = self.risk.read().unwrap().mode();
             let dec = {
@@ -1281,6 +1648,11 @@ impl EngineRuntime {
                 )
             };
 
+            trace.decision_action = Some(format!("{:?}", dec.action));
+            trace.decision_reason_code = Some(dec.reason_code.clone());
+            trace.decision_explanation = Some(dec.explanation.clone());
+            trace.fused_score = Some(dec.fused_score_0_100);
+
             let _ = self.store.insert_decision_log(&DecisionLogRecord {
                 decision_id: dec.decision_id,
                 symbol: sym.clone(),
@@ -1292,12 +1664,33 @@ impl EngineRuntime {
             });
 
             if matches!(dec.action, TradeAction::Wait) {
+                trace.terminal_stage = if signal.is_none() {
+                    "strategy".into()
+                } else if timing
+                    .as_ref()
+                    .map(|t| t.verdict != EntryTimingVerdict::ExecuteNow)
+                    .unwrap_or(false)
+                {
+                    "timing".into()
+                } else {
+                    "decision".into()
+                };
+                evaluations.push(trace);
                 continue;
             }
 
-            let Some(sig) = signal else { continue };
-            let Some(mut plan) = tp_plan else { continue };
-            let Some(thesis) = dec.thesis else { continue };
+            let Some(sig) = signal else {
+                evaluations.push(trace);
+                continue;
+            };
+            let Some(mut plan) = tp_plan else {
+                evaluations.push(trace);
+                continue;
+            };
+            let Some(thesis) = dec.thesis else {
+                evaluations.push(trace);
+                continue;
+            };
 
             let spec = self
                 .specs
@@ -1337,20 +1730,33 @@ impl EngineRuntime {
                 )
             };
 
+            trace.risk_approved = Some(approval.approved);
             if !approval.approved {
+                let rej = approval.rejection_reason.unwrap_or_default();
+                trace.terminal_stage = "risk".into();
+                trace.risk_rejection_reason = Some(rej.clone());
                 let _ = self.store.insert_decision_log(&DecisionLogRecord {
                     decision_id: Uuid::new_v4(),
                     symbol: sym.clone(),
                     action: "Wait".into(),
                     reason_code: "RISK_GATEWAY_REJECTED".into(),
-                    explanation: approval.rejection_reason.unwrap_or_default(),
+                    explanation: rej,
                     evidence_json: serde_json::json!({ "mode": approval.mode }),
                     created_at: Utc::now(),
                 });
+                evaluations.push(trace);
                 continue;
             }
 
-            let Some(sizing) = approval.sizing else { continue };
+            let Some(sizing) = approval.sizing else {
+                trace.terminal_stage = "risk".into();
+                evaluations.push(trace);
+                continue;
+            };
+            trace.sizing_notional_usdt = Some(sizing.notional_usdt);
+            trace.sizing_leverage = Some(sizing.leverage);
+            trace.sizing_risk_pct = Some(sizing.risk_pct_of_equity);
+            trace.sizing_partial_mode = Some(format!("{:?}", sizing.partial_exit_mode));
 
             // In Shadow mode, evaluate and record simulated signal on REAL live market data without placing live orders
             if self.config.engine.mode == domain::ExecutionMode::Shadow {
@@ -1386,7 +1792,18 @@ impl EngineRuntime {
                     }),
                     created_at: Utc::now(),
                 });
-                self.notifications.emit("SHADOW_SETUP", sym.clone(), None, note);
+                self.notifications.emit("SHADOW_SETUP", sym.clone(), None, note.clone());
+                self.push_live_event(
+                    "decision",
+                    "info",
+                    Some(sym.clone()),
+                    format!("Shadow signal {} ({})", sig.side, sig.strategy_id),
+                    note,
+                );
+                shadow_signals += 1;
+                trace.terminal_stage = "shadow".into();
+                trace.execution_outcome = Some("shadow_simulated".into());
+                evaluations.push(trace);
                 continue;
             }
 
@@ -1397,6 +1814,7 @@ impl EngineRuntime {
                 analysis.features.atr_pct,
                 analysis.regime.shock_detected,
             );
+            trace.routing_mode = Some(routing.reason.to_string());
             let key = format!("ent_{}_{}", sym, Uuid::new_v4().simple());
             match self
                 .execution
@@ -1468,7 +1886,21 @@ impl EngineRuntime {
                     );
                     self.notifications
                         .emit("SETUP", sym.clone(), Some(pos.position_id), setup_msg);
+                    self.push_live_event(
+                        "position",
+                        "success",
+                        Some(sym.clone()),
+                        format!("Opened {} {}x ({})", pos.side, pos.leverage, pos.strategy_id),
+                        format!(
+                            "Entry {} | Hard SL {} | TP1 {} | qty {}",
+                            pos.entry_price, pos.hard_sl, pos.tp_plan.tp1_price, pos.quantity
+                        ),
+                    );
                     self.bus.publish(EngineEvent::PositionOpened(pos));
+                    entries_executed += 1;
+                    trace.terminal_stage = "entered".into();
+                    trace.execution_outcome = Some("filled_with_hard_sl".into());
+                    evaluations.push(trace);
                 }
                 Ok(rep) if rep.emergency_closed_due_to_sl_failure => {
                     // Hard SL could not be installed and the position was
@@ -1490,9 +1922,23 @@ impl EngineRuntime {
                         Some(&self.parquet),
                         &self.metrics,
                     );
+                    self.push_live_event(
+                        "healing",
+                        "danger",
+                        Some(sym.clone()),
+                        "Emergency close on Hard SL rejection",
+                        "Halted entries via self-healing to prevent re-entry fee bleed",
+                    );
+                    trace.terminal_stage = "execution".into();
+                    trace.execution_outcome = Some("emergency_sl_failed".into());
+                    evaluations.push(trace);
                     break;
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    trace.terminal_stage = "execution".into();
+                    trace.execution_outcome = Some("zero_fill".into());
+                    evaluations.push(trace);
+                }
                 Err(e) => {
                     error!(symbol = %sym, error = %e, "Entry execution failed");
                     let mut healing = self.self_healing.write().unwrap();
@@ -1509,10 +1955,83 @@ impl EngineRuntime {
                         Some(&self.parquet),
                         &self.metrics,
                     );
+                    self.push_live_event(
+                        "healing",
+                        "warn",
+                        Some(sym.clone()),
+                        "Entry execution error",
+                        e.to_string(),
+                    );
+                    trace.terminal_stage = "execution".into();
+                    trace.execution_outcome = Some(format!("error: {e}"));
+                    evaluations.push(trace);
                 }
             }
         }
+
+        let eq = self.portfolio.read().unwrap().equity_usdt;
+        let cap = resolve_capital_profile(eq, &self.config.risk);
+        let mode = self.risk.read().unwrap().mode();
+        let funnel = self.latest_funnel.read().unwrap().clone();
+        let wl_cnt = self.pullback_watchlist.read().unwrap().len();
+        let duration_ms = cycle_timer.elapsed().as_millis() as u64;
+        self.record_pipeline_cycle(PipelineCycleTrace {
+            cycle_id,
+            started_at: cycle_started,
+            duration_ms,
+            paused_by_resource_guardian: false,
+            operational_mode: mode,
+            capital_tier: cap.tier,
+            equity_usdt: eq,
+            funnel: funnel.clone(),
+            evaluations,
+            pullback_watchlist_count: wl_cnt,
+            entries_executed,
+            shadow_signals,
+        });
+        if entries_executed > 0 || shadow_signals > 0 || cycle_id <= 3 || cycle_id.is_multiple_of(12) {
+            self.push_live_event(
+                "cycle",
+                if entries_executed > 0 { "success" } else { "info" },
+                None,
+                format!("Scan cycle #{cycle_id} complete ({duration_ms}ms)"),
+                format!(
+                    "{} tickers -> {} cand -> {} deep -> {} ranked | eval={} entries={} shadow={}",
+                    funnel.total_tickers_fetched,
+                    funnel.candidates_selected,
+                    funnel.deep_pool_count,
+                    funnel.ranked_opportunities,
+                    evaluated_count,
+                    entries_executed,
+                    shadow_signals
+                ),
+            );
+        }
         Ok(())
+    }
+
+    fn record_pipeline_cycle(&self, trace: PipelineCycleTrace) {
+        let summary = PipelineCycleSummary {
+            cycle_id: trace.cycle_id,
+            started_at: trace.started_at,
+            duration_ms: trace.duration_ms,
+            total_tickers: trace.funnel.total_tickers_fetched,
+            candidates_selected: trace.funnel.candidates_selected,
+            deep_pool_count: trace.funnel.deep_pool_count,
+            ranked_count: trace.funnel.ranked_opportunities,
+            evaluated_count: trace.evaluations.len(),
+            entries_executed: trace.entries_executed,
+            shadow_signals: trace.shadow_signals,
+            paused_by_resource_guardian: trace.paused_by_resource_guardian,
+            operational_mode: trace.operational_mode,
+            breadth_regime: trace.funnel.breadth.breadth_regime,
+        };
+        *self.latest_cycle.write().unwrap() = Some(trace);
+        let mut hist = self.recent_cycles.write().unwrap();
+        if hist.len() >= 24 {
+            hist.pop_front();
+        }
+        hist.push_back(summary);
     }
 
     pub fn collect_mark_prices(&self) -> HashMap<Symbol, Decimal> {
@@ -1657,26 +2176,329 @@ impl EngineRuntime {
         self.store.list_recent_notifications(limit).unwrap_or_default()
     }
 
-    /// Runs an on-demand realistic backtest (used by OpenAPI `/api/v1/research/backtest` & CLI).
-    pub fn run_ondemand_backtest(&self, symbol: &Symbol, days: u32) -> BacktestReport {
-        let candles = {
-            let md = self.market_data.read().unwrap();
-            md.get(symbol)
+    /// Runs an on-demand realistic backtest prioritizing persisted Parquet Zstd history,
+    /// then in-memory live ring buffer candles, and finally bounded synthetic fallback.
+    pub fn run_ondemand_backtest_with_source(
+        &self,
+        symbol: &Symbol,
+        days: u32,
+    ) -> (BacktestReport, &'static str, usize) {
+        let target_bars = (days.clamp(3, 90) as usize * 288).clamp(120, 2000);
+        let parquet_candles = self
+            .parquet
+            .read_candles_for_symbol(symbol, Timeframe::M5, target_bars)
+            .unwrap_or_default();
+        let (candles, source) = if parquet_candles.len() >= 80 {
+            (parquet_candles, "parquet_historical")
+        } else {
+            let mem = self
+                .market_data
+                .read()
+                .unwrap()
+                .get(symbol)
                 .and_then(|s| s.candles_by_tf.get(&Timeframe::M5))
                 .map(|b| b.as_vec())
-                .filter(|v| v.len() >= 80)
-                .unwrap_or_else(|| {
-                    let bars = (days.clamp(3, 90) as usize * 12).clamp(120, 900);
-                    generate_synthetic_candles(symbol.as_str(), Timeframe::M5, bars, 50_000.0, 0.0004, 0.004)
-                })
+                .unwrap_or_default();
+            if mem.len() >= 80 {
+                (mem, "live_ring_buffer")
+            } else {
+                let bars = (days.clamp(3, 90) as usize * 12).clamp(120, 900);
+                (
+                    generate_synthetic_candles(
+                        symbol.as_str(),
+                        Timeframe::M5,
+                        bars,
+                        50_000.0,
+                        0.0004,
+                        0.004,
+                    ),
+                    "synthetic_fallback",
+                )
+            }
         };
+        let bars_loaded = candles.len();
         let cfg = BacktestConfig {
             symbol: symbol.clone(),
             initial_equity_usdt: self.config.engine.initial_equity_usdt,
             cost_model: ExecutionCostModel::default(),
             warmup_bars: 30,
         };
-        run_backtest(&candles, &cfg, &self.config.risk, None)
+        (
+            run_backtest(&candles, &cfg, &self.config.risk, None),
+            source,
+            bars_loaded,
+        )
+    }
+
+    /// Runs an on-demand realistic backtest (used by OpenAPI `/api/v1/research/backtest` & CLI).
+    pub fn run_ondemand_backtest(&self, symbol: &Symbol, days: u32) -> BacktestReport {
+        self.run_ondemand_backtest_with_source(symbol, days).0
+    }
+
+    pub fn recent_counterfactuals(&self, limit: usize) -> Vec<StoredCounterfactual> {
+        self.store
+            .list_recent_counterfactuals(limit)
+            .unwrap_or_default()
+    }
+
+    /// Builds a single complete, glass-box Observatory snapshot covering every stage
+    /// from Broad 500 pair scanning to active guardian protection and post-trade learning.
+    pub fn observatory_snapshot(&self) -> ObservatorySnapshot {
+        let health = self.system_health();
+        let portfolio = self.portfolio_snapshot();
+        let performance = self.performance_summary();
+        let learning = self.learning_summary();
+        let strategy_candidates = self.strategy_candidates();
+        let strategy_proposals = self.store.list_strategy_proposals(30).unwrap_or_default();
+        let active_positions = self.active_positions();
+        let pullback_watchlist = self.pullback_watchlist.read().unwrap().list();
+        let latest_cycle = self.latest_cycle.read().unwrap().clone();
+        let recent_cycles: Vec<PipelineCycleSummary> =
+            self.recent_cycles.read().unwrap().iter().rev().cloned().collect();
+        let recent_decisions = self
+            .store
+            .list_recent_decisions(None, 50)
+            .unwrap_or_default();
+        let recent_trades = self.store.list_recent_trades(40).unwrap_or_default();
+        let recent_counterfactuals = self
+            .store
+            .list_recent_counterfactuals(40)
+            .unwrap_or_default();
+        let recent_orders = self.store.list_recent_orders(50).unwrap_or_default();
+        let recent_notifications = self.recent_notifications(30);
+        let last_reconciliation = self.last_reconciliation.read().unwrap().clone();
+        let recent_healing: Vec<self_healing::HealingActionRecord> = self
+            .self_healing
+            .read()
+            .unwrap()
+            .recent_actions()
+            .iter()
+            .rev()
+            .take(30)
+            .cloned()
+            .collect();
+        let live_feed: Vec<LiveEventFeedItem> =
+            self.live_feed.read().unwrap().iter().rev().take(80).cloned().collect();
+
+        let open_syms: std::collections::HashSet<Symbol> =
+            active_positions.iter().map(|p| p.symbol.clone()).collect();
+        let wl_syms: std::collections::HashSet<Symbol> =
+            pullback_watchlist.iter().map(|w| w.symbol.clone()).collect();
+
+        // Only inspect symbols that actually hold live market data (candles/orderbook) or open/watchlist state.
+        // Skipping ~450 spec-only shells keeps 1.2s SSE Observatory snapshots ultra-light on 2-core VPS!
+        struct ActiveSymMeta {
+            symbol: Symbol,
+            last_price: Option<Decimal>,
+            quarantined: bool,
+            quarantine_reason: Option<String>,
+            last_update_utc: chrono::DateTime<Utc>,
+        }
+        let mut active_syms: Vec<ActiveSymMeta> = Vec::new();
+        {
+            let md = self.market_data.read().unwrap();
+            for sym in md.all_symbols() {
+                if let Some(st) = md.get(&sym) {
+                    let has_candles = st
+                        .candles_by_tf
+                        .get(&Timeframe::M5)
+                        .map(|b| !b.is_empty())
+                        .unwrap_or(false);
+                    let has_live = has_candles
+                        || st.order_book.is_some()
+                        || open_syms.contains(&sym)
+                        || wl_syms.contains(&sym);
+                    if !has_live {
+                        continue;
+                    }
+                    active_syms.push(ActiveSymMeta {
+                        symbol: sym,
+                        last_price: st.latest_price(),
+                        quarantined: st.quarantined,
+                        quarantine_reason: st.quarantine_reason.clone(),
+                        last_update_utc: st.last_update_utc,
+                    });
+                }
+            }
+        }
+        // Keep most recently updated + open/watchlist symbols bounded to at most 40 per SSE frame
+        active_syms.sort_by(|a, b| {
+            open_syms
+                .contains(&b.symbol)
+                .cmp(&open_syms.contains(&a.symbol))
+                .then_with(|| wl_syms.contains(&b.symbol).cmp(&wl_syms.contains(&a.symbol)))
+                .then_with(|| b.last_update_utc.cmp(&a.last_update_utc))
+        });
+        active_syms.truncate(40);
+
+        let mut tracked_symbols = Vec::with_capacity(active_syms.len());
+        for meta in active_syms {
+            let sym = meta.symbol;
+            let last_price = meta.last_price;
+            let quarantined = meta.quarantined;
+            let quarantine_reason = meta.quarantine_reason;
+            let last_update_utc = meta.last_update_utc;
+            let analysis = self.analyze_symbol(&sym).ok();
+            tracked_symbols.push(SymbolStatusSummary {
+                has_open_position: open_syms.contains(&sym),
+                in_pullback_watchlist: wl_syms.contains(&sym),
+                symbol: sym,
+                last_price,
+                regime: analysis.as_ref().map(|a| a.regime.regime),
+                preferred_side: analysis.as_ref().and_then(|a| a.prediction.preferred_side),
+                confidence: analysis
+                    .as_ref()
+                    .map(|a| a.prediction.directional_confidence_0_100)
+                    .unwrap_or(0.0),
+                uncertainty: analysis
+                    .as_ref()
+                    .map(|a| a.prediction.uncertainty_score)
+                    .unwrap_or(1.0),
+                spread_bps: analysis
+                    .as_ref()
+                    .map(|a| a.liquidity.spread_bps)
+                    .unwrap_or(0.0),
+                funding_rate_bps: analysis
+                    .as_ref()
+                    .map(|a| a.derivatives.funding_rate_bps)
+                    .unwrap_or(0.0),
+                short_squeeze_score: analysis
+                    .as_ref()
+                    .map(|a| a.derivatives.short_squeeze_score)
+                    .unwrap_or(0.0),
+                long_squeeze_score: analysis
+                    .as_ref()
+                    .map(|a| a.derivatives.long_squeeze_score)
+                    .unwrap_or(0.0),
+                quarantined,
+                quarantine_reason,
+                last_update_utc,
+            });
+        }
+        tracked_symbols.sort_by(|a, b| {
+            b.has_open_position
+                .cmp(&a.has_open_position)
+                .then_with(|| b.in_pullback_watchlist.cmp(&a.in_pullback_watchlist))
+                .then_with(|| {
+                    b.confidence
+                        .partial_cmp(&a.confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+
+        ObservatorySnapshot {
+            health,
+            portfolio,
+            risk_limits: self.config.risk.clone(),
+            performance,
+            learning,
+            strategy_candidates,
+            strategy_proposals,
+            active_positions,
+            pullback_watchlist,
+            latest_cycle,
+            recent_cycles,
+            recent_decisions,
+            recent_trades,
+            recent_counterfactuals,
+            recent_orders,
+            recent_notifications,
+            last_reconciliation,
+            recent_healing,
+            live_feed,
+            tracked_symbols,
+            ws_fast_path_wakeups: self.ws_fast_path_wakeups.load(Ordering::Relaxed),
+            server_time_utc: Utc::now(),
+        }
+    }
+
+    /// Returns live OHLCV candles, L2 order book, recent ticks/liquidations, full quant analysis,
+    /// and any open position / pullback setup for deep per-symbol chart inspection.
+    pub fn symbol_chart_payload(&self, symbol: &Symbol) -> Result<SymbolChartPayload, DomainError> {
+        let analysis = self.analyze_symbol(symbol)?;
+        let (
+            candles_5m,
+            candles_1h,
+            order_book,
+            recent_trades,
+            recent_liquidations,
+            quarantined,
+            quarantine_reason,
+            last_update_utc,
+        ) = {
+            let md = self.market_data.read().unwrap();
+            let st = md
+                .get(symbol)
+                .ok_or_else(|| DomainError::StaleData(format!("No market state for {symbol}")))?;
+            let mut c5 = st
+                .candles_by_tf
+                .get(&Timeframe::M5)
+                .map(|b| b.as_vec())
+                .unwrap_or_default();
+            if c5.len() > 160 {
+                c5.drain(0..c5.len() - 160);
+            }
+            let mut c1 = st
+                .candles_by_tf
+                .get(&Timeframe::H1)
+                .map(|b| b.as_vec())
+                .unwrap_or_default();
+            if c1.len() > 48 {
+                c1.drain(0..c1.len() - 48);
+            }
+            let ob = st.order_book.as_ref().map(|b| b.to_snapshot(15));
+            let mut tr = st.trades.as_vec();
+            if tr.len() > 40 {
+                tr.drain(0..tr.len() - 40);
+            }
+            tr.reverse();
+            let mut lq = st.liquidations.as_vec();
+            if lq.len() > 20 {
+                lq.drain(0..lq.len() - 20);
+            }
+            lq.reverse();
+            (
+                c5,
+                c1,
+                ob,
+                tr,
+                lq,
+                st.quarantined,
+                st.quarantine_reason.clone(),
+                Some(st.last_update_utc),
+            )
+        };
+        let active_position = self
+            .portfolio
+            .read()
+            .unwrap()
+            .open_positions
+            .get(symbol)
+            .cloned();
+        let pending_pullback = self
+            .pullback_watchlist
+            .read()
+            .unwrap()
+            .list()
+            .into_iter()
+            .find(|w| &w.symbol == symbol);
+        let contract_spec = self.specs.read().unwrap().get(symbol).cloned();
+
+        Ok(SymbolChartPayload {
+            symbol: symbol.clone(),
+            candles_5m,
+            candles_1h,
+            order_book,
+            recent_trades,
+            recent_liquidations,
+            analysis,
+            active_position,
+            pending_pullback,
+            contract_spec,
+            quarantined,
+            quarantine_reason,
+            last_update_utc,
+        })
     }
 
     pub fn create_strategy_proposal(

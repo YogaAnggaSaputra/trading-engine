@@ -9,6 +9,17 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/api/v1/counterfactuals/recent": {
+      "get": {
+        "tags": [],
+        "operationId": "get_recent_counterfactuals",
+        "responses": {
+          "200": {
+            "description": "Persisted post-trade counterfactual alternative exit comparisons"
+          }
+        }
+      }
+    },
     "/api/v1/diagnostics/no-entry": {
       "get": {
         "tags": [],

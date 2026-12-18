@@ -29,6 +29,8 @@ pub struct ReconciliationReport {
     pub missing_sl_restored: usize,
     pub duplicate_orders_canceled: usize,
     pub actions: Vec<String>,
+    #[serde(default)]
+    pub closed_trades: Vec<TradeRecord>,
     pub executed_at: DateTime<Utc>,
 }
 
@@ -71,6 +73,7 @@ impl ReconciliationEngine {
         let mut stale_closed = 0usize;
         let mut sl_restored = 0usize;
         let mut dup_canceled = 0usize;
+        let mut closed_trades: Vec<TradeRecord> = Vec::new();
 
         // 1. Recover persisted FSM state from SQLite WAL (handles abrupt VPS restart!)
         let persisted = self.store.load_open_positions()?;
@@ -98,48 +101,48 @@ impl ReconciliationEngine {
                 .unwrap_or_else(|| ContractSpec::default_usdt_perp(sym.as_str()));
             match exch_map.get(&sym) {
                 None => {
-                    // Position already closed on exchange (e.g. SL/exit executed during VPS downtime or disconnect)
+                    // Position already closed on exchange (e.g. Hard SL, Trailing SL, or Windfall TP Ceiling
+                    // triggered between guardian ticks or during VPS downtime).
                     if let Some(mut pos) = book.open_positions.remove(&sym) {
-                        // Record the trade: exchange-side SL/TP closes used to
-                        // vanish without a trades row or CLOSE notification.
                         let exit_px = pos.active_sl;
-                        let gross = (exit_px - pos.entry_price) * pos.side.sign() * pos.quantity;
-                        let _ = self.store.insert_trade(&TradeRecord {
-                            trade_id: Uuid::new_v4(),
-                            position_id: pos.position_id,
-                            symbol: pos.symbol.clone(),
-                            side: pos.side,
-                            strategy_id: pos.strategy_id.clone(),
-                            regime: pos.thesis.regime_at_entry,
-                            entry_price: pos.entry_price,
-                            final_exit_price: exit_px,
-                            quantity: pos.quantity,
-                            leverage: pos.leverage,
-                            tp_source: "exchange_side_close".into(),
-                            exit_reason: ExitMechanism::HardStopLoss,
-                            gross_pnl: gross,
-                            fees: pos.fees_paid,
-                            funding: pos.funding_paid,
-                            slippage_cost: Decimal::ZERO,
-                            net_pnl: gross - pos.fees_paid - pos.funding_paid,
-                            net_pnl_pct: Decimal::ZERO,
-                            r_multiple: Decimal::ZERO,
-                            mfe_r: pos.mfe_r,
-                            mae_r: pos.mae_r,
-                            duration_secs: (Utc::now() - pos.opened_at).num_seconds(),
-                            partial_summary: "closed_on_exchange_reconciled".into(),
-                            attribution: serde_json::json!({"source": "reconciliation"}),
-                            opened_at: pos.opened_at,
-                            closed_at: Utc::now(),
-                        });
-                        pos.remaining_quantity = Decimal::ZERO;
-                        pos.stage = LifecycleStage::PostTrade;
-                        pos.closed_at = Some(Utc::now());
-                        pos.updated_at = Utc::now();
+                        let tightened_stop = match pos.side {
+                            Side::Long => pos.active_sl > pos.hard_sl,
+                            Side::Short => pos.active_sl < pos.hard_sl,
+                        };
+                        let mechanism = if tightened_stop {
+                            ExitMechanism::AdaptiveTrailing
+                        } else {
+                            ExitMechanism::HardStopLoss
+                        };
+                        let est_exit_fee = ((pos.remaining_quantity * exit_px)
+                            * Decimal::new(50, 1)
+                            / Decimal::new(10_000, 0))
+                        .round_dp(6);
+                        let regime_at_entry = pos.thesis.regime_at_entry;
+                        let mut record = PositionLifecycleFsm::finalize_trade(
+                            &mut pos,
+                            exit_px,
+                            est_exit_fee,
+                            Decimal::ZERO,
+                            mechanism,
+                            regime_at_entry,
+                            serde_json::json!({
+                                "source": "reconciliation",
+                                "exchange_side_close": true,
+                                "exit_price_basis": "active_sl_snapshot"
+                            }),
+                        );
+                        record.tp_source = "exchange_side_close".into();
+                        record.partial_summary = format!(
+                            "{} (reconciled exchange-side close)",
+                            record.partial_summary
+                        );
+                        let _ = self.store.insert_trade(&record);
                         let _ = self.store.upsert_position(&pos);
+                        closed_trades.push(record);
                         stale_closed += 1;
                         actions.push(format!(
-                            "Closed stale local position on {sym} (confirmed flat on exchange)"
+                            "Closed stale local position on {sym} (confirmed flat on exchange; recorded reconciled trade)"
                         ));
                     }
                 }
@@ -435,6 +438,7 @@ impl ReconciliationEngine {
             missing_sl_restored: sl_restored,
             duplicate_orders_canceled: dup_canceled,
             actions,
+            closed_trades,
             executed_at: Utc::now(),
         })
     }

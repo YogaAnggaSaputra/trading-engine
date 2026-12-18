@@ -3209,3 +3209,301 @@ async fn uncertainty_top2_margin_depth20_snapshot_and_quarantined_scan_fallback(
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Regression: Parquet same-day merge preserves earlier bars without overwriting & `read_candles_for_symbol`
+/// loads chronological history across multiple daily partitions.
+#[test]
+fn regression_parquet_daily_merge_and_symbol_history_loader() {
+    let tmp = std::env::temp_dir().join(format!("pq_merge_{}", Uuid::new_v4().simple()));
+    let store = ParquetHistoricalStore::new(&tmp, 30).unwrap();
+    let sym = Symbol::new("BTCUSDT");
+    let all = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 60, 90_000.0, 0.0004, 0.002);
+
+    // Write first 25 bars into day 1, then overlapping bars 15..40 into the SAME day 1 partition
+    store
+        .write_candles(&sym, Timeframe::M5, "20261217", &all[0..25])
+        .unwrap();
+    store
+        .write_candles(&sym, Timeframe::M5, "20261217", &all[15..40])
+        .unwrap();
+    // Write bars 40..60 into day 2
+    store
+        .write_candles(&sym, Timeframe::M5, "20261218", &all[40..60])
+        .unwrap();
+
+    let loaded = store.read_candles_for_symbol(&sym, Timeframe::M5, 500).unwrap();
+    assert_eq!(
+        loaded.len(),
+        60,
+        "Same-day Parquet merge + multi-day read must retain all 60 unique bars without clobbering"
+    );
+    for w in loaded.windows(2) {
+        assert!(w[0].open_time < w[1].open_time, "Candles must remain strictly chronological");
+    }
+
+    let capped = store.read_candles_for_symbol(&sym, Timeframe::M5, 15).unwrap();
+    assert_eq!(capped.len(), 15);
+    assert_eq!(
+        capped.last().unwrap().open_time.timestamp_millis(),
+        all[59].open_time.timestamp_millis()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Regression: Counterfactual SQLite persistence + Reconciled Exchange-Side Close computes real
+/// `net_pnl_pct` / `r_multiple`, feeds `AdaptiveLearningEngine`, and emits a `CLOSE` notification.
+#[tokio::test]
+async fn regression_reconciled_exchange_close_feeds_learning_and_counterfactual_persists() {
+    let tmp = std::env::temp_dir().join(format!("recon_learn_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10_000, 0),
+        &["BTCUSDT".into(), "ETHUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    // 1. Verify counterfactual persistence round-trip
+    let cf_trade_id = Uuid::new_v4();
+    store
+        .insert_counterfactual(&persistence::StoredCounterfactual {
+            cf_id: Uuid::new_v4(),
+            trade_id: cf_trade_id,
+            symbol: Symbol::new("BTCUSDT"),
+            actual_net_r: 1.45,
+            tp1_full_r: 1.10,
+            tp2_full_r: 1.85,
+            trailing_only_r: 1.60,
+            hold_tp3_r: 2.15,
+            no_trade_r: 0.0,
+            best_alternative: "HOLD_TP3".into(),
+            regret_r: 0.70,
+            created_at: Utc::now(),
+        })
+        .unwrap();
+    let cfs = rt.recent_counterfactuals(10);
+    assert_eq!(cfs.len(), 1);
+    assert_eq!(cfs[0].trade_id, cf_trade_id);
+    assert_eq!(cfs[0].best_alternative, "HOLD_TP3");
+
+    // 2. Insert a tracked local open position while exchange already has 0 position (simulating
+    //    exchange-side Hard SL or Trailing SL fill before guardian tick)
+    let entry_px = Decimal::new(90_000, 0);
+    let hard_sl = Decimal::new(88_000, 0);
+    let tp_plan = domain::TpPlan {
+        tp1_price: Decimal::new(92_500, 0),
+        tp1_close_pct: Decimal::new(40, 0),
+        tp1_first_passage_prob: 0.62,
+        tp2_price: Decimal::new(95_000, 0),
+        tp2_close_pct: Decimal::new(35, 0),
+        tp2_first_passage_prob: 0.41,
+        tp3_price: Decimal::new(98_000, 0),
+        tp3_close_pct: Decimal::new(25, 0),
+        tp3_first_passage_prob: 0.24,
+        expected_rr: Decimal::new(25, 1),
+    };
+    let thesis = domain::TradeThesis {
+        thesis_id: Uuid::new_v4(),
+        strategy_id: "trend_continuation_v1".into(),
+        regime_at_entry: MarketRegime::Trending,
+        rationale: "Recon close test".into(),
+        structural_invalidation_price: hard_sl,
+        min_momentum_score: 20.0,
+        min_order_flow_alignment: -0.3,
+        max_hold_secs: 3600,
+        created_at: Utc::now(),
+        current_health: domain::ThesisHealth::Intact,
+        invalidation_reasons: vec![],
+    };
+    let mut pos = PositionLifecycleFsm::open_position(
+        Symbol::new("BTCUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry_px,
+        Decimal::new(1, 1), // 0.1 BTC
+        Decimal::new(3, 0),
+        hard_sl,
+        tp_plan,
+        thesis,
+        Decimal::new(45, 1), // $4.50 fee
+    );
+    // Simulate active SL had already trailed into profit at $91,500 when exchange closed it
+    pos.active_sl = Decimal::new(91_500, 0);
+    store.upsert_position(&pos).unwrap();
+    rt.portfolio
+        .write()
+        .unwrap()
+        .open_positions
+        .insert(pos.symbol.clone(), pos);
+    // Set current price near trailed stop so reconciliation sees the profitable exit
+    paper.set_price(&Symbol::new("BTCUSDT"), Decimal::new(91_500, 0));
+
+    let recon = rt.run_reconciliation().await.unwrap();
+    assert_eq!(recon.closed_trades.len(), 1);
+    let closed = &recon.closed_trades[0];
+    assert_eq!(closed.exit_reason, ExitMechanism::AdaptiveTrailing);
+    assert!(
+        closed.r_multiple > Decimal::ZERO,
+        "Reconciled profitable trailing close must compute positive r_multiple, got {}",
+        closed.r_multiple
+    );
+    assert!(
+        closed.net_pnl_pct > Decimal::ZERO,
+        "Reconciled profitable trailing close must compute positive net_pnl_pct, got {}",
+        closed.net_pnl_pct
+    );
+
+    // Learning engine & notification service must both have ingested the reconciled close!
+    let learn_summary = rt.learning.read().unwrap().summary();
+    assert_eq!(
+        learn_summary.total_trades_learned, 1,
+        "Reconciled exchange-side close MUST feed AdaptiveLearningEngine"
+    );
+    let notifs = store.list_recent_notifications(10).unwrap();
+    assert!(
+        notifs.iter().any(|n| n.kind == "CLOSE" && n.symbol.as_str() == "BTCUSDT"),
+        "Reconciled exchange-side close MUST emit a CLOSE notification"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Regression: Live Observatory Tailscale network gating (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, loopback)
+/// plus end-to-end PipelineCycleTrace & `/ui/api/snapshot` + `/ui/api/market/{pair}/chart` payloads.
+#[tokio::test]
+async fn regression_observatory_tailscale_gate_and_live_pipeline_trace() {
+    use api::observatory::is_tailscale_or_loopback;
+    use std::net::IpAddr;
+
+    // 1. Tailscale & loopback IP allowlist boundaries
+    for allowed in [
+        "127.0.0.1",
+        "::1",
+        "100.64.0.1",
+        "100.100.100.100",
+        "100.127.255.254",
+        "fd7a:115c:a1e0::1",
+        "::ffff:100.88.12.4",
+    ] {
+        let ip: IpAddr = allowed.parse().unwrap();
+        assert!(is_tailscale_or_loopback(ip), "{allowed} MUST be allowed");
+    }
+    for blocked in [
+        "8.8.8.8",
+        "1.1.1.1",
+        "192.168.1.10",
+        "10.0.0.5",
+        "100.63.255.255",
+        "100.128.0.1",
+        "2001:4860:4860::8888",
+    ] {
+        let ip: IpAddr = blocked.parse().unwrap();
+        assert!(!is_tailscale_or_loopback(ip), "{blocked} MUST be rejected");
+    }
+
+    // 2. End-to-end runtime pipeline trace + Tailscale-gated `/ui/api/*` endpoints
+    let tmp = std::env::temp_dir().join(format!("obs_ui_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10_000, 0),
+        &cfg.exchange.universe,
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+    rt.run_entry_scan_cycle().await.unwrap();
+
+    // Spec-only symbols with zero live candles/orderbook must NOT bloat tracked_symbols on 1.2s SSE ticks
+    rt.market_data
+        .write()
+        .unwrap()
+        .update_contract_spec(ContractSpec::default_usdt_perp("EMPTYONLYUSDT"));
+    let snap = rt.observatory_snapshot();
+    assert!(snap.latest_cycle.is_some(), "Entry scan cycle must emit PipelineCycleTrace");
+    assert!(!snap.tracked_symbols.is_empty(), "Tracked symbols summary must be populated");
+    assert!(
+        !snap.tracked_symbols.iter().any(|s| s.symbol.as_str() == "EMPTYONLYUSDT"),
+        "Spec-only shells without live candles/orderbook must be excluded from tracked_symbols"
+    );
+
+    let app = build_router(ApiState::new(
+        rt,
+        Arc::new(RwLock::new(AuthRegistry::default())),
+        true,
+        60,
+        60,
+    ));
+
+    // Direct public TCP peer attempting X-Forwarded-For spoofing MUST be rejected with 403!
+    let mut spoof_req = Request::builder()
+        .uri("/ui/api/snapshot")
+        .header("x-forwarded-for", "127.0.0.1")
+        .body(Body::empty())
+        .unwrap();
+    spoof_req.extensions_mut().insert(axum::extract::ConnectInfo(
+        "203.0.113.42:54321".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let r_spoof = app.clone().oneshot(spoof_req).await.unwrap();
+    assert_eq!(
+        r_spoof.status(),
+        StatusCode::FORBIDDEN,
+        "Public direct TCP peer must NEVER bypass Tailscale gate via spoofed X-Forwarded-For"
+    );
+
+    // Public IP forwarded header MUST be rejected with 403
+    let r_public = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/api/snapshot")
+                .header("x-forwarded-for", "8.8.8.8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_public.status(), StatusCode::FORBIDDEN);
+
+    // Tailscale IP forwarded header MUST succeed with 200 and live pipeline snapshot
+    let r_ts = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/api/snapshot")
+                .header("x-forwarded-for", "100.77.12.5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ts.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(r_ts.into_body(), 2 * 1024 * 1024)
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(parsed["viewer"]["network"], "tailscale-direct");
+    assert_eq!(parsed["viewer"]["read_only_core"], true);
+    assert!(parsed["data"]["latest_cycle"]["funnel"]["total_tickers_fetched"].is_number());
+
+    // Market chart payload for BTCUSDT returns real OHLCV candles + quantitative levels
+    let r_chart = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ui/api/market/BTCUSDT/chart")
+                .header("x-forwarded-for", "100.77.12.5")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_chart.status(), StatusCode::OK);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
