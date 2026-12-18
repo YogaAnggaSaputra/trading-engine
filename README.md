@@ -15,6 +15,22 @@ designed to run 24/7 headless on a small VPS (2 cores / 4 GB RAM).
 
 ---
 
+## Table of Contents
+
+- [Overview](#overview)
+- [Features](#features)
+- [How It Works](#how-it-works)
+- [Repository Layout](#repository-layout)
+- [Quick Start](#quick-start)
+- [Configuration](#configuration)
+- [Observatory UI](#observatory-ui)
+- [Deployment](#deployment)
+- [Safety Design](#safety-design)
+- [Documentation](#documentation)
+- [Contributing](#contributing)
+- [Disclaimer](#disclaimer)
+- [License](#license)
+
 ## Overview
 
 The engine continuously scans the Binance USDⓈ-M Futures universe, evaluates
@@ -27,6 +43,30 @@ A built-in **Observatory UI** (React/TypeScript, served by the daemon itself)
 visualises the whole pipeline live over a private Tailscale network, and an
 **OpenAPI gateway** exposes health, portfolio, and diagnostics endpoints
 protected by Bearer token + HMAC-SHA256.
+
+## Features
+
+- **Autonomous scanning** — 700+ USDT perpetual pairs filtered by hygiene,
+  liquidity, and movement every scan cycle (5 seconds by default)
+- **Layered decision gates** — uncertainty, regime-matched strategies,
+  anti-FOMO timing, risk/reward, and a fused confidence score; most
+  candidates are rejected, by design
+- **Capital-aware sizing** — Kelly-influenced position sizing with tiers
+  that adapt risk, leverage, and partial exits to account equity, down to
+  single-digit USDT balances
+- **Exchange-side protection** — hard SL/TP resting on Binance via the Algo
+  Order API, break-even at +0.7R, adaptive trailing beyond +1.25R
+- **Self-healing operations** — order-book quarantine and recovery,
+  rate-limit-aware refresh, clock-drift correction, continuous
+  reconciliation against the exchange
+- **Full audit trail** — every prediction, decision, order, and trade is
+  persisted to SQLite; counterfactual outcomes are tracked for review
+- **Live Observatory UI** — private Tailscale-only dashboard showing the
+  scanner funnel, quant analysis, and position guardian in real time
+- **Research worker** — walk-forward validation and rule-based strategy
+  evolution on a bounded schedule, with human approval for promotion
+- **Paper mode** — the full pipeline runs against synthetic data with zero
+  exchange exposure
 
 ## How It Works
 
@@ -200,6 +240,18 @@ See [`deployment/`](deployment/) and [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 - [`docs/VPS-CAPACITY-TUNING.md`](docs/VPS-CAPACITY-TUNING.md) — sizing for small VPS instances
 - [`docs/RUNBOOK.md`](docs/RUNBOOK.md) — operations runbook
 - [`DESIGN.md`](DESIGN.md) · [`PRODUCT.md`](PRODUCT.md) — design and product notes
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR:
+
+1. Run `cargo test --workspace` and make sure the full suite passes,
+   including the crisis simulations and property-based invariants.
+2. Keep changes focused — one behavioural change per PR, with the
+   reasoning and any simulation/backtest evidence in the description.
+3. Never commit credentials, `.env` files, or production configuration.
+4. Risk-related changes (thresholds, sizing, leverage, kill-switch
+   behaviour) need data to justify them, not just intuition.
 
 ## Disclaimer
 
