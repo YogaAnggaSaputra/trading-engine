@@ -1,33 +1,207 @@
-# Fully Autonomous Predictive Quantitative Trading Engine (Binance Futures)
+<div align="center">
 
-**100% Code-Driven Rust Modular Monolith · Zero AI/ML/LLM Dependency · 0 Token Cost · 24/7 Headless VPS (2 Core / 4 GB RAM / 60 GB Storage) · OpenAPI Connector for Muse from Meta**
+# Trading Engine
 
-## Workspace Layout
-- `apps/daemon` (`trading-engine-daemon`) — 24/7 headless trading daemon + OpenAPI REST gateway
-- `apps/cli` (`trading-engine-cli`) — Local operator CLI (config validation, OpenAPI export, backtest, walk-forward, strategy approval, credential generation)
-- `apps/research-worker` (`trading-engine-research`) — On-demand resource-bounded P6–P7 worker (DuckDB/Parquet analytics, Walk-Forward, Rule-Based Strategy Evolution)
-- `crates/` — All 37 internal modular monolith crates per PRD Architecture (`domain`, `runtime`, `event-bus`, `exchange-adapter`, `market-data`, `market-structure`, `order-flow`, `derivatives`, `liquidity`, `statistics`, `quantitative`, `prediction`, `regime`, `opportunity`, `decision`, `strategy`, `strategy-evolution`, `adaptive-learning`, `entry-intelligence`, `exit-intelligence`, `profit-protection`, `capital-management`, `portfolio`, `risk`, `execution`, `reconciliation`, `position`, `backtesting`, `simulation`, `counterfactual`, `validation`, `accountability`, `persistence`, `resource-guardian`, `self-healing`, `security`, `observability`, `notification`, `api`)
-- `migrations/001_initial.sql` — SQLite WAL operational schema
-- `config/` — `default.toml` & `production.toml.example`
-- `tests/integration-suite` — All **15 Crisis Simulation Scenarios**, **Property-Based Invariants (`proptest`)**, and **Muse OpenAPI Security Matrix Tests**
-- `benchmarks/engine-bench` — `criterion` micro-benchmarks for VPS latency/CPU verification
-- `deployment/` — Hardened Systemd units, Caddyfile, and VPS setup script
-- `scripts/` & `docs/` — Operational scripts, Binance Futures spec, Muse OpenAPI connector guide, VPS tuning, and runbook
+**Fully autonomous predictive quantitative trading engine for Binance Futures**
 
-## Quick Commands
+A 100% code-driven Rust modular monolith — no AI/ML/LLM dependency, no token cost,
+designed to run 24/7 headless on a small VPS (2 cores / 4 GB RAM).
+
+[![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://www.rust-lang.org/)
+[![Binance Futures](https://img.shields.io/badge/Exchange-Binance%20Futures-F0B90B?logo=binance)](https://www.binance.com/en/futures)
+[![License](https://img.shields.io/badge/License-Private-red)](#license)
+
+</div>
+
+---
+
+## Overview
+
+The engine continuously scans the Binance USDⓈ-M Futures universe, evaluates
+candidates through a layered decision pipeline, and manages positions end-to-end:
+entry, exchange-side stop-loss / take-profit, break-even and trailing protection,
+reconciliation, and post-trade analysis. Every decision is deterministic,
+auditable, and recorded — the system would rather wait than force a trade.
+
+A built-in **Observatory UI** (React/TypeScript, served by the daemon itself)
+visualises the whole pipeline live over a private Tailscale network, and an
+**OpenAPI gateway** exposes health, portfolio, and diagnostics endpoints
+protected by Bearer token + HMAC-SHA256.
+
+## How It Works
+
+```text
+776 USDT pairs
+   │  hygiene · liquidity (≥ 25M USDT / 24h) · movement filters
+   ▼
+Top 50 candidates
+   │  deep scan: top 5 + configured universe, full quant analysis
+   ▼
+Size-eligibility filter
+   │  ATR-based stop must size above the exchange minimum notional
+   ▼
+Decision gates
+   │  uncertainty → strategy/regime match → timing → risk/reward → fused score
+   ▼
+Risk gateway & Kelly sizing ──► order execution (Algo Order API SL/TP)
+   │
+   ▼
+Position guardian: break-even at 0.7R · adaptive trailing · reconciliation
+```
+
+### Decision pipeline highlights
+
+- **Regime detection** — HMM 3-state, Hurst exponent, ADX, change-point metrics
+- **Probabilistic prediction** — Bayesian scenario probabilities with a
+  top-2 margin uncertainty score; entries require uncertainty ≤ 0.55
+- **Strategies** — trend continuation, mean reversion, breakout volatility,
+  squeeze reversal, each gated to its matching market regime
+- **Capital tiers** — risk, leverage, exposure, and partial-exit behaviour
+  adapt automatically to account equity (Nano → Institutional)
+- **Min-notional floor** — small accounts can still trade: size is raised to
+  the contract minimum only while true risk stays ≤ 1% of equity
+- **Contract awareness** — live exchange specs (minimum notional, lot size,
+  TradFi-perp agreement requirements) filter the scan universe in real time
+
+## Repository Layout
+
+| Path | Description |
+| --- | --- |
+| `apps/daemon` | `trading-engine-daemon` — 24/7 headless daemon, OpenAPI gateway, Observatory UI host |
+| `apps/cli` | `trading-engine-cli` — config validation, OpenAPI export, backtest, walk-forward, credential generation |
+| `apps/research-worker` | `trading-engine-research` — resource-bounded analytics worker (DuckDB/Parquet, walk-forward, strategy evolution) |
+| `crates/` | 37 internal crates: `domain`, `runtime`, `exchange-adapter`, `market-data`, `prediction`, `regime`, `opportunity`, `decision`, `strategy`, `capital-management`, `risk`, `execution`, `reconciliation`, `profit-protection`, `persistence`, `api`, and more |
+| `web/` | Observatory frontend (React + TypeScript + Vite); prebuilt bundle in `web/dist` |
+| `config/` | `default.toml` and `production.toml.example` |
+| `migrations/` | SQLite (WAL) operational schema |
+| `deployment/` | Hardened systemd units, Caddyfile, VPS setup script |
+| `docs/` | Binance Futures spec, OpenAPI connector guide, Tailscale Observatory guide, VPS tuning, runbook |
+| `tests/` | Integration suite: 15 crisis simulations, property-based invariants, API security matrix |
+| `benchmarks/` | Criterion micro-benchmarks for latency/CPU verification |
+
+## Quick Start
+
+### Prerequisites
+
+- Rust (stable) via [rustup](https://rustup.rs/)
+- Node.js 20+ (only to rebuild the Observatory frontend; a prebuilt bundle is included)
+
+### Build
+
 ```bash
-# Validate configuration
+cargo build --release \
+  --bin trading-engine-daemon \
+  --bin trading-engine-cli \
+  --bin trading-engine-research
+```
+
+### Validate configuration
+
+```bash
 cargo run --bin trading-engine-cli -- validate-config
+```
 
-# Export OpenAPI 3.1 JSON for Muse from Meta
-cargo run --bin trading-engine-cli -- export-openapi --out docs/openapi.json
+### Run (paper mode)
 
-# Run all unit tests, proptest invariants, API security tests & all 15 Crisis Simulations
-cargo test --workspace
-
-# Run on-demand bounded research worker (Walk-Forward + Strategy Evolution + DuckDB/Parquet)
-cargo run --bin trading-engine-research -- --symbol BTCUSDT --folds 4
-
-# Start 24/7 Paper Mode daemon + OpenAPI Gateway on 127.0.0.1:8080
+```bash
 cargo run --bin trading-engine-daemon -- --config config/default.toml
 ```
+
+The daemon binds its API to `127.0.0.1:8080` by default. Paper mode uses
+synthetic market data and never touches the exchange.
+
+### Run the test suite
+
+```bash
+cargo test --workspace
+```
+
+## Configuration
+
+Configuration lives in a single TOML file (see `config/default.toml`).
+Key sections:
+
+| Section | Purpose |
+| --- | --- |
+| `[engine]` | Mode (`paper` / `live`), scan interval, stale-data window |
+| `[exchange]` | Universe symbols, testnet toggle |
+| `[scanner]` | Broad/candidate/deep limits, minimum 24h volume, max spread |
+| `[risk]` | Max risk per trade, daily drawdown limit, uncertainty threshold, min net RR |
+| `[api]` | Bind address, OpenAPI toggle, Observatory UI, web bundle path |
+
+Secrets are **never** stored in the config file. Binance API credentials and
+API tokens are loaded from environment variables:
+
+```bash
+BINANCE_FUTURES_API_KEY=...
+BINANCE_FUTURES_API_SECRET=...
+MUSE_API_BEARER_TOKEN=...
+MUSE_API_HMAC_SECRET=...
+```
+
+> ⚠️ **Live trading uses real money.** Use a dedicated API key with Futures
+> permission only — no withdrawals, no transfers — and restrict it to your
+> server's IP address. The account must be in One-Way position mode.
+
+## Observatory UI
+
+The daemon serves a live operations dashboard — scanner funnel, deep quant
+analysis, strategy matching, decision gates, position guardian, and post-trade
+review — restricted to loopback and Tailscale network addresses. Requests
+from public IPs are rejected at the application layer.
+
+```toml
+[api]
+bind_addr = "127.0.0.1:8080"
+enable_openapi = true
+enable_observatory_ui = true
+web_dist_dir = "/opt/trading-engine/web/dist"
+```
+
+See [`docs/TAILSCALE-OBSERVATORY.md`](docs/TAILSCALE-OBSERVATORY.md) for the
+full setup guide. The Observatory is read-only by design: it exposes no
+endpoint that can place orders, change risk limits, reset the kill switch,
+or read exchange secrets.
+
+## Deployment
+
+Production deployment targets a small Linux VPS under systemd:
+
+- Dedicated `trader` system user, hardened unit (memory/CPU caps, sandboxing)
+- Binaries in `/opt/trading-engine/bin`, config in `/etc/trading-engine`,
+  state in `/var/lib/trading-engine` (SQLite WAL + Parquet candles)
+- API bound to loopback only; remote access via Tailscale
+- Daily research timer for walk-forward validation and strategy evolution
+
+See [`deployment/`](deployment/) and [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
+
+## Safety Design
+
+- **Exchange-side protection** — hard stop-loss and take-profit rest on
+  Binance via the Algo Order API, so positions stay protected even if the
+  VPS goes down
+- **Break-even protection** — the stop moves to break-even (+ costs) once a
+  position reaches +0.7R; adaptive trailing arms beyond +1.25R
+- **Anti-loop guard** — an emergency close caused by a failed stop placement
+  halts further entries instead of re-entering repeatedly
+- **Reconciliation** — local state is continuously reconciled against the
+  exchange (positions, ordinary + algo open orders); exchange-side closes
+  are recorded as trades with PnL
+- **Kill switch & circuit breakers** — portfolio drawdown/exposure limits
+  block new entries automatically
+- **Rate-limit discipline** — parallel candidate refresh with bounded REST
+  weight, stale-data windows, and quarantine for desynchronised order books
+
+## Documentation
+
+- [`docs/BINANCE-FUTURES-SPEC.md`](docs/BINANCE-FUTURES-SPEC.md) — exchange integration spec
+- [`docs/MUSE-OPENAPI-CONNECTOR.md`](docs/MUSE-OPENAPI-CONNECTOR.md) — OpenAPI connector guide
+- [`docs/TAILSCALE-OBSERVATORY.md`](docs/TAILSCALE-OBSERVATORY.md) — private live dashboard
+- [`docs/VPS-CAPACITY-TUNING.md`](docs/VPS-CAPACITY-TUNING.md) — sizing for small VPS instances
+- [`docs/RUNBOOK.md`](docs/RUNBOOK.md) — operations runbook
+- [`DESIGN.md`](DESIGN.md) · [`PRODUCT.md`](PRODUCT.md) — design and product notes
+
+## License
+
+Private project. All rights reserved. Not financial advice — automated
+trading carries substantial risk of loss.
