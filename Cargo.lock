@@ -2503,6 +2503,7 @@ dependencies = [
  "position",
  "rust_decimal",
  "serde",
+ "serde_json",
  "tracing",
  "utoipa",
  "uuid",

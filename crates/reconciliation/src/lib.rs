@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use domain::{
-    ContractSpec, DomainError, LifecycleStage, MarketRegime, Position, PriorityLevel, Side,
-    Symbol, ThesisHealth, TpPlan, TradeThesis,
+    ContractSpec, DomainError, ExitMechanism, LifecycleStage, MarketRegime, Position,
+    PriorityLevel, Side, Symbol, ThesisHealth, TpPlan, TradeRecord, TradeThesis,
 };
 use exchange_adapter::ExchangeAdapter;
 use execution::ExecutionEngine;
@@ -100,6 +100,38 @@ impl ReconciliationEngine {
                 None => {
                     // Position already closed on exchange (e.g. SL/exit executed during VPS downtime or disconnect)
                     if let Some(mut pos) = book.open_positions.remove(&sym) {
+                        // Record the trade: exchange-side SL/TP closes used to
+                        // vanish without a trades row or CLOSE notification.
+                        let exit_px = pos.active_sl;
+                        let gross = (exit_px - pos.entry_price) * pos.side.sign() * pos.quantity;
+                        let _ = self.store.insert_trade(&TradeRecord {
+                            trade_id: Uuid::new_v4(),
+                            position_id: pos.position_id,
+                            symbol: pos.symbol.clone(),
+                            side: pos.side,
+                            strategy_id: pos.strategy_id.clone(),
+                            regime: pos.thesis.regime_at_entry,
+                            entry_price: pos.entry_price,
+                            final_exit_price: exit_px,
+                            quantity: pos.quantity,
+                            leverage: pos.leverage,
+                            tp_source: "exchange_side_close".into(),
+                            exit_reason: ExitMechanism::HardStopLoss,
+                            gross_pnl: gross,
+                            fees: pos.fees_paid,
+                            funding: pos.funding_paid,
+                            slippage_cost: Decimal::ZERO,
+                            net_pnl: gross - pos.fees_paid - pos.funding_paid,
+                            net_pnl_pct: Decimal::ZERO,
+                            r_multiple: Decimal::ZERO,
+                            mfe_r: pos.mfe_r,
+                            mae_r: pos.mae_r,
+                            duration_secs: (Utc::now() - pos.opened_at).num_seconds(),
+                            partial_summary: "closed_on_exchange_reconciled".into(),
+                            attribution: serde_json::json!({"source": "reconciliation"}),
+                            opened_at: pos.opened_at,
+                            closed_at: Utc::now(),
+                        });
                         pos.remaining_quantity = Decimal::ZERO;
                         pos.stage = LifecycleStage::PostTrade;
                         pos.closed_at = Some(Utc::now());

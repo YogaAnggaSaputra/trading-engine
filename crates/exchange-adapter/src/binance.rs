@@ -884,6 +884,23 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         client_order_id: &str,
         priority: PriorityLevel,
     ) -> Result<(), DomainError> {
+        // Conditional SL/TP live on the Algo Order API; cancel there first,
+        // then fall back to the regular order endpoint.
+        let algo = self
+            .signed_request(
+                reqwest::Method::DELETE,
+                "/fapi/v1/algoOrder",
+                vec![
+                    ("symbol".into(), symbol.as_str().to_string()),
+                    ("clientAlgoId".into(), client_order_id.to_string()),
+                ],
+                1,
+                priority,
+            )
+            .await;
+        if algo.is_ok() {
+            return Ok(());
+        }
         let _ = self
             .signed_request(
                 reqwest::Method::DELETE,

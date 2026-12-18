@@ -117,9 +117,9 @@ pub fn evaluate_profit_protection_with_spike(
     let mut ultra_tight = false;
     let mut reason = "Holding existing protective stop".to_string();
 
-    // 1. Break-Even + Cost Protection once TP1/Windfall is hit or MFE >= 1.0R
+    // 1. Break-Even + Cost Protection once TP1/Windfall is hit or MFE >= 0.7R (lowered from 1.0R 2026-12-18: TP1 sits ~1.5R away, so 1.0R armed too late)
     let be_px = breakeven_price_with_costs(pos.entry_price, pos.side, roundtrip_cost_bps);
-    if pos.tp1_hit || pos.windfall_harvested || pos.mfe_r >= Decimal::ONE {
+    if pos.tp1_hit || pos.windfall_harvested || pos.mfe_r >= Decimal::new(7, 1) {
         let improves = match pos.side {
             Side::Long => be_px > candidate_sl && mark_price > be_px,
             Side::Short => be_px < candidate_sl && mark_price < be_px,
