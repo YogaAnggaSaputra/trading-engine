@@ -30,11 +30,24 @@ pub enum ExitAction {
         mechanism: ExitMechanism,
         note: String,
     },
+    /// Nano/Micro Runner Promotion: when a 1-stage (`SingleStage100`) or 2-stage (`TwoStage50_50`)
+    /// final target is reached with strong continuation (`>= 68`) and low reversal (`< 35`), lock a
+    /// guaranteed profit floor (`+1.5R` / `+1.8R`) via monotonic SL lift and trail tightly to TP3/WTP!
+    PromoteRunner {
+        min_lock_r: Decimal,
+        trail_atr_mult: f64,
+        mark_tp1: bool,
+        mark_tp2: bool,
+        continuation_score: f64,
+        reversal_score: f64,
+        note: String,
+    },
 }
 
-/// Predictive Target Engine (PRD Doc 04 Sec 4):
-/// Computes dynamic TP1 (40%), TP2 (35%), TP3 (25%) from structure, EWMA/ATR volatility,
-/// liquidity zones, and First-Passage Probability to hit TP before Hard SL.
+/// Predictive Target Engine (PRD Doc 04 Sec 4 + Deep Quant v3 Liquidity-Magnet Front-Running):
+/// Computes dynamic TP1 (40%), TP2 (35%), TP3 (25%) by snapping targets slightly in front of real
+/// structural / Volume Profile / Equal Highs-Lows / Estimated Liquidation magnets, then scoring each
+/// leg with Fat-Tail Student-t + GARCH(1,1) First-Passage Probability.
 pub fn build_predictive_tp_plan(
     entry: Decimal,
     hard_sl: Decimal,
@@ -46,24 +59,91 @@ pub fn build_predictive_tp_plan(
     let risk_unit = (entry - hard_sl).abs().max(entry * Decimal::new(3, 3));
     let sign = side.sign();
 
-    // Blend volatility/R multiples with nearest structural & liquidity magnets
     let base_tp1 = entry + sign * risk_unit * Decimal::new(15, 1); // 1.5R
     let base_tp2 = entry + sign * risk_unit * Decimal::new(26, 1); // 2.6R
     let base_tp3 = entry + sign * risk_unit * Decimal::new(40, 1); // 4.0R
 
-    let structural_target = match side {
-        Side::Long => structure.nearest_resistance.max(liquidity.volume_profile.vah),
-        Side::Short => structure.nearest_support.min(liquidity.volume_profile.val),
+    // Collect observable liquidity & structure candidate magnets strictly on the profit side of entry
+    let mut magnets: Vec<Decimal> = Vec::with_capacity(12);
+    match side {
+        Side::Long => {
+            magnets.push(structure.nearest_resistance);
+            if let Some(eq_h) = structure.equal_highs_level {
+                magnets.push(eq_h);
+            }
+            if let Some(fh) = structure.nearest_fractal_swing_high {
+                magnets.push(fh);
+            }
+            magnets.push(liquidity.volume_profile.poc);
+            magnets.push(liquidity.volume_profile.vah);
+            for z in &liquidity.estimated_liquidation_zones {
+                if z.side_liquidated == "shorts" {
+                    magnets.push(z.price_level);
+                }
+            }
+        }
+        Side::Short => {
+            magnets.push(structure.nearest_support);
+            if let Some(eq_l) = structure.equal_lows_level {
+                magnets.push(eq_l);
+            }
+            if let Some(fl) = structure.nearest_fractal_swing_low {
+                magnets.push(fl);
+            }
+            magnets.push(liquidity.volume_profile.poc);
+            magnets.push(liquidity.volume_profile.val);
+            for z in &liquidity.estimated_liquidation_zones {
+                if z.side_liquidated == "longs" {
+                    magnets.push(z.price_level);
+                }
+            }
+        }
+    }
+
+    // Front-run buffer = 0.08R before the liquidity wall so limit orders fill BEFORE heavy absorption!
+    let front_run = risk_unit * Decimal::new(8, 2);
+    let snap_band = |min_r: Decimal, max_r: Decimal, fallback: Decimal| -> Decimal {
+        let mut best: Option<(Decimal, Decimal)> = None;
+        let ideal_mid = (min_r + max_r) / Decimal::TWO;
+        for &m in &magnets {
+            if m <= Decimal::ZERO {
+                continue;
+            }
+            let r_dist = ((m - entry) * sign) / risk_unit;
+            if r_dist >= min_r && r_dist <= max_r {
+                let snapped = (m - sign * front_run).max(Decimal::new(1, 8));
+                let snapped_r = ((snapped - entry) * sign) / risk_unit;
+                if snapped_r >= min_r * Decimal::new(92, 2) {
+                    let dev = (r_dist - ideal_mid).abs();
+                    if best.map(|(_, d)| dev < d).unwrap_or(true) {
+                        best = Some((snapped, dev));
+                    }
+                }
+            }
+        }
+        best.map(|(px, _)| px)
+            .unwrap_or(fallback)
+            .max(Decimal::new(1, 8))
+            .round_dp(8)
     };
-    let tp1_price = if (structural_target - entry) * sign > risk_unit * Decimal::new(11, 1)
-        && (structural_target - entry) * sign < risk_unit * Decimal::new(20, 1)
-    {
-        structural_target.round_dp(8)
+
+    let tp1_price = snap_band(Decimal::new(115, 2), Decimal::new(200, 2), base_tp1);
+    let raw_tp2 = snap_band(Decimal::new(210, 2), Decimal::new(320, 2), base_tp2);
+    let tp2_price = if (raw_tp2 - tp1_price) * sign >= risk_unit * Decimal::new(4, 1) {
+        raw_tp2
     } else {
-        base_tp1.round_dp(8)
+        (tp1_price + sign * risk_unit * Decimal::new(9, 1))
+            .max(Decimal::new(1, 8))
+            .round_dp(8)
     };
-    let tp2_price = base_tp2.round_dp(8);
-    let tp3_price = base_tp3.round_dp(8);
+    let raw_tp3 = snap_band(Decimal::new(330, 2), Decimal::new(520, 2), base_tp3);
+    let tp3_price = if (raw_tp3 - tp2_price) * sign >= risk_unit * Decimal::new(6, 1) {
+        raw_tp3
+    } else {
+        (tp2_price + sign * risk_unit * Decimal::new(12, 1))
+            .max(Decimal::new(1, 8))
+            .round_dp(8)
+    };
 
     let spot = entry.to_f64().unwrap_or(1.0);
     let sl_f = hard_sl.to_f64().unwrap_or(spot * 0.99);
@@ -76,9 +156,33 @@ pub fn build_predictive_tp_plan(
         .max(0.002);
     let nu = features.student_t_df;
 
-    let p1 = first_passage_tp_before_sl_student_t(spot, tp1_price.to_f64().unwrap_or(spot), sl_f, side, drift, vol, nu);
-    let p2 = first_passage_tp_before_sl_student_t(spot, tp2_price.to_f64().unwrap_or(spot), sl_f, side, drift, vol, nu);
-    let p3 = first_passage_tp_before_sl_student_t(spot, tp3_price.to_f64().unwrap_or(spot), sl_f, side, drift, vol, nu);
+    let p1 = first_passage_tp_before_sl_student_t(
+        spot,
+        tp1_price.to_f64().unwrap_or(spot),
+        sl_f,
+        side,
+        drift,
+        vol,
+        nu,
+    );
+    let p2 = first_passage_tp_before_sl_student_t(
+        spot,
+        tp2_price.to_f64().unwrap_or(spot),
+        sl_f,
+        side,
+        drift,
+        vol,
+        nu,
+    );
+    let p3 = first_passage_tp_before_sl_student_t(
+        spot,
+        tp3_price.to_f64().unwrap_or(spot),
+        sl_f,
+        side,
+        drift,
+        vol,
+        nu,
+    );
 
     // Weighted blended R:R (40% TP1 + 35% TP2 + 25% TP3)
     let r1 = ((tp1_price - entry).abs() / risk_unit) * Decimal::new(40, 2);
@@ -97,6 +201,47 @@ pub fn build_predictive_tp_plan(
         tp3_first_passage_prob: p3,
         expected_rr: (r1 + r2 + r3).round_dp(2),
     }
+}
+
+/// Computes true Fat-Tail Expected Value in R-multiples (`EV_R`) blending Bayesian scenario win
+/// probability with Student-t First-Passage Probabilities across active TP legs, net of exact cost in R.
+pub fn compute_plan_net_ev_r(
+    plan: &TpPlan,
+    entry: Decimal,
+    hard_sl: Decimal,
+    scenario_win_prob: f64,
+    roundtrip_cost_bps: f64,
+) -> f64 {
+    let entry_f = entry.to_f64().unwrap_or(1.0).max(1e-9);
+    let risk_f = (entry - hard_sl).abs().to_f64().unwrap_or(entry_f * 0.01).max(1e-9);
+    let sl_bps = (risk_f / entry_f) * 10_000.0;
+    let cost_r = if sl_bps > 1.0 {
+        (roundtrip_cost_bps / sl_bps).clamp(0.0, 0.5)
+    } else {
+        0.10
+    };
+
+    let w1 = plan.tp1_close_pct.to_f64().unwrap_or(0.0) / 100.0;
+    let w2 = plan.tp2_close_pct.to_f64().unwrap_or(0.0) / 100.0;
+    let w3 = plan.tp3_close_pct.to_f64().unwrap_or(0.0) / 100.0;
+
+    let r1 = (plan.tp1_price - entry).abs().to_f64().unwrap_or(0.0) / risk_f;
+    let r2 = (plan.tp2_price - entry).abs().to_f64().unwrap_or(0.0) / risk_f;
+    let r3 = (plan.tp3_price - entry).abs().to_f64().unwrap_or(0.0) / risk_f;
+
+    let p_bayes = scenario_win_prob.clamp(0.10, 0.90);
+    // Blend 55% Bayesian multi-evidence win prob + 45% Fat-Tail Student-t First-Passage Prob per leg
+    let leg_ev = |w: f64, r: f64, fp: f64| -> f64 {
+        if w <= 1e-6 {
+            return 0.0;
+        }
+        let p_eff = (p_bayes * 0.55 + fp.clamp(0.05, 0.95) * 0.45).clamp(0.08, 0.92);
+        w * (p_eff * r - (1.0 - p_eff) * 1.0)
+    };
+    let gross_ev = leg_ev(w1, r1, plan.tp1_first_passage_prob)
+        + leg_ev(w2, r2, plan.tp2_first_passage_prob)
+        + leg_ev(w3, r3, plan.tp3_first_passage_prob);
+    gross_ev - cost_r
 }
 
 /// Adapts a `TpPlan`'s partial-close schedule automatically to position notional vs contract `min_notional`
@@ -224,6 +369,44 @@ pub fn evaluate_dynamic_exit(
     protection: &ProtectionUpdate,
     now: DateTime<Utc>,
 ) -> ExitAction {
+    evaluate_dynamic_exit_tuned(
+        pos,
+        mark_price,
+        mode,
+        portfolio_risk_breached,
+        features,
+        structure,
+        flow,
+        derivs,
+        liquidity,
+        regime,
+        prediction,
+        protection,
+        now,
+        0.0,
+    )
+}
+
+/// Deep Quant v3 Closed-Loop Dynamic Exit supporting Counterfactual Auto-Tuner's bounded
+/// `runner_promo_cont_delta` (`[-6.0, +6.0]`) for Nano/Micro Runner Promotion.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_dynamic_exit_tuned(
+    pos: &Position,
+    mark_price: Decimal,
+    mode: OperationalMode,
+    portfolio_risk_breached: bool,
+    features: &SharedQuantFeatures,
+    structure: &StructureAnalysis,
+    flow: &OrderFlowAnalysis,
+    derivs: &DerivativesAnalysis,
+    liquidity: &LiquidityAnalysis,
+    regime: &RegimeAssessment,
+    prediction: &MultiScenarioPrediction,
+    protection: &ProtectionUpdate,
+    now: DateTime<Utc>,
+    runner_promo_cont_delta: f64,
+) -> ExitAction {
+    let promo_cont_min = (68.0 + runner_promo_cont_delta.clamp(-6.0, 6.0)).clamp(62.0, 74.0);
     // 1. P0 Hard Stop Loss (absolute, never overridden by any prediction!)
     let hard_sl_hit = match pos.side {
         Side::Long => mark_price <= pos.hard_sl,
@@ -422,23 +605,36 @@ pub fn evaluate_dynamic_exit(
             Side::Short => mark_price <= pos.tp_plan.tp2_price,
         };
     if tp2_hit {
-        if pos.tp_plan.tp3_close_pct <= Decimal::ZERO || rev >= 62.0 || cont < 45.0 {
+        if pos.tp_plan.tp3_close_pct <= Decimal::ZERO {
+            // 2-Stage Micro Runner Promotion: if trend continuation is strong at TP2, lock >= +1.8R SL
+            // and let the remaining 50% runner ride toward TP3/WTP instead of capping upside!
+            if cont >= promo_cont_min && rev < 35.0 && !regime.shock_detected {
+                return ExitAction::PromoteRunner {
+                    min_lock_r: Decimal::new(18, 1),
+                    trail_atr_mult: 0.65,
+                    mark_tp1: false,
+                    mark_tp2: true,
+                    continuation_score: cont,
+                    reversal_score: rev,
+                    note: format!(
+                        "TP2 reached on 2-stage micro plan with strong momentum (cont={cont:.0}/100, rev={rev:.0}/100): locking +1.8R SL floor & trailing runner toward TP3"
+                    ),
+                };
+            }
             return ExitAction::FullClose {
-                mechanism: if pos.tp_plan.tp3_close_pct <= Decimal::ZERO {
-                    ExitMechanism::StaticR
-                } else {
-                    ExitMechanism::PredictiveExit
-                },
-                note: if pos.tp_plan.tp3_close_pct <= Decimal::ZERO {
-                    format!(
-                        "TP2 final target reached on 2-stage micro plan at {} — closing remaining 50%",
-                        pos.tp_plan.tp2_price
-                    )
-                } else {
-                    format!(
-                        "TP2 reached with high reversal score ({rev:.0}/100); full close preferred over holding for TP3"
-                    )
-                },
+                mechanism: ExitMechanism::StaticR,
+                note: format!(
+                    "TP2 final target reached on 2-stage micro plan at {} — closing remaining 50%",
+                    pos.tp_plan.tp2_price
+                ),
+            };
+        }
+        if rev >= 62.0 || cont < 45.0 {
+            return ExitAction::FullClose {
+                mechanism: ExitMechanism::PredictiveExit,
+                note: format!(
+                    "TP2 reached with high reversal score ({rev:.0}/100); full close preferred over holding for TP3"
+                ),
             };
         }
         // Close ~58% of remaining (which is 35% of original when 60% remains)
@@ -461,6 +657,21 @@ pub fn evaluate_dynamic_exit(
         };
     if tp1_hit {
         if pos.tp_plan.tp1_close_pct >= Decimal::new(100, 0) {
+            // 1-Stage Nano Runner Promotion: if trend momentum is strong at TP1 (>= 2.0R), lock >= +1.5R
+            // guaranteed profit floor & trail tightly (0.65x ATR) toward TP3/WTP instead of capping winners!
+            if cont >= promo_cont_min && rev < 35.0 && !regime.shock_detected {
+                return ExitAction::PromoteRunner {
+                    min_lock_r: Decimal::new(15, 1),
+                    trail_atr_mult: 0.65,
+                    mark_tp1: true,
+                    mark_tp2: false,
+                    continuation_score: cont,
+                    reversal_score: rev,
+                    note: format!(
+                        "TP1 reached on 1-stage Nano plan with strong trend (cont={cont:.0}/100, rev={rev:.0}/100): locking +1.5R SL floor & riding runner to TP3/WTP"
+                    ),
+                };
+            }
             return ExitAction::FullClose {
                 mechanism: ExitMechanism::StaticR,
                 note: format!(

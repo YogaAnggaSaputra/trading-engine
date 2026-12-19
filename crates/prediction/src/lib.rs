@@ -111,6 +111,36 @@ pub fn generate_prediction(
         probs = bayesian_update_3state(probs, [1.50, 0.95, 0.45]);
         notes.push("Bear trap detected: penalizing bearish scenario".into());
     }
+    if structure.ssl_sweep_reclaim {
+        probs = bayesian_update_3state(probs, [1.55, 0.75, 0.65]);
+        notes.push("SSL liquidity sweep & closed-bar reclaim supports bullish reversal".into());
+    }
+    if structure.bsl_sweep_reclaim {
+        probs = bayesian_update_3state(probs, [0.65, 0.75, 1.55]);
+        notes.push("BSL liquidity sweep & closed-bar reclaim supports bearish reversal".into());
+    }
+    if structure.price_in_bullish_fvg {
+        probs = bayesian_update_3state(probs, [1.18, 0.95, 0.85]);
+        notes.push("Price holding active 3-candle bullish FVG retest zone".into());
+    }
+    if structure.price_in_bearish_fvg {
+        probs = bayesian_update_3state(probs, [0.85, 0.95, 1.18]);
+        notes.push("Price rejecting active 3-candle bearish FVG retest zone".into());
+    }
+    if structure.bullish_regular_divergence || structure.bullish_hidden_divergence {
+        probs = bayesian_update_3state(probs, [1.20, 0.92, 0.84]);
+        notes.push(format!(
+            "Confirmed-pivot bullish RSI divergence (RSI={:.1})",
+            structure.rsi_14
+        ));
+    }
+    if structure.bearish_regular_divergence || structure.bearish_hidden_divergence {
+        probs = bayesian_update_3state(probs, [0.84, 0.92, 1.20]);
+        notes.push(format!(
+            "Confirmed-pivot bearish RSI divergence (RSI={:.1})",
+            structure.rsi_14
+        ));
+    }
 
     // 3. Order flow (CVD + OFI)
     let flow_composite = (flow.aggression_imbalance * 0.65 + flow.ofi * 0.35).clamp(-1.0, 1.0);

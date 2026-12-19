@@ -45,6 +45,7 @@ pub struct ExchangeSection {
     pub default_margin_type: String,
     pub use_exchange_side_hard_sl: bool,
     pub default_trigger_type: String,
+    #[serde(default)]
     pub universe: Vec<String>,
 }
 

@@ -195,6 +195,32 @@ impl KellyVolContext {
             current_forecast_vol: forecast_vol,
         }
     }
+
+    /// Tier-aware Kelly & Volatility Targeting:
+    /// - On Nano/Micro accounts (`equity < $50`) when `losing_streak == 0` and `mode == Opportunity`,
+    ///   uses **Half-Kelly (`0.50x`)** + `1.1%` target bar vol so clean setups utilize `$11-$15` notional
+    ///   (unlocking `TwoStage50_50` and ~2x higher profit per win) strictly INSIDE the tier & Hard Risk caps!
+    /// - Immediately reverts to conservative **Quarter-Kelly (`0.25x`)** on any loss (`losing_streak >= 1`),
+    ///   defensive mode, or larger tiers (`Mini` -> `Institutional`).
+    pub fn for_capital_tier(
+        tier: CapitalTier,
+        losing_streak: u32,
+        mode: OperationalMode,
+        win_prob: f64,
+        expected_rr: f64,
+        forecast_vol: f64,
+    ) -> Self {
+        let use_half_kelly = matches!(tier, CapitalTier::Nano | CapitalTier::Micro)
+            && losing_streak == 0
+            && mode == OperationalMode::Opportunity;
+        Self {
+            calibrated_win_prob: win_prob,
+            expected_rr,
+            kelly_fraction_mult: if use_half_kelly { 0.50 } else { 0.25 },
+            target_bar_vol: if use_half_kelly { 0.011 } else { 0.008 },
+            current_forecast_vol: forecast_vol,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

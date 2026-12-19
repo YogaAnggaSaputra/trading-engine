@@ -187,3 +187,105 @@ pub fn compute_cross_asset_correlation(
         high_correlation_warning: stress >= threshold,
     }
 }
+
+/// Real-time Cross-Asset Lead-Lag, Rolling OLS Beta & Idiosyncratic Residual Alpha vs BTC
+/// (`market-correlation-trading` skill: aligned log returns, zero extra API calls).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct CrossAssetAlphaContext {
+    /// Rolling OLS sensitivity (`Cov(r_alt, r_btc) / Var(r_btc)`), clamped to [-0.5, 3.5].
+    pub beta_to_btc: f64,
+    /// Trailing 1h (12x 5m) idiosyncratic alpha `(r_alt - beta * r_btc)` in %.
+    /// Positive = genuine rotation Leader; Negative = genuine weak Laggard.
+    pub residual_alpha_5m_pct: f64,
+    /// Trailing 6h (6x 1H) idiosyncratic alpha `(r_alt - beta * r_btc)` in %.
+    pub residual_alpha_1h_pct: f64,
+    /// Trailing 15m (3x 5m) BTC momentum return in % for intraday lead-lag alignment.
+    pub btc_momentum_15m_pct: f64,
+    /// Aligned return observation count used for the OLS beta estimate.
+    pub sample_bars: usize,
+}
+
+/// Computes rolling OLS beta and idiosyncratic residual alpha vs BTC from aligned closed log-returns.
+pub fn compute_cross_asset_alpha(
+    alt_5m: &[Candle],
+    btc_5m: &[Candle],
+    alt_1h: &[Candle],
+    btc_1h: &[Candle],
+) -> CrossAssetAlphaContext {
+    let closed_rets = |cs: &[Candle], max_bars: usize| -> Vec<f64> {
+        let slice = if cs.len() >= 3 && !cs.last().unwrap().is_closed {
+            &cs[..cs.len() - 1]
+        } else {
+            cs
+        };
+        let start = slice.len().saturating_sub(max_bars + 1);
+        slice[start..]
+            .windows(2)
+            .filter_map(|w| {
+                let p0 = w[0].close.to_f64()?;
+                let p1 = w[1].close.to_f64()?;
+                if p0 > 0.0 && p1 > 0.0 {
+                    Some((p1 / p0).ln())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let ra5 = closed_rets(alt_5m, 48);
+    let rb5 = closed_rets(btc_5m, 48);
+    let n5 = ra5.len().min(rb5.len());
+    if n5 < 6 {
+        return CrossAssetAlphaContext {
+            beta_to_btc: 1.0,
+            ..Default::default()
+        };
+    }
+    let sa5 = &ra5[ra5.len() - n5..];
+    let sb5 = &rb5[rb5.len() - n5..];
+
+    let mean_a = sa5.iter().sum::<f64>() / n5 as f64;
+    let mean_b = sb5.iter().sum::<f64>() / n5 as f64;
+    let mut cov = 0.0;
+    let mut var_b = 0.0;
+    for i in 0..n5 {
+        let da = sa5[i] - mean_a;
+        let db = sb5[i] - mean_b;
+        cov += da * db;
+        var_b += db * db;
+    }
+    let beta = if var_b > 1e-12 {
+        (cov / var_b).clamp(-0.5, 3.5)
+    } else {
+        1.0
+    };
+
+    let win5 = n5.min(12); // trailing 1h of 5m returns
+    let cum_a5: f64 = sa5[n5 - win5..].iter().sum();
+    let cum_b5: f64 = sb5[n5 - win5..].iter().sum();
+    let alpha_5m_pct = (cum_a5 - beta * cum_b5) * 100.0;
+
+    let btc_mom_bars = sb5.len().min(3);
+    let btc_momentum_15m_pct = sb5[sb5.len() - btc_mom_bars..].iter().sum::<f64>() * 100.0;
+
+    let ra1h = closed_rets(alt_1h, 24);
+    let rb1h = closed_rets(btc_1h, 24);
+    let n1h = ra1h.len().min(rb1h.len());
+    let alpha_1h_pct = if n1h >= 3 {
+        let w1 = n1h.min(6);
+        let ca: f64 = ra1h[n1h - w1..].iter().sum();
+        let cb: f64 = rb1h[n1h - w1..].iter().sum();
+        (ca - beta * cb) * 100.0
+    } else {
+        alpha_5m_pct
+    };
+
+    CrossAssetAlphaContext {
+        beta_to_btc: beta,
+        residual_alpha_5m_pct: alpha_5m_pct,
+        residual_alpha_1h_pct: alpha_1h_pct,
+        btc_momentum_15m_pct,
+        sample_bars: n5,
+    }
+}

@@ -211,7 +211,9 @@ impl SymbolMarketState {
             liquidations: RingBuffer::new(snap_cap),
             derivatives: RingBuffer::new(snap_cap),
             order_book: None,
-            last_update_utc: Utc::now(),
+            // Brand-new empty shells (e.g. created by `update_contract_spec` during `exchangeInfo` sync)
+            // contain zero candles/orderbook and MUST NEVER pretend to be fresh until live data arrives!
+            last_update_utc: DateTime::<Utc>::UNIX_EPOCH,
             quarantined: false,
             quarantine_reason: None,
         }

@@ -1354,6 +1354,104 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         }
         Ok(())
     }
+
+    async fn fetch_recent_trades(
+        &self,
+        symbol: &Symbol,
+        limit: usize,
+    ) -> Result<Vec<TickTrade>, DomainError> {
+        let lim = limit.clamp(10, 100);
+        let v = self
+            .get_public(
+                "/fapi/v1/aggTrades",
+                &[
+                    ("symbol", symbol.as_str().to_string()),
+                    ("limit", lim.to_string()),
+                ],
+                20,
+                PriorityLevel::P3,
+            )
+            .await?;
+        let arr = v.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let ts_ms = item["T"]
+                .as_i64()
+                .unwrap_or_else(|| Utc::now().timestamp_millis());
+            out.push(TickTrade {
+                symbol: symbol.clone(),
+                trade_id: item["a"].as_u64().unwrap_or(0),
+                price: parse_dec_val(&item["p"]),
+                quantity: parse_dec_val(&item["q"]),
+                buyer_is_maker: item["m"].as_bool().unwrap_or(false),
+                timestamp: Utc
+                    .timestamp_millis_opt(ts_ms)
+                    .single()
+                    .unwrap_or_else(Utc::now),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn fetch_open_interest_history(
+        &self,
+        symbol: &Symbol,
+        limit: usize,
+    ) -> Result<Vec<(i64, Decimal)>, DomainError> {
+        let lim = limit.clamp(2, 24);
+        let v = self
+            .get_public(
+                "/futures/data/openInterestHist",
+                &[
+                    ("symbol", symbol.as_str().to_string()),
+                    ("period", "5m".to_string()),
+                    ("limit", lim.to_string()),
+                ],
+                1,
+                PriorityLevel::P3,
+            )
+            .await?;
+        let arr = v.as_array().cloned().unwrap_or_default();
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let ts_ms = item["timestamp"].as_i64().unwrap_or(0);
+            let oi = parse_dec_val(&item["sumOpenInterest"]);
+            if oi > Decimal::ZERO {
+                out.push((ts_ms, oi));
+            }
+        }
+        // Seed prev_open_interest from the prior 5m bar so fetch_derivatives_metrics immediately has real OI delta
+        if out.len() >= 2 {
+            let prev_oi = out[out.len() - 2].1;
+            let mut prev_map = self.prev_open_interest.write().unwrap();
+            if prev_map.len() < 512 || prev_map.contains_key(symbol) {
+                prev_map.insert(symbol.clone(), prev_oi);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn fetch_long_short_ratio(&self, symbol: &Symbol) -> Result<f64, DomainError> {
+        let v = self
+            .get_public(
+                "/futures/data/globalLongShortAccountRatio",
+                &[
+                    ("symbol", symbol.as_str().to_string()),
+                    ("period", "5m".to_string()),
+                    ("limit", "1".to_string()),
+                ],
+                1,
+                PriorityLevel::P3,
+            )
+            .await?;
+        let ratio = v
+            .as_array()
+            .and_then(|arr| arr.last())
+            .and_then(|item| item["longShortRatio"].as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(1.0);
+        Ok(ratio.clamp(0.1, 10.0))
+    }
 }
 
 fn parse_dec_val(v: &Value) -> Decimal {

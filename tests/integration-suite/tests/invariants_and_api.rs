@@ -3088,8 +3088,8 @@ async fn stale_deep_candidates_refresh_continuously_and_shadow_mode_skips_privat
     let tmp = std::env::temp_dir().join(format!("qengine_stale_scan_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut cfg = EngineConfig::default_paper();
-    cfg.resources.cpu_critical_threshold_pct = 99.9;
-    cfg.resources.ram_critical_threshold_pct = 99.9;
+    cfg.resources.cpu_critical_threshold_pct = 101.0;
+    cfg.resources.ram_critical_threshold_pct = 101.0;
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3182,8 +3182,8 @@ async fn uncertainty_top2_margin_depth20_snapshot_and_quarantined_scan_fallback(
     let tmp = std::env::temp_dir().join(format!("qengine_quarantine_fb_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut cfg = EngineConfig::default_paper();
-    cfg.resources.cpu_critical_threshold_pct = 99.9;
-    cfg.resources.ram_critical_threshold_pct = 99.9;
+    cfg.resources.cpu_critical_threshold_pct = 101.0;
+    cfg.resources.ram_critical_threshold_pct = 101.0;
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3414,8 +3414,8 @@ async fn regression_observatory_tailscale_gate_and_live_pipeline_trace() {
     let tmp = std::env::temp_dir().join(format!("obs_ui_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut cfg = EngineConfig::default_paper();
-    cfg.resources.cpu_critical_threshold_pct = 99.9;
-    cfg.resources.ram_critical_threshold_pct = 99.9;
+    cfg.resources.cpu_critical_threshold_pct = 101.0;
+    cfg.resources.ram_critical_threshold_pct = 101.0;
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3627,7 +3627,7 @@ fn single_stage_tp_lifted_to_2r_for_nano_accounts() {
 /// 3. Account-notional-aware slippage separates $50 Nano execution from $10k institutional book impact.
 #[test]
 fn account_notional_aware_slippage_nano_vs_institutional() {
-    let candles = generate_synthetic_candles("DOGEUSDT", Timeframe::M5, 30, 0.001, 0.01, 0.20);
+    let candles = generate_synthetic_candles("DOGEUSDT", Timeframe::M5, 30, 0.20, 0.001, 0.01);
     let book = domain::OrderBookSnapshot {
         symbol: Symbol::new("DOGEUSDT"),
         last_update_id: 1,
@@ -3676,7 +3676,7 @@ fn account_notional_aware_slippage_nano_vs_institutional() {
 fn fee_to_risk_ratio_and_pre_funding_window_guards() {
     let cfg = EngineConfig::default_paper();
     let sym = Symbol::new("SOLUSDT");
-    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 0.002, 0.01, 100.0);
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 100.0, 0.002, 0.01);
     let liq = liquidity::analyze_liquidity_for_notional(&candles, None, 15.0, 50.0);
     let learning = AdaptiveLearningEngine::new();
     let now = Utc::now();
@@ -4385,7 +4385,7 @@ async fn shadow_virtual_portfolio_closes_position_into_trades_without_exchange_o
     rt.portfolio.write().unwrap().register_open_position(pos);
 
     // Push live mark price below hard SL ($97.50) so Shadow Guardian triggers virtual Hard SL close!
-    let mut candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 30, -0.001, 0.005, 100.0);
+    let mut candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 30, 100.0, -0.001, 0.005);
     if let Some(last) = candles.last_mut() {
         last.close = Decimal::new(975, 1);
         last.low = Decimal::new(974, 1);
@@ -4486,4 +4486,886 @@ async fn strategy_evolution_four_champions_research_runs_and_new_observatory_tel
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// 17. Pure Market-Driven `universe = []`: zero hardcoded VIP bias, BTCUSDT kept as benchmark-only,
+///     and Dynamic WS control keeps BTCUSDT protected while unsubscribing idle market pairs.
+#[tokio::test]
+async fn pure_market_driven_empty_universe_no_vip_bias_and_btc_benchmark() {
+    let tmp = std::env::temp_dir().join(format!("qengine_pure_mkt_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Config with `universe = []` MUST validate cleanly
+    let mut cfg = EngineConfig::default_paper();
+    cfg.exchange.universe.clear();
+    cfg.resources.cpu_critical_threshold_pct = 99.9;
+    cfg.resources.ram_critical_threshold_pct = 99.9;
+    cfg.validate().expect("Empty universe = [] must be valid for 100% market-driven mode");
+
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    // Market offers BTCUSDT + dynamic market-discovered altcoins (NO hardcoded universe!)
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(1_000, 0),
+        &["BTCUSDT".into(), "ONDOUSDT".into(), "TIAUSDT".into(), "RENDERUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    // BTCUSDT benchmark must be seeded even when universe = []
+    assert!(
+        rt.market_data.read().unwrap().get(&Symbol::new("BTCUSDT")).is_some(),
+        "BTCUSDT benchmark MUST always be seeded for Breadth/Shock/RS even when universe = []"
+    );
+
+    // BTCUSDT benchmark must NEVER be unsubscribed by maybe_unsubscribe_ws
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    rt.set_ws_control_sender(tx);
+    rt.ensure_ws_subscribed(&Symbol::new("BTCUSDT"));
+    let _ = rx.try_recv();
+    rt.maybe_unsubscribe_ws(&Symbol::new("BTCUSDT"));
+    assert!(
+        rx.try_recv().is_err(),
+        "BTCUSDT benchmark MUST stay subscribed permanently"
+    );
+
+    // Full entry scan discovers and evaluates market pairs fairly with universe = []
+    rt.run_entry_scan_cycle().await.unwrap();
+    let snap = rt.observatory_snapshot();
+    assert!(snap.active_config.universe.is_empty());
+    let cycle = snap.latest_cycle.expect("scan cycle trace must exist");
+    assert!(
+        cycle.funnel.deep_pool_count >= 2,
+        "Pure market-driven scanner must discover active market pairs without hardcoded universe"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 18. Tier-Aware Fair Market Discovery (Nano $5.39 -> Institutional $10,000):
+///     - Nano prioritizes executable, well-behaved liquid market pairs over wild 32%-range meme coins
+///     - Institutional ($10,000) unlocks BTC ($100 min) & ETH ($20 min) with zero small-tier volatility penalty
+///     - Multi-batch market fallback pulls viable replacements from rank #11+ when top batch fails size_infeasible
+#[tokio::test]
+async fn tier_aware_market_scanner_nano_to_institutional_progression() {
+    let mut cfg = EngineConfig::default_paper();
+    cfg.risk.max_risk_per_trade_pct = Decimal::new(5, 0);
+    cfg.scanner.deep_limit = 3;
+    let scanner = HierarchicalScanner::new(cfg.scanner.clone());
+    let now = Utc::now();
+
+    let mut specs = HashMap::new();
+    let mut btc_spec = ContractSpec::default_usdt_perp("BTCUSDT");
+    btc_spec.min_notional = Decimal::new(100, 0);
+    specs.insert(Symbol::new("BTCUSDT"), btc_spec);
+
+    let mut eth_spec = ContractSpec::default_usdt_perp("ETHUSDT");
+    eth_spec.min_notional = Decimal::new(20, 0);
+    specs.insert(Symbol::new("ETHUSDT"), eth_spec);
+
+    for sym in ["HEALTHYALTUSDT", "WILDMEMEUSDT"] {
+        let mut sp = ContractSpec::default_usdt_perp(sym);
+        sp.min_notional = Decimal::new(5, 0);
+        specs.insert(Symbol::new(sym), sp);
+    }
+
+    let tickers = vec![
+        domain::Ticker24h {
+            symbol: Symbol::new("BTCUSDT"),
+            last_price: Decimal::new(90_000, 0),
+            price_change_pct_24h: 1.5,
+            quote_volume_24h: Decimal::new(2_500_000_000, 0),
+            high_24h: Decimal::new(92_000, 0),
+            low_24h: Decimal::new(88_500, 0),
+            timestamp: now,
+        },
+        domain::Ticker24h {
+            symbol: Symbol::new("ETHUSDT"),
+            last_price: Decimal::new(3_200, 0),
+            price_change_pct_24h: 2.0,
+            quote_volume_24h: Decimal::new(1_200_000_000, 0),
+            high_24h: Decimal::new(3_320, 0),
+            low_24h: Decimal::new(3_120, 0),
+            timestamp: now,
+        },
+        // Healthy liquid market pair: 6% 24h range (est SL ~1.4% -> $0.07 risk on $5 min -> easily fits Nano $0.27 budget!)
+        domain::Ticker24h {
+            symbol: Symbol::new("HEALTHYALTUSDT"),
+            last_price: Decimal::new(10, 0),
+            price_change_pct_24h: 4.5,
+            quote_volume_24h: Decimal::new(350_000_000, 0),
+            high_24h: Decimal::new(103, 1),
+            low_24h: Decimal::new(97, 1),
+            timestamp: now,
+        },
+        // Wild meme coin: 32% 24h range (est SL ~7.6% -> $0.38 risk on $5 min -> exceeds Nano $0.27 budget!)
+        domain::Ticker24h {
+            symbol: Symbol::new("WILDMEMEUSDT"),
+            last_price: Decimal::new(1, 0),
+            price_change_pct_24h: 12.0,
+            quote_volume_24h: Decimal::new(350_000_000, 0),
+            high_24h: Decimal::new(116, 2),
+            low_24h: Decimal::new(88, 2),
+            timestamp: now,
+        },
+    ];
+
+    // 1. Tier Nano ($5.39): max_affordable ~$17.51, risk_budget ~$0.27
+    let nano_prof = resolve_capital_profile(Decimal::new(539, 2), &cfg.risk);
+    assert_eq!(nano_prof.tier, CapitalTier::Nano);
+    let nano_budget = 5.39 * 0.05;
+    let (nano_cands, _) = scanner.select_candidates_for_tier(
+        &tickers,
+        Some(&specs),
+        Some(nano_prof.max_affordable_notional_usdt),
+        Some(nano_budget),
+        false,
+    );
+    assert!(
+        !nano_cands.iter().any(|c| c.symbol.as_str() == "BTCUSDT" || c.symbol.as_str() == "ETHUSDT"),
+        "Nano ($5.39) must exclude unaffordable BTC ($100) and ETH ($20) from entry candidates"
+    );
+    assert_eq!(
+        nano_cands[0].symbol.as_str(),
+        "HEALTHYALTUSDT",
+        "Nano tier MUST prioritize executable HEALTHYALTUSDT over wild 32%-range meme coin"
+    );
+
+    // 2. Tier Institutional ($10,000): unlocks BTC & ETH and scores all pairs fairly with zero small-tier penalty
+    let inst_prof = resolve_capital_profile(Decimal::new(10_000, 0), &cfg.risk);
+    assert_eq!(inst_prof.tier, CapitalTier::Institutional);
+    let inst_budget = 10_000.0 * 0.006; // $60 risk budget
+    let (inst_cands, _) = scanner.select_candidates_for_tier(
+        &tickers,
+        Some(&specs),
+        Some(inst_prof.max_affordable_notional_usdt),
+        Some(inst_budget),
+        false,
+    );
+    assert!(
+        inst_cands.iter().any(|c| c.symbol.as_str() == "BTCUSDT")
+            && inst_cands.iter().any(|c| c.symbol.as_str() == "ETHUSDT"),
+        "Institutional tier ($10,000) MUST unlock BTCUSDT and ETHUSDT on equal market footing"
+    );
+
+    // 3. Multi-Batch Market Fallback in EngineRuntime: when top symbols fail size_infeasible on Nano,
+    //    runtime pulls viable replacements purely from market rank #4+ (zero hardcoded VIP universe!)
+    let tmp = std::env::temp_dir().join(format!("qengine_fallback_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    cfg.exchange.universe.clear();
+    cfg.engine.initial_equity_usdt = Decimal::new(6, 0);
+    cfg.resources.cpu_critical_threshold_pct = 99.9;
+    cfg.resources.ram_critical_threshold_pct = 99.9;
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let syms: Vec<String> = vec![
+        "BTCUSDT".into(),
+        "M1USDT".into(),
+        "M2USDT".into(),
+        "M3USDT".into(),
+        "M4USDT".into(),
+        "M5USDT".into(),
+        "M6USDT".into(),
+    ];
+    let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(6, 0), &syms));
+    // BTCUSDT has $100 min_notional (unaffordable on $6 Nano, stays benchmark-only)
+    let mut btc_sp = ContractSpec::default_usdt_perp("BTCUSDT");
+    btc_sp.min_notional = Decimal::new(100, 0);
+    paper.set_contract_spec(btc_sp);
+    // Give M1..M4 wild 12% wave candles (size_infeasible for $6 Nano), M5..M6 calm 0.4% candles (feasible!)
+    // By Pigeonhole Principle, Batch 1 (size 3) MUST hit >= 1 wild symbol and force Batch 2 fallback!
+    for wild in ["M1USDT", "M2USDT", "M3USDT", "M4USDT"] {
+        let mut sp = ContractSpec::default_usdt_perp(wild);
+        sp.min_notional = Decimal::new(5, 0);
+        paper.set_contract_spec(sp);
+        paper.set_candles(
+            &Symbol::new(wild),
+            generate_synthetic_candles(wild, Timeframe::M5, 60, 10.0, 0.002, 0.12),
+        );
+    }
+    for calm in ["M5USDT", "M6USDT"] {
+        let mut sp = ContractSpec::default_usdt_perp(calm);
+        sp.min_notional = Decimal::new(5, 0);
+        paper.set_contract_spec(sp);
+        paper.set_candles(
+            &Symbol::new(calm),
+            generate_synthetic_candles(calm, Timeframe::M5, 60, 10.0, 0.0035, 0.004),
+        );
+    }
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+    let ranked = rt.scan_opportunities().await.unwrap();
+    let funnel_dbg = rt.latest_funnel.read().unwrap().clone();
+    let deep_count = funnel_dbg.deep_pool_count;
+    let skipped_size = funnel_dbg.skipped_size_infeasible;
+    assert!(
+        skipped_size >= 1 && deep_count >= 4,
+        "Multi-batch fallback must skip wild size-infeasible symbols ({skipped_size}) and probe deeper market batch (deep_pool={deep_count})"
+    );
+    assert!(
+        ranked.iter().any(|r| matches!(r.symbol.as_str(), "M5USDT" | "M6USDT")),
+        "Multi-batch market fallback MUST discover calm feasible pairs from deeper market ranks when top batch is size_infeasible (ranked={ranked:?})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// 19. Nano Profit Accelerators (Zero Entry Tightening):
+///     - SingleStage100 Runner Promotion at TP1 (+2.0R) with strong momentum locks >= +1.5R SL floor
+///     - Tier-aware Half-Kelly (0.50x) on Nano clean streak sizes larger (unlocking TwoStage50_50 inside 5% cap),
+///       while losing_streak >= 1 or larger tiers automatically revert to Quarter-Kelly (0.25x)
+///     - 2-Step Break-Even (+0.75R -> -0.35R breathing room; +1.05R -> full BE + costs)
+///     - Non-blocking Funding Carry Tailwind boosts setups that RECEIVE funding
+#[test]
+fn nano_profit_accelerators_runner_promotion_half_kelly_two_step_be_and_funding_tailwind() {
+    let now = Utc::now();
+    let entry = Decimal::new(100, 0);
+    let hard_sl = Decimal::new(98, 0); // 1R = $2.00
+
+    // 1. 2-Step Break-Even: +0.80R -> -0.35R ($99.30), +1.10R -> BE + costs (> $100.00)
+    let mut be_pos = PositionLifecycleFsm::open_position(
+        Symbol::new("SOLUSDT"),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        entry,
+        Decimal::new(1, 0),
+        Decimal::new(5, 0),
+        hard_sl,
+        domain::TpPlan {
+            tp1_price: Decimal::new(104, 0), // 2.0R
+            tp1_close_pct: Decimal::new(100, 0),
+            tp1_first_passage_prob: 0.50,
+            tp2_price: Decimal::new(106, 0),
+            tp2_close_pct: Decimal::ZERO,
+            tp2_first_passage_prob: 0.30,
+            tp3_price: Decimal::new(109, 0),
+            tp3_close_pct: Decimal::ZERO,
+            tp3_first_passage_prob: 0.15,
+            expected_rr: Decimal::new(20, 1),
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "2-step BE test".into(),
+            structural_invalidation_price: hard_sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.3,
+            max_hold_secs: 3600,
+            created_at: now,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        },
+        Decimal::ZERO,
+    );
+
+    // At +0.80R ($101.60): cuts risk to -0.35R ($99.30) without premature BE whipsaw!
+    let p_step1 = evaluate_profit_protection(&mut be_pos, Decimal::new(1016, 1), 0.8, 70.0, Decimal::new(10, 0));
+    assert!(!p_step1.moved_to_breakeven, "+0.80R must use Step-1 risk-cut (-0.35R), not premature BE");
+    assert_eq!(be_pos.active_sl, Decimal::new(993, 1), "SL must tighten from $98.0 to $99.3 (-0.35R)");
+
+    // At +1.10R ($102.20): locks full Break-Even + costs!
+    let p_step2 = evaluate_profit_protection(&mut be_pos, Decimal::new(1022, 1), 0.8, 70.0, Decimal::new(10, 0));
+    assert!(p_step2.moved_to_breakeven, "+1.10R must lock full Break-Even + costs");
+    assert!(be_pos.active_sl > entry);
+
+    // 2. SingleStage100 Runner Promotion at TP1 (+2.0R = $104.00) with strong continuation
+    let candles = generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 100.0, 0.003, 0.005);
+    let f = compute_shared_features(&candles);
+    let st = analyze_market_structure(&candles, &candles);
+    let fl = analyze_order_flow(&[], None, 104.0);
+    let lq = analyze_liquidity(&candles, None, 15.0);
+    let dr = analyze_derivatives(
+        2.0,
+        &DerivativesMetrics {
+            symbol: Symbol::new("SOLUSDT"),
+            mark_price: Decimal::new(104, 0),
+            index_price: Decimal::new(104, 0),
+            last_price: Decimal::new(104, 0),
+            open_interest: Decimal::new(100_000, 0),
+            open_interest_delta_pct: 2.0,
+            funding_rate: Decimal::ZERO,
+            next_funding_time: now + Duration::hours(4),
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: now,
+        },
+        &[],
+    );
+    let rg = assess_regime(&f, &candles);
+    let strong_pred = prediction::MultiScenarioPrediction {
+        prediction_id: Uuid::new_v4(),
+        symbol: Symbol::new("SOLUSDT"),
+        regime: MarketRegime::Trending,
+        scenarios: ScenarioDistribution::normalized(0.84, 0.11, 0.05),
+        preferred_side: Some(Side::Long),
+        directional_confidence_0_100: 84.0,
+        continuation_score_0_100: 82.0,
+        reversal_score_0_100: 14.0,
+        uncertainty_score: 0.22,
+        price_q10: Decimal::new(102, 0),
+        price_q50: Decimal::new(106, 0),
+        price_q90: Decimal::new(110, 0),
+        estimated_horizon_secs: 1800,
+        valid_until_utc: now + Duration::minutes(30),
+        calibration_multiplier: 1.0,
+        evidence_notes: vec![],
+    };
+    let mut strong_st = st.clone();
+    strong_st.momentum_score = 82.0;
+    strong_st.momentum_exhaustion = 15.0;
+
+    let act_strong = evaluate_dynamic_exit(
+        &be_pos,
+        Decimal::new(104, 0), // TP1 (+2.0R)
+        OperationalMode::Opportunity,
+        false,
+        &f,
+        &strong_st,
+        &fl,
+        &dr,
+        &lq,
+        &rg,
+        &strong_pred,
+        &p_step2,
+        now,
+    );
+    match act_strong {
+        ExitAction::PromoteRunner {
+            min_lock_r,
+            trail_atr_mult,
+            mark_tp1,
+            ..
+        } => {
+            assert_eq!(min_lock_r, Decimal::new(15, 1));
+            assert!(mark_tp1);
+            let locked = profit_protection::promote_runner_stop(
+                &mut be_pos,
+                Decimal::new(104, 0),
+                0.8,
+                min_lock_r,
+                trail_atr_mult,
+            );
+            assert!(
+                locked >= Decimal::new(103, 0),
+                "Promoted Nano runner MUST lock >= +1.5R ($103.00), got {locked}"
+            );
+        }
+        other => panic!("Strong trend at SingleStage100 TP1 must promote runner, got {other:?}"),
+    }
+
+    // Weak trend at SingleStage100 TP1 -> clean FullClose (never gambles on dying momentum!)
+    let mut weak_pred = strong_pred.clone();
+    weak_pred.scenarios = ScenarioDistribution::normalized(0.35, 0.30, 0.35);
+    let mut weak_st = st;
+    weak_st.momentum_score = 25.0;
+    weak_st.momentum_exhaustion = 60.0;
+    let act_weak = evaluate_dynamic_exit(
+        &be_pos,
+        Decimal::new(104, 0),
+        OperationalMode::Opportunity,
+        false,
+        &f,
+        &weak_st,
+        &fl,
+        &dr,
+        &lq,
+        &rg,
+        &weak_pred,
+        &p_step2,
+        now,
+    );
+    assert!(
+        matches!(act_weak, ExitAction::FullClose { .. }),
+        "Weak trend at SingleStage100 TP1 must still FullClose cleanly, got {act_weak:?}"
+    );
+
+    // 3. Tier-aware Half-Kelly (0.50x) on Nano clean streak vs Quarter-Kelly (0.25x) on loss/Standard
+    let k_nano_clean = KellyVolContext::for_capital_tier(
+        CapitalTier::Nano,
+        0,
+        OperationalMode::Opportunity,
+        0.55,
+        2.0,
+        0.010,
+    );
+    assert_eq!(k_nano_clean.kelly_fraction_mult, 0.50);
+    let k_nano_loss = KellyVolContext::for_capital_tier(
+        CapitalTier::Nano,
+        1,
+        OperationalMode::Opportunity,
+        0.55,
+        2.0,
+        0.010,
+    );
+    assert_eq!(k_nano_loss.kelly_fraction_mult, 0.25);
+    let k_std = KellyVolContext::for_capital_tier(
+        CapitalTier::Standard,
+        0,
+        OperationalMode::Opportunity,
+        0.55,
+        2.0,
+        0.010,
+    );
+    assert_eq!(k_std.kelly_fraction_mult, 0.25);
+
+    // Verify Half-Kelly sizes a clean $6 Nano setup into TwoStage50_50 (>= $10.50 notional) inside 5% risk cap
+    // and strictly outperforms Quarter-Kelly on clean streak (matching adaptive-auto.toml.example's 300% cap)!
+    let mut cfg = EngineConfig::default_paper();
+    cfg.risk.max_risk_per_trade_pct = Decimal::new(5, 0);
+    cfg.risk.max_portfolio_exposure_pct = Decimal::new(300, 0);
+    let mut spec = ContractSpec::default_usdt_perp("SOLUSDT");
+    spec.min_notional = Decimal::new(5, 0);
+    spec.lot_size = Decimal::new(1, 2);
+    let k_half_mod = KellyVolContext::for_capital_tier(
+        CapitalTier::Nano,
+        0,
+        OperationalMode::Opportunity,
+        0.42,
+        2.0,
+        0.011,
+    );
+    let k_quarter_mod = KellyVolContext::quarter_kelly(0.42, 2.0, 0.011);
+    let sz_half = compute_position_sizing_with_kelly(
+        Decimal::new(6, 0),
+        Decimal::new(6, 0),
+        Decimal::new(100, 0),
+        Decimal::new(982, 1), // 1.8% SL
+        0.010,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+        Some(k_half_mod),
+    )
+    .unwrap();
+    let sz_quarter = compute_position_sizing_with_kelly(
+        Decimal::new(6, 0),
+        Decimal::new(6, 0),
+        Decimal::new(100, 0),
+        Decimal::new(982, 1),
+        0.010,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+        Some(k_quarter_mod),
+    )
+    .unwrap();
+    assert!(
+        sz_half.notional_usdt >= Decimal::new(105, 1)
+            && sz_half.notional_usdt > sz_quarter.notional_usdt,
+        "Nano Half-Kelly clean setup ({}) must unlock TwoStage50_50 >= $10.50 & beat Quarter-Kelly ({})",
+        sz_half.notional_usdt,
+        sz_quarter.notional_usdt
+    );
+    assert_eq!(sz_half.partial_exit_mode, PartialExitMode::TwoStage50_50);
+    assert!(sz_half.risk_pct_of_equity <= Decimal::new(5, 0));
+
+    // 4. Funding Carry Tailwind Bonus: Long receiving -8 bps funding outranks identical Long paying +8 bps!
+    let scanner = HierarchicalScanner::new(cfg.scanner);
+    let mut pred_a = strong_pred.clone();
+    pred_a.symbol = Symbol::new("PAYUSUSDT");
+    let mut pred_b = strong_pred;
+    pred_b.symbol = Symbol::new("COSTUSUSDT");
+    let inputs = vec![
+        OpportunityInput {
+            prediction: pred_a,
+            liquidity: lq.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.0,
+            relative_strength_vs_btc: 2.0,
+        },
+        OpportunityInput {
+            prediction: pred_b,
+            liquidity: lq,
+            max_corr_with_open: 0.0,
+            est_rr: 2.0,
+            relative_strength_vs_btc: 2.0,
+        },
+    ];
+    let mut fmap = HashMap::new();
+    fmap.insert(Symbol::new("PAYUSUSDT"), -8.0); // Negative funding -> Long RECEIVES 8 bps!
+    fmap.insert(Symbol::new("COSTUSUSDT"), 8.0); // Positive funding -> Long PAYS 8 bps
+    let ranked = scanner.rank_opportunities_smart_with_funding(
+        &inputs,
+        &MarketBreadthContext::default(),
+        &HashMap::new(),
+        Some(&fmap),
+        5.0,
+    );
+    assert_eq!(ranked.len(), 2, "Funding tailwind must NEVER block either trade");
+    assert_eq!(ranked[0].symbol.as_str(), "PAYUSUSDT");
+    assert!(ranked[0].opportunity_cost_score > ranked[1].opportunity_cost_score);
+}
+
+#[tokio::test]
+async fn deep_quant_v3_intelligence_suite_ws_pool_mtf_fvg_sweep_alpha_tournament_and_closed_loop_tuner() {
+    use accountability::PredictionAccountabilityEngine;
+    use adaptive_learning::{AdaptiveLearningEngine, TradingSession};
+    use chrono::Duration;
+    use domain::{Candle, ExitMechanism, MarketRegime, Side, Symbol, Timeframe, TradeRecord};
+    use exit_intelligence::{build_predictive_tp_plan, compute_plan_net_ev_r};
+    use market_structure::{aggregate_5m_to_15m, analyze_market_structure};
+    use opportunity::{HierarchicalScanner, MarketBreadthContext, OpportunityInput};
+    use regime::{compute_cross_asset_alpha, RegimeAssessment};
+    use strategy::{default_strategy_suite, StrategyContext};
+    use strategy_evolution::StrategyEvolutionManager;
+    use uuid::Uuid;
+
+    // 1. Dynamic Rotating Top-10 WebSocket Pool + Live Observatory Snapshot Session/SelfTuning exposure
+    let mut cfg = EngineConfig::default_paper();
+    cfg.exchange.universe.clear(); // Pure market-driven mode (`universe = []`)
+    let base_dir = std::env::temp_dir().join(format!("deep_quant_v3_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&base_dir).unwrap();
+    cfg.storage.sqlite_path = base_dir.join("engine.db").to_string_lossy().to_string();
+    cfg.storage.parquet_dir = base_dir.join("parquet").to_string_lossy().to_string();
+    let store = persistence::SqliteStore::open(&cfg.storage.sqlite_path).unwrap();
+    let parquet = persistence::ParquetHistoricalStore::new(&cfg.storage.parquet_dir, 7).unwrap();
+    let exchange = std::sync::Arc::new(exchange_adapter::PaperExchangeAdapter::new(
+        cfg.engine.initial_equity_usdt,
+        &[],
+    ));
+    let rt = runtime::EngineRuntime::new(cfg.clone(), exchange, store, parquet).unwrap();
+
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(64);
+    rt.set_ws_control_sender(ws_tx);
+    let batch1: Vec<Symbol> = ["SOLUSDT", "ETHUSDT", "XRPUSDT", "DOGEUSDT"]
+        .iter()
+        .map(|s| Symbol::new(*s))
+        .collect();
+    rt.sync_rotating_top_ws_pool(&batch1, 3);
+    // Only top 3 subscribed (SOL, ETH, XRP)
+    let mut sub_count = 0usize;
+    while let Ok(cmd) = ws_rx.try_recv() {
+        if matches!(cmd, exchange_adapter::WsControlCmd::Subscribe(_)) {
+            sub_count += 1;
+        }
+    }
+    assert_eq!(sub_count, 3, "Rotating Top-N pool must subscribe exactly N symbols");
+
+    // Rotate pool: XRP drops out, AVAX enters -> XRP unsubscribes & AVAX subscribes
+    let batch2: Vec<Symbol> = ["SOLUSDT", "ETHUSDT", "AVAXUSDT"]
+        .iter()
+        .map(|s| Symbol::new(*s))
+        .collect();
+    rt.sync_rotating_top_ws_pool(&batch2, 3);
+    let mut saw_unsub = false;
+    let mut saw_sub = false;
+    while let Ok(cmd) = ws_rx.try_recv() {
+        match cmd {
+            exchange_adapter::WsControlCmd::Unsubscribe(list) => {
+                if list.iter().any(|s| s.starts_with("xrpusdt@")) {
+                    saw_unsub = true;
+                }
+            }
+            exchange_adapter::WsControlCmd::Subscribe(list) => {
+                if list.iter().any(|s| s.starts_with("avaxusdt@")) {
+                    saw_sub = true;
+                }
+            }
+        }
+    }
+    assert!(saw_sub && saw_unsub, "Rotating WS pool must dynamically subscribe newcomers and unsubscribe dropped pairs");
+
+    // 2. Local 15m MTF aggregation + 3-Candle Bullish FVG + SSL Sweep Reclaim + 6-strategy suite
+    let t0 = Utc::now() - Duration::minutes(5 * 40);
+    let mut c_sweep = Vec::new();
+    for i in 0..30 {
+        let base = 100.0 + ((i as f64 * 0.4).sin()) * 0.8;
+        let lo = if i == 10 || i == 20 { 98.5 } else { base - 0.5 };
+        let hi = base + 0.5;
+        c_sweep.push(Candle {
+            symbol: Symbol::new("SOLUSDT"),
+            timeframe: Timeframe::M5,
+            open_time: t0 + Duration::minutes(5 * i),
+            close_time: t0 + Duration::minutes(5 * (i + 1)),
+            open: Decimal::from_f64_retain(base).unwrap().round_dp(4),
+            high: Decimal::from_f64_retain(hi).unwrap().round_dp(4),
+            low: Decimal::from_f64_retain(lo).unwrap().round_dp(4),
+            close: Decimal::from_f64_retain(base + 0.1).unwrap().round_dp(4),
+            volume: Decimal::new(1000, 0),
+            quote_volume: Decimal::new(100_000, 0),
+            trades: 120,
+            is_closed: true,
+        });
+    }
+    // Add an unmistakable SSL sweep & reclaim closed bar (wicks to 97.4 below 98.5 equal lows, closes back at 99.6)
+    c_sweep.push(Candle {
+        symbol: Symbol::new("SOLUSDT"),
+        timeframe: Timeframe::M5,
+        open_time: t0 + Duration::minutes(5 * 30),
+        close_time: t0 + Duration::minutes(5 * 31),
+        open: Decimal::new(994, 1),
+        high: Decimal::new(998, 1),
+        low: Decimal::new(974, 1),
+        close: Decimal::new(996, 1),
+        volume: Decimal::new(2600, 0),
+        quote_volume: Decimal::new(258_000, 0),
+        trades: 310,
+        is_closed: true,
+    });
+    let m15 = aggregate_5m_to_15m(&c_sweep);
+    assert_eq!(m15.len(), 10, "31 5m bars must aggregate cleanly into 10 local 15m bars");
+    let st_sweep = analyze_market_structure(&c_sweep, &m15);
+    assert!(
+        st_sweep.ssl_sweep_reclaim,
+        "Closed-bar sweep below SSL with deep lower wick reclaim must trigger ssl_sweep_reclaim"
+    );
+    assert_eq!(st_sweep.sweep_wick_extreme, Some(Decimal::new(974, 1)));
+
+    // Build an active 3-candle bullish FVG retest sequence
+    let mut c_fvg = c_sweep[..24].to_vec();
+    // c1 (idx 24): high = 100.2
+    c_fvg.push(Candle {
+        open: Decimal::new(998, 1),
+        high: Decimal::new(1002, 1),
+        low: Decimal::new(996, 1),
+        close: Decimal::new(1001, 1),
+        ..c_sweep[0].clone()
+    });
+    // c2 (idx 25): impulsive bullish displacement
+    c_fvg.push(Candle {
+        open: Decimal::new(1001, 1),
+        high: Decimal::new(1032, 1),
+        low: Decimal::new(1001, 1),
+        close: Decimal::new(1030, 1),
+        ..c_sweep[0].clone()
+    });
+    // c3 (idx 26): low = 101.6 (> c1.high 100.2 -> 1.4 gap >> 0.25 ATR)
+    c_fvg.push(Candle {
+        open: Decimal::new(1030, 1),
+        high: Decimal::new(1036, 1),
+        low: Decimal::new(1016, 1),
+        close: Decimal::new(1032, 1),
+        ..c_sweep[0].clone()
+    });
+    // Retest bar (idx 27): dips into FVG (101.0 <= 101.6) and closes holding lower boundary (102.0 >= 100.2)
+    c_fvg.push(Candle {
+        open: Decimal::new(1030, 1),
+        high: Decimal::new(1031, 1),
+        low: Decimal::new(1010, 1),
+        close: Decimal::new(1020, 1),
+        ..c_sweep[0].clone()
+    });
+    let st_fvg = analyze_market_structure(&c_fvg, &c_fvg);
+    assert!(st_fvg.active_bullish_fvg.is_some(), "Must detect unfilled 3-candle bullish FVG");
+    assert!(st_fvg.price_in_bullish_fvg, "Retest holding bullish FVG boundary must set price_in_bullish_fvg");
+
+    // Verify all 6 strategies are registered & liquidity_sweep_reclaim_v1 fires with structure-anchored SL
+    let suite = default_strategy_suite();
+    assert_eq!(suite.len(), 6, "Strategy suite must include all 6 quant strategies");
+    let feats_sweep = quantitative::compute_shared_features(&c_sweep);
+    let flow_sweep = order_flow::analyze_order_flow(&[], None, 50_000.0);
+    let deriv_sweep = derivatives::analyze_derivatives(
+        0.2,
+        &domain::DerivativesMetrics {
+            symbol: Symbol::new("SOLUSDT"),
+            mark_price: Decimal::new(996, 1),
+            index_price: Decimal::new(996, 1),
+            last_price: Decimal::new(996, 1),
+            open_interest: Decimal::new(100_000, 0),
+            open_interest_delta_pct: 1.5,
+            funding_rate: Decimal::ZERO,
+            next_funding_time: Utc::now() + Duration::hours(4),
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: Utc::now(),
+        },
+        &[],
+    );
+    let liq_sweep = liquidity::analyze_liquidity(&c_sweep, None, 15.0);
+    let reg_sideways = RegimeAssessment {
+        regime: MarketRegime::Sideways,
+        confidence: 0.78,
+        shock_detected: false,
+        flash_crash_detected: false,
+        extreme_pump_detected: false,
+        shock_magnitude_sigma: 0.8,
+        hmm_probs: feats_sweep.hmm_probs.clone(),
+        rationale: "Sideways range".into(),
+    };
+    let pred_sweep = prediction::generate_prediction(
+        &Symbol::new("SOLUSDT"),
+        &feats_sweep,
+        &st_sweep,
+        &flow_sweep,
+        &deriv_sweep,
+        &liq_sweep,
+        &reg_sideways,
+        1.0,
+        300,
+    );
+    let sweep_ctx = StrategyContext {
+        symbol: &Symbol::new("SOLUSDT"),
+        features: &feats_sweep,
+        structure: &st_sweep,
+        flow: &flow_sweep,
+        derivs: &deriv_sweep,
+        liquidity: &liq_sweep,
+        regime: &reg_sideways,
+        prediction: &pred_sweep,
+        signal_half_life_secs: 300,
+    };
+    let sweep_sig = suite
+        .iter()
+        .find(|s| s.id() == "liquidity_sweep_reclaim_v1")
+        .unwrap()
+        .evaluate(&sweep_ctx)
+        .expect("liquidity_sweep_reclaim_v1 must trigger on confirmed SSL sweep reclaim");
+    assert_eq!(sweep_sig.side, Side::Long);
+    assert!(
+        sweep_sig.suggested_hard_sl < Decimal::new(974, 1),
+        "Structure-anchored Smart SL ({}) must sit strictly below sweep wick low 97.4!",
+        sweep_sig.suggested_hard_sl
+    );
+
+    // 3. Liquidity-Magnet Front-Running TP Plan + True Fat-Tail Net EV_R
+    let tp_plan = build_predictive_tp_plan(
+        sweep_sig.entry_price,
+        sweep_sig.suggested_hard_sl,
+        Side::Long,
+        &feats_sweep,
+        &st_sweep,
+        &liq_sweep,
+    );
+    assert!(tp_plan.tp1_price > sweep_sig.entry_price);
+    assert!(tp_plan.tp2_price > tp_plan.tp1_price);
+    assert!(tp_plan.tp3_price > tp_plan.tp2_price);
+    let ev_r = compute_plan_net_ev_r(&tp_plan, sweep_sig.entry_price, sweep_sig.suggested_hard_sl, 0.65, 10.0);
+    assert!(ev_r.is_finite() && ev_r > 0.0, "Positive edge plan must yield positive Net EV_R ({ev_r})");
+
+    // 4. Cross-Asset Rolling OLS Beta & Idiosyncratic Residual Alpha vs BTC + Rank v3
+    let btc_c = simulation::generate_synthetic_candles("BTCUSDT", Timeframe::M5, 60, 90_000.0, 0.0002, 0.002);
+    let leader_c = simulation::generate_synthetic_candles("LEADERUSDT", Timeframe::M5, 60, 100.0, 0.0022, 0.003);
+    let laggard_c = simulation::generate_synthetic_candles("LAGGARDUSDT", Timeframe::M5, 60, 100.0, -0.0012, 0.003);
+    let alpha_leader = compute_cross_asset_alpha(&leader_c, &btc_c, &leader_c, &btc_c);
+    let alpha_laggard = compute_cross_asset_alpha(&laggard_c, &btc_c, &laggard_c, &btc_c);
+    assert!(
+        alpha_leader.residual_alpha_5m_pct > alpha_laggard.residual_alpha_5m_pct,
+        "Outperforming alt ({:+.2}%) must have higher idiosyncratic alpha than laggard ({:+.2}%)",
+        alpha_leader.residual_alpha_5m_pct,
+        alpha_laggard.residual_alpha_5m_pct
+    );
+    let scanner = HierarchicalScanner::new(cfg.scanner.clone());
+    let mut p_lead = pred_sweep.clone();
+    p_lead.symbol = Symbol::new("LEADERUSDT");
+    p_lead.preferred_side = Some(Side::Long);
+    p_lead.scenarios = domain::ScenarioDistribution::normalized(0.68, 0.18, 0.14);
+    let mut p_lag = p_lead.clone();
+    p_lag.symbol = Symbol::new("LAGGARDUSDT");
+    let mut amap = HashMap::new();
+    amap.insert(Symbol::new("LEADERUSDT"), (1.1, 2.2, 0.4));
+    amap.insert(Symbol::new("LAGGARDUSDT"), (1.1, -2.0, 0.4));
+    let ranked_v3 = scanner.rank_opportunities_smart_v3(
+        &[
+            OpportunityInput {
+                prediction: p_lead,
+                liquidity: liq_sweep.clone(),
+                max_corr_with_open: 0.0,
+                est_rr: 2.0,
+                relative_strength_vs_btc: 1.0,
+            },
+            OpportunityInput {
+                prediction: p_lag,
+                liquidity: liq_sweep,
+                max_corr_with_open: 0.0,
+                est_rr: 2.0,
+                relative_strength_vs_btc: 1.0,
+            },
+        ],
+        &MarketBreadthContext::default(),
+        &HashMap::new(),
+        None,
+        Some(&amap),
+        5.0,
+    );
+    assert_eq!(ranked_v3[0].symbol.as_str(), "LEADERUSDT");
+    assert!(ranked_v3[0].idiosyncratic_alpha_pct > 2.0);
+
+    // 5. Closed-Loop Counterfactual Auto-Tuner + Session/Symbol Empirical Bayes + Regime×Side Calibration
+    let mut learner = AdaptiveLearningEngine::new();
+    for _ in 0..8 {
+        learner.record_counterfactual(0.6, 2.2, "hold_to_tp3", 1.1);
+    }
+    let st_early = learner.self_tuning();
+    assert!(
+        st_early.trailing_atr_delta > 0.05 && st_early.runner_promo_cont_delta < -1.0,
+        "Chronic early-exit regret must widen trailing (+delta) and ease runner promo (-cont)"
+    );
+    let mut learner_gb = AdaptiveLearningEngine::new();
+    for _ in 0..8 {
+        learner_gb.record_counterfactual(0.1, 2.1, "full_close_tp1", 0.9);
+    }
+    let st_gb = learner_gb.self_tuning();
+    assert!(
+        st_gb.trailing_atr_delta < -0.05 && st_gb.runner_promo_cont_delta > 1.0,
+        "Chronic profit giveback must tighten trailing (-delta) and raise runner promo bar (+cont)"
+    );
+
+    // Session & Symbol Empirical Bayes weights stay bounded and adapt to realized trades
+    let now_ny = chrono::DateTime::parse_from_rfc3339("2026-12-19T15:00:00Z")
+        .unwrap()
+        .with_timezone(&Utc);
+    assert_eq!(TradingSession::from_utc(now_ny), TradingSession::NewYork);
+    for _ in 0..8 {
+        learner.record_trade(&TradeRecord {
+            trade_id: Uuid::new_v4(),
+            position_id: Uuid::new_v4(),
+            symbol: Symbol::new("SOLUSDT"),
+            side: Side::Long,
+            strategy_id: "trend_continuation_v1".into(),
+            regime: MarketRegime::Trending,
+            entry_price: Decimal::new(100, 0),
+            final_exit_price: Decimal::new(104, 0),
+            quantity: Decimal::ONE,
+            leverage: Decimal::new(5, 0),
+            tp_source: "TP2".into(),
+            exit_reason: ExitMechanism::StaticR,
+            gross_pnl: Decimal::new(4, 0),
+            fees: Decimal::new(1, 1),
+            funding: Decimal::ZERO,
+            slippage_cost: Decimal::ZERO,
+            net_pnl: Decimal::new(39, 1),
+            net_pnl_pct: Decimal::new(39, 0),
+            r_multiple: Decimal::new(20, 1),
+            mfe_r: Decimal::new(22, 1),
+            mae_r: Decimal::new(-2, 1),
+            duration_secs: 600,
+            partial_summary: "100%".into(),
+            attribution: serde_json::json!({}),
+            opened_at: now_ny,
+            closed_at: now_ny + Duration::minutes(10),
+        });
+    }
+    assert!(learner.session_weight(TradingSession::NewYork) > 1.05);
+    assert!(learner.symbol_weight(&Symbol::new("SOLUSDT")) > 1.05);
+
+    // Regime × Side independent calibration isolates Sideways overconfidence from Trending Longs
+    let mut acc = PredictionAccountabilityEngine::new();
+    for _ in 0..16 {
+        acc.record_resolved_with_context(MarketRegime::Sideways, Side::Short, 0.85, false);
+    }
+    for _ in 0..16 {
+        acc.record_resolved_with_context(MarketRegime::Trending, Side::Long, 0.72, true);
+    }
+    let cal_sideways_short = acc.calibration_multiplier_for(MarketRegime::Sideways, Some(Side::Short));
+    let cal_trending_long = acc.calibration_multiplier_for(MarketRegime::Trending, Some(Side::Long));
+    assert!(
+        cal_sideways_short < 0.85 && (cal_trending_long - 1.0).abs() < 1e-6,
+        "Sideways Short overconfidence ({cal_sideways_short}) must NOT dampen well-calibrated Trending Longs ({cal_trending_long})!"
+    );
+
+    // Strategy Evolution exports & restores all 6 baseline champions cleanly
+    let mut evo = StrategyEvolutionManager::with_initial_champions();
+    assert_eq!(evo.list_records().len(), 6);
+    let exported = evo.export_records();
+    evo.restore_records(exported);
+    assert_eq!(evo.list_records().len(), 6);
+
+    // Observatory Snapshot surfaces active_session & self_tuning cleanly
+    let snap = rt.observatory_snapshot();
+    assert_eq!(snap.learning.session_stats.len(), 4);
+    assert_eq!(snap.learning.self_tuning.counterfactuals_analyzed, 0);
+}
+
 

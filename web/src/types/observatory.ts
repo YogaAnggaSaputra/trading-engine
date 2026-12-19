@@ -9,6 +9,7 @@ export type OperationalMode =
   | 'recovery'
   | 'observation';
 export type MarketRegime = 'trending' | 'sideways' | 'volatile' | 'transition';
+export type TradingSession = 'asia' | 'london' | 'new_york' | 'low_liq';
 export type BreadthRegime =
   | 'risk_on_broad'
   | 'selective_rotation'
@@ -169,6 +170,15 @@ export interface CalibrationBin {
   calibration_gap: number;
 }
 
+export interface ContextCalibrationSummary {
+  regime: MarketRegime;
+  side: Side;
+  sample_count: number;
+  directional_accuracy: number;
+  brier_score: number;
+  calibration_multiplier: number;
+}
+
 export interface AccountabilityReport {
   total_logged: number;
   total_resolved: number;
@@ -177,6 +187,7 @@ export interface AccountabilityReport {
   overconfidence_detected: boolean;
   calibration_multiplier: number;
   calibration_bins: CalibrationBin[];
+  context_calibrations?: ContextCalibrationSummary[];
 }
 
 export interface PerformanceSummary {
@@ -210,6 +221,33 @@ export interface StrategyRegimeStats {
   suspended_due_to_decay: boolean;
 }
 
+export interface SessionEdgeStat {
+  session: TradingSession;
+  label: string;
+  total_trades: number;
+  win_rate: number;
+  net_expectancy_r: number;
+  empirical_weight: number;
+}
+
+export interface SymbolEdgeStat {
+  symbol: string;
+  total_trades: number;
+  win_rate: number;
+  net_expectancy_r: number;
+  empirical_weight: number;
+}
+
+export interface SelfTuningState {
+  trailing_atr_delta: number;
+  runner_promo_cont_delta: number;
+  counterfactuals_analyzed: number;
+  avg_regret_r: number;
+  early_exit_rate: number;
+  giveback_rate: number;
+  last_adjustment_note: string;
+}
+
 export interface AdaptiveLearningSummary {
   total_trades_learned: number;
   strategy_stats: StrategyRegimeStats[];
@@ -217,6 +255,9 @@ export interface AdaptiveLearningSummary {
   missed_opportunities_count: number;
   avg_missed_r: number;
   key_lessons: string[];
+  session_stats?: SessionEdgeStat[];
+  symbol_stats?: SymbolEdgeStat[];
+  self_tuning?: SelfTuningState;
 }
 
 export interface StrategyCandidateRecord {
@@ -355,6 +396,8 @@ export interface RankedOpportunity {
   correlation_penalty: number;
   liquidity_quality_0_100: number;
   relative_strength_vs_btc: number;
+  beta_to_btc?: number;
+  idiosyncratic_alpha_pct?: number;
   breadth_regime: BreadthRegime;
   cluster_deduplicated: boolean;
   opportunity_cost_score: number;
@@ -433,6 +476,42 @@ export interface CandidatePipelineTrace {
   sizing_partial_mode: string | null;
   routing_mode: string | null;
   execution_outcome: string | null;
+  net_ev_r?: number | null;
+  tournament_score?: number | null;
+  aggression_imbalance?: number | null;
+  oi_delta_pct?: number | null;
+  alpha_vs_btc_pct?: number | null;
+}
+
+export interface TournamentContenderSummary {
+  rank: number;
+  symbol: string;
+  side: Side;
+  strategy_id: string;
+  net_ev_r: number;
+  fused_score: number;
+  estimated_rr: string;
+  alpha_vs_btc_pct: number;
+  aggression_imbalance: number;
+  oi_delta_pct: number;
+  funding_rate_bps: number;
+  session_weight: number;
+  symbol_weight: number;
+  tournament_score: number;
+  selected: boolean;
+  outcome: string;
+}
+
+export interface TournamentSummary {
+  active_session: TradingSession | null;
+  contenders_count: number;
+  winner_symbol: string | null;
+  winner_side: Side | null;
+  winner_strategy: string | null;
+  winner_ev_r: number | null;
+  runner_up_ev_r: number | null;
+  rationale: string;
+  contenders: TournamentContenderSummary[];
 }
 
 export interface PipelineCycleTrace {
@@ -448,6 +527,7 @@ export interface PipelineCycleTrace {
   pullback_watchlist_count: number;
   entries_executed: number;
   shadow_signals: number;
+  tournament?: TournamentSummary | null;
 }
 
 export interface PipelineCycleSummary {
@@ -592,6 +672,13 @@ export interface SymbolStatusSummary {
   funding_rate_bps: number;
   short_squeeze_score: number;
   long_squeeze_score: number;
+  aggression_imbalance?: number;
+  smart_money_proxy_score?: number;
+  oi_delta_pct?: number;
+  hawkes_liq_intensity?: number;
+  alpha_vs_btc_pct?: number;
+  beta_to_btc?: number;
+  rsi_14?: number;
   quarantined: boolean;
   quarantine_reason: string | null;
   has_open_position: boolean;
@@ -708,6 +795,7 @@ export interface ObservatorySnapshot {
   tracked_symbols: SymbolStatusSummary[];
   active_cooldowns?: ActiveCooldownSummary[];
   active_ws_streams?: string[];
+  active_session?: TradingSession;
   active_config?: ActiveConfigSummary;
   rate_limit_used_weight?: number;
   rate_limit_max_weight?: number;
@@ -812,6 +900,17 @@ export interface SymbolFullAnalysis {
     momentum_exhaustion: number;
     mtf_aligned_long: boolean;
     mtf_aligned_short: boolean;
+    mtf_15m_bias?: string;
+    htf_1h_bias?: string;
+    ssl_sweep_reclaim?: boolean;
+    bsl_sweep_reclaim?: boolean;
+    price_in_bullish_fvg?: boolean;
+    price_in_bearish_fvg?: boolean;
+    rsi_14?: number;
+    bullish_regular_divergence?: boolean;
+    bearish_regular_divergence?: boolean;
+    bullish_hidden_divergence?: boolean;
+    bearish_hidden_divergence?: boolean;
   };
   order_flow: {
     cvd: number;
@@ -894,6 +993,13 @@ export interface SymbolFullAnalysis {
     valid_until_utc: string;
     calibration_multiplier: number;
     evidence_notes: string[];
+  };
+  alpha_vs_btc?: {
+    beta_to_btc: number;
+    residual_alpha_5m_pct: number;
+    residual_alpha_1h_pct: number;
+    btc_momentum_15m_pct: number;
+    sample_bars: number;
   };
 }
 

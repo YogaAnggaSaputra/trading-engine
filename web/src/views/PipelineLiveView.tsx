@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowRight, Filter, Layers, Radio } from 'lucide-react';
+import { ArrowRight, Filter, Layers, Radio, Trophy } from 'lucide-react';
 import {
   PIPELINE_STATIONS,
   PipelineTransitMap,
@@ -200,6 +200,43 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket, l
             </span>
           </div>
         </div>
+
+        {/* Full-Cycle EV Tournament Banner (Deep Quant v3) */}
+        {cycle?.tournament && (
+          <div
+            style={{
+              marginTop: 12,
+              padding: '10px 14px',
+              borderRadius: 'var(--radius-md)',
+              border: '1px solid var(--seam-subtle)',
+              background: 'var(--surface-2)',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.8rem' }}>
+              <Trophy size={15} className="ink-cobalt" />
+              <strong>{tr(lang, 'Turnamen EV Siklus:', 'Cycle EV Tournament:')}</strong>
+              <span>{cycle.tournament.rationale}</span>
+            </div>
+            <div className="mono" style={{ display: 'flex', gap: 8, flexWrap: 'wrap', fontSize: '0.74rem' }}>
+              <span className="tag cobalt">
+                {cycle.tournament.contenders_count} {tr(lang, 'Lolos Filter', 'Contenders')}
+              </span>
+              {cycle.tournament.winner_symbol && (
+                <span className="tag emerald">
+                  #1 {cycle.tournament.winner_symbol}{' '}
+                  {cycle.tournament.winner_ev_r !== null
+                    ? `(${fmtSigned(cycle.tournament.winner_ev_r, 2, 'R')})`
+                    : ''}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Section 2: Split Live Workbench */}

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use domain::{Side, Symbol};
+use domain::{MarketRegime, Side, Symbol};
 use prediction::MultiScenarioPrediction;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -12,10 +12,22 @@ use uuid::Uuid;
 struct PendingPrediction {
     prediction_id: Uuid,
     symbol: Symbol,
+    regime: MarketRegime,
     predicted_side: Side,
     predicted_prob: f64,
     ref_price: Decimal,
     resolve_after: DateTime<Utc>,
+}
+
+/// Regime- & Side-specific reliability calibration snapshot (Deep Quant v3).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ContextCalibrationSummary {
+    pub regime: MarketRegime,
+    pub side: Side,
+    pub sample_count: usize,
+    pub directional_accuracy: f64,
+    pub brier_score: f64,
+    pub calibration_multiplier: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -27,15 +39,19 @@ pub struct AccountabilityReport {
     pub overconfidence_detected: bool,
     pub calibration_multiplier: f64,
     pub calibration_bins: Vec<CalibrationBin>,
+    /// Regime- & Side-segmented reliability calibration (prevents Sideways noise from damping Trending Longs!).
+    #[serde(default)]
+    pub context_calibrations: Vec<ContextCalibrationSummary>,
 }
 
-/// Prediction Accountability Engine (PRD Doc 03 Sec 5):
+/// Prediction Accountability Engine (PRD Doc 03 Sec 5 + Deep Quant v3 Regime/Side Calibration):
 /// Records every prediction BEFORE its outcome is known, evaluates directional accuracy,
-/// Brier Score & Reliability Calibration, and automatically dampens confidence if overconfident!
+/// Brier Score & Reliability Calibration globally and per `(MarketRegime, Side)`.
 #[derive(Debug, Default)]
 pub struct PredictionAccountabilityEngine {
     pending: HashMap<Uuid, PendingPrediction>,
     resolved: Vec<(f64, bool)>,
+    resolved_by_context: HashMap<(MarketRegime, Side), Vec<(f64, bool)>>,
     total_logged: usize,
 }
 
@@ -73,6 +89,7 @@ impl PredictionAccountabilityEngine {
             PendingPrediction {
                 prediction_id: pred.prediction_id,
                 symbol: pred.symbol.clone(),
+                regime: pred.regime,
                 predicted_side: side,
                 predicted_prob: p.clamp(0.01, 0.99),
                 ref_price,
@@ -82,7 +99,12 @@ impl PredictionAccountabilityEngine {
     }
 
     /// Resolves expired predictions using current realized market price and prunes orphaned stale entries.
-    pub fn resolve_due(&mut self, symbol: &Symbol, current_price: Decimal, now: DateTime<Utc>) -> usize {
+    pub fn resolve_due(
+        &mut self,
+        symbol: &Symbol,
+        current_price: Decimal,
+        now: DateTime<Utc>,
+    ) -> usize {
         self.resolve_due_detailed(symbol, current_price, now).len()
     }
 
@@ -114,6 +136,14 @@ impl PredictionAccountabilityEngine {
                 let y = if hit { 1.0 } else { 0.0 };
                 let brier = (p.predicted_prob - y).powi(2);
                 self.resolved.push((p.predicted_prob, hit));
+                let ctx_vec = self
+                    .resolved_by_context
+                    .entry((p.regime, p.predicted_side))
+                    .or_default();
+                ctx_vec.push((p.predicted_prob, hit));
+                if ctx_vec.len() > 500 {
+                    ctx_vec.drain(0..ctx_vec.len() - 500);
+                }
                 resolved_out.push((p.prediction_id, hit, brier));
             }
         }
@@ -139,19 +169,35 @@ impl PredictionAccountabilityEngine {
     /// Directly records a resolved observation (for replay/tests/trade close calibration).
     pub fn record_resolved(&mut self, predicted_prob: f64, outcome_hit: bool) {
         self.total_logged += 1;
-        self.resolved.push((predicted_prob.clamp(0.01, 0.99), outcome_hit));
+        self.resolved
+            .push((predicted_prob.clamp(0.01, 0.99), outcome_hit));
     }
 
-    /// Returns adaptive calibration damping multiplier in [0.65, 1.0].
-    /// If high-probability predictions (e.g. 80-90%) only materialize ~70%, dampens probabilities!
-    pub fn calibration_multiplier(&self) -> f64 {
-        if self.resolved.len() < 15 {
+    /// Directly records a regime- & side-tagged resolved observation.
+    pub fn record_resolved_with_context(
+        &mut self,
+        regime: MarketRegime,
+        side: Side,
+        predicted_prob: f64,
+        outcome_hit: bool,
+    ) {
+        let p = predicted_prob.clamp(0.01, 0.99);
+        self.record_resolved(p, outcome_hit);
+        let ctx_vec = self.resolved_by_context.entry((regime, side)).or_default();
+        ctx_vec.push((p, outcome_hit));
+        if ctx_vec.len() > 500 {
+            ctx_vec.drain(0..ctx_vec.len() - 500);
+        }
+    }
+
+    fn multiplier_from_samples(samples: &[(f64, bool)], min_samples: usize) -> f64 {
+        if samples.len() < min_samples {
             return 1.0;
         }
-        let bins = reliability_calibration(&self.resolved, 5);
+        let bins = reliability_calibration(samples, 5);
         let high_gap: f64 = bins
             .iter()
-            .filter(|b| b.bucket_low >= 0.6 && b.count >= 5)
+            .filter(|b| b.bucket_low >= 0.6 && b.count >= 4)
             .map(|b| b.calibration_gap)
             .fold(0.0_f64, f64::max);
 
@@ -160,6 +206,34 @@ impl PredictionAccountabilityEngine {
         } else {
             1.0
         }
+    }
+
+    /// Returns global adaptive calibration damping multiplier in [0.65, 1.0].
+    pub fn calibration_multiplier(&self) -> f64 {
+        Self::multiplier_from_samples(&self.resolved, 15)
+    }
+
+    /// Returns regime- & side-aware calibration multiplier when >= 12 context samples exist,
+    /// smoothly falling back to the global multiplier otherwise.
+    pub fn calibration_multiplier_for(&self, regime: MarketRegime, side: Option<Side>) -> f64 {
+        if let Some(s) = side {
+            if let Some(ctx_samples) = self.resolved_by_context.get(&(regime, s)) {
+                if ctx_samples.len() >= 12 {
+                    return Self::multiplier_from_samples(ctx_samples, 12);
+                }
+            }
+        }
+        // Check pooled regime samples across both sides before global fallback
+        let mut regime_pool: Vec<(f64, bool)> = Vec::new();
+        for s in [Side::Long, Side::Short] {
+            if let Some(v) = self.resolved_by_context.get(&(regime, s)) {
+                regime_pool.extend_from_slice(v);
+            }
+        }
+        if regime_pool.len() >= 15 {
+            return Self::multiplier_from_samples(&regime_pool, 15);
+        }
+        self.calibration_multiplier()
     }
 
     pub fn report(&self) -> AccountabilityReport {
@@ -175,6 +249,24 @@ impl PredictionAccountabilityEngine {
         let overconf = bins
             .iter()
             .any(|b| b.bucket_low >= 0.6 && b.count >= 5 && b.calibration_gap > 0.08);
+
+        let mut context_calibrations = Vec::new();
+        for ((regime, side), samples) in &self.resolved_by_context {
+            if samples.is_empty() {
+                continue;
+            }
+            let h = samples.iter().filter(|(_, y)| *y).count();
+            context_calibrations.push(ContextCalibrationSummary {
+                regime: *regime,
+                side: *side,
+                sample_count: samples.len(),
+                directional_accuracy: h as f64 / samples.len() as f64,
+                brier_score: brier_score(samples),
+                calibration_multiplier: Self::multiplier_from_samples(samples, 12),
+            });
+        }
+        context_calibrations.sort_by_key(|a| std::cmp::Reverse(a.sample_count));
+
         AccountabilityReport {
             total_logged: self.total_logged,
             total_resolved: resolved_n,
@@ -183,6 +275,7 @@ impl PredictionAccountabilityEngine {
             overconfidence_detected: overconf,
             calibration_multiplier: self.calibration_multiplier(),
             calibration_bins: bins,
+            context_calibrations,
         }
     }
 }

@@ -2,7 +2,7 @@ pub mod observatory;
 pub use observatory::*;
 
 use accountability::{AccountabilityReport, PredictionAccountabilityEngine};
-use adaptive_learning::{AdaptiveLearningEngine, AdaptiveLearningSummary};
+use adaptive_learning::{AdaptiveLearningEngine, AdaptiveLearningSummary, TradingSession};
 use backtesting::{run_backtest, BacktestConfig, BacktestReport};
 use capital_management::{resolve_capital_profile, AdaptiveCapitalProfile, CapitalTier, KellyVolContext};
 use chrono::{Datelike, DateTime, Utc};
@@ -21,8 +21,8 @@ use exchange_adapter::{
 };
 use execution::{decide_entry_order_routing, ExecutionEngine};
 use exit_intelligence::{
-    adapt_tp_plan_for_notional, build_predictive_tp_plan, evaluate_dynamic_exit,
-    evaluate_trade_thesis, ExitAction,
+    adapt_tp_plan_for_notional, build_predictive_tp_plan, compute_plan_net_ev_r,
+    evaluate_dynamic_exit_tuned, evaluate_trade_thesis, ExitAction,
 };
 use liquidity::{analyze_liquidity_for_notional, LiquidityAnalysis};
 use market_data::MarketDataStore;
@@ -41,10 +41,13 @@ use persistence::{
 use portfolio::{PersistedRiskState, PortfolioBook, PortfolioRiskSnapshot};
 use position::PositionLifecycleFsm;
 use prediction::{generate_prediction, MultiScenarioPrediction};
-use profit_protection::evaluate_profit_protection_with_spike;
+use profit_protection::evaluate_profit_protection_tuned;
 use quantitative::{compute_shared_features, SharedQuantFeatures};
 use reconciliation::{ReconciliationEngine, ReconciliationReport};
-use regime::{assess_regime, compute_cross_asset_correlation, RegimeAssessment};
+use regime::{
+    assess_regime, compute_cross_asset_alpha, compute_cross_asset_correlation,
+    CrossAssetAlphaContext, RegimeAssessment,
+};
 use resource_guardian::{ResourceGuardian, ResourceSnapshot, ThrottleDecision};
 use risk::RiskGateway;
 use rust_decimal::prelude::ToPrimitive;
@@ -74,6 +77,9 @@ pub struct SymbolFullAnalysis {
     pub liquidity: LiquidityAnalysis,
     pub regime: RegimeAssessment,
     pub prediction: MultiScenarioPrediction,
+    /// Real-time Cross-Asset Rolling OLS Beta & Idiosyncratic Residual Alpha vs BTCUSDT.
+    #[serde(default)]
+    pub alpha_vs_btc: CrossAssetAlphaContext,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -148,6 +154,9 @@ pub struct EngineRuntime {
     symbol_cooldowns: RwLock<HashMap<Symbol, (DateTime<Utc>, String)>>,
     ws_cmd_tx: RwLock<Option<tokio::sync::mpsc::Sender<WsControlCmd>>>,
     active_ws_symbols: RwLock<BTreeSet<String>>,
+    /// Dynamic Top-10 rotating scanner WebSocket pool so live CVD, aggression imbalance,
+    /// Hawkes liquidation cascades & 500ms order book run continuously across active market leaders.
+    rotating_ws_pool: RwLock<BTreeSet<String>>,
     started_at: DateTime<Utc>,
     last_daily_recap_ordinal: AtomicU64,
     insufficient_capital_notified: AtomicBool,
@@ -223,11 +232,27 @@ impl EngineRuntime {
             specs_map.insert(sym, ContractSpec::default_usdt_perp(s));
         }
 
-        // Load persisted trades into adaptive learning on startup
+        // Load persisted trades & counterfactuals into adaptive learning on startup (closed-loop memory)
         let mut learning = AdaptiveLearningEngine::new();
         if let Ok(past_trades) = store.list_recent_trades(200) {
             for t in past_trades.iter().rev() {
                 learning.record_trade(t);
+            }
+        }
+        if let Ok(past_cfs) = store.list_recent_counterfactuals(30) {
+            for cf in past_cfs.iter().rev() {
+                learning.record_counterfactual(
+                    cf.actual_net_r,
+                    0.0,
+                    &cf.best_alternative,
+                    cf.regret_r,
+                );
+            }
+        }
+        let mut evolution = StrategyEvolutionManager::with_initial_champions();
+        if let Ok(Some(raw_evo)) = store.get_system_state("strategy_evolution_records") {
+            if let Ok(persisted) = serde_json::from_str::<Vec<StrategyCandidateRecord>>(&raw_evo) {
+                evolution.restore_records(persisted);
             }
         }
         let mut accountability = PredictionAccountabilityEngine::new();
@@ -261,7 +286,7 @@ impl EngineRuntime {
             portfolio: RwLock::new(portfolio),
             risk: RwLock::new(risk),
             learning: RwLock::new(learning),
-            evolution: RwLock::new(StrategyEvolutionManager::with_initial_champions()),
+            evolution: RwLock::new(evolution),
             accountability: RwLock::new(accountability),
             resource_guardian: RwLock::new(resource_guardian),
             self_healing: RwLock::new(SelfHealingCoordinator::new()),
@@ -283,6 +308,7 @@ impl EngineRuntime {
             symbol_cooldowns: RwLock::new(restored_cooldowns),
             ws_cmd_tx: RwLock::new(None),
             active_ws_symbols: RwLock::new(BTreeSet::new()),
+            rotating_ws_pool: RwLock::new(BTreeSet::new()),
             started_at: now,
             last_daily_recap_ordinal: AtomicU64::new(now.ordinal() as u64),
             insufficient_capital_notified: AtomicBool::new(false),
@@ -317,8 +343,26 @@ impl EngineRuntime {
         if let Ok(json) = serde_json::to_string(&cd_list) {
             let _ = self.store.set_system_state("symbol_cooldowns", &json);
         }
+        let evo_records = self.evolution.read().unwrap().export_records();
+        if !evo_records.is_empty() {
+            if let Ok(json) = serde_json::to_string(&evo_records) {
+                let _ = self.store.set_system_state("strategy_evolution_records", &json);
+            }
+        }
         let mode = self.risk.read().unwrap().mode();
         let _ = self.store.save_operational_mode(mode);
+    }
+
+    /// Synchronizes DSR-validated Challengers persisted by the scheduled `research-worker` into live memory.
+    pub fn sync_evolution_from_db(&self) {
+        if let Ok(Some(raw_evo)) = self.store.get_system_state("strategy_evolution_records") {
+            if let Ok(persisted) = serde_json::from_str::<Vec<StrategyCandidateRecord>>(&raw_evo) {
+                let mut evo = self.evolution.write().unwrap();
+                for rec in persisted {
+                    evo.upsert_record(rec);
+                }
+            }
+        }
     }
 
     /// Synchronizes local operator CLI `trigger-kill-switch` / `reset-kill-switch` commands
@@ -418,8 +462,11 @@ impl EngineRuntime {
     }
 
     /// Unsubscribes a dynamic WS symbol once it has no open position, is not in PullbackWatchlist,
-    /// and is not part of the base universe (keeps 2-Core VPS bandwidth & RAM minimal).
+    /// is not the BTCUSDT market benchmark, and is not pinned in configured universe (keeps 2-Core VPS bandwidth & RAM minimal).
     pub fn maybe_unsubscribe_ws(&self, sym: &Symbol) {
+        if sym.as_str().eq_ignore_ascii_case("BTCUSDT") {
+            return;
+        }
         let is_base = self
             .config
             .exchange
@@ -438,7 +485,12 @@ impl EngineRuntime {
             .list()
             .iter()
             .any(|w| &w.symbol == sym);
-        if still_open || still_wl {
+        let in_rotating_pool = self
+            .rotating_ws_pool
+            .read()
+            .unwrap()
+            .contains(sym.as_str());
+        if still_open || still_wl || in_rotating_pool {
             return;
         }
         let removed = self
@@ -459,6 +511,31 @@ impl EngineRuntime {
                 ];
                 let _ = tx.try_send(WsControlCmd::Unsubscribe(streams));
             }
+        }
+    }
+
+    /// Synchronizes the Dynamic Rotating Top-N WebSocket Pool with the current top viable market
+    /// leaders (bounded to `max_pool`, e.g. 10 -> ~66 streams total << Binance 200-stream limit).
+    /// Wakes up live `aggTrade` (CVD/Whale/Absorption), `forceOrder` (Hawkes Liquidation Cascade),
+    /// `depth20@500ms`, and `markPrice@1s` across ALL active scanner candidates with zero extra REST calls!
+    pub fn sync_rotating_top_ws_pool(&self, top_symbols: &[Symbol], max_pool: usize) {
+        let cap = max_pool.clamp(1, 15);
+        let desired: BTreeSet<String> = top_symbols
+            .iter()
+            .take(cap)
+            .map(|s| s.as_str().to_string())
+            .collect();
+        let prev = {
+            let mut pool = self.rotating_ws_pool.write().unwrap();
+            let old = pool.clone();
+            *pool = desired.clone();
+            old
+        };
+        for sym_s in &desired {
+            self.ensure_ws_subscribed(&Symbol::new(sym_s));
+        }
+        for old_s in prev.difference(&desired) {
+            self.maybe_unsubscribe_ws(&Symbol::new(old_s));
         }
     }
 
@@ -761,17 +838,27 @@ impl EngineRuntime {
             }
         }
 
-        // 3. Seed universe candles, order books & derivatives
-        let universe: Vec<Symbol> = self
-            .config
-            .exchange
-            .universe
-            .iter()
-            .map(Symbol::new)
-            .collect();
-        for sym in &universe {
-            let _ = self.refresh_symbol_data(sym).await;
+        // 3. Seed BTCUSDT benchmark (always required for Breadth / Shock / RS vs BTC) plus any optional
+        //    configured universe symbols & already-open SQLite positions.
+        let mut seed_syms: Vec<Symbol> = vec![Symbol::new("BTCUSDT")];
+        for u in &self.config.exchange.universe {
+            let sym = Symbol::new(u);
+            if !seed_syms.contains(&sym) {
+                seed_syms.push(sym);
+            }
         }
+        if let Ok(saved_open) = self.store.load_open_positions() {
+            for p in saved_open {
+                if !seed_syms.contains(&p.symbol) {
+                    seed_syms.push(p.symbol);
+                }
+            }
+        }
+        futures_util::future::join_all(
+            seed_syms.iter().map(|sym| self.refresh_symbol_data(sym)),
+        )
+        .await;
+        let universe = seed_syms;
 
         // 4. Reconcile SQLite WAL FSM state with authoritative Binance Futures positions
         if self.config.engine.mode == domain::ExecutionMode::Shadow {
@@ -814,6 +901,14 @@ impl EngineRuntime {
 
     pub async fn refresh_symbol_data(&self, symbol: &Symbol) -> Result<(), DomainError> {
         let start = Instant::now();
+        let (need_trades_seed, need_oi_seed) = {
+            let md = self.market_data.read().unwrap();
+            match md.get(symbol) {
+                Some(s) => (s.trades.len() < 15, s.derivatives.len() < 3),
+                None => (true, true),
+            }
+        };
+
         let candles_5m = self
             .exchange
             .fetch_candles(symbol, Timeframe::M5, 120)
@@ -823,7 +918,60 @@ impl EngineRuntime {
             .fetch_candles(symbol, Timeframe::H1, 48)
             .await?;
         let book = self.exchange.fetch_order_book(symbol, 20).await?;
-        let deriv = self.exchange.fetch_derivatives_metrics(symbol).await?;
+
+        // Seed 5m Open Interest history + Long/Short ratio ONCE on cold symbols so OI delta,
+        // crowding/squeeze detection, and OU basis/funding half-life wake up immediately!
+        let oi_hist = if need_oi_seed {
+            self.exchange
+                .fetch_open_interest_history(symbol, 12)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let ls_ratio = if need_oi_seed {
+            self.exchange
+                .fetch_long_short_ratio(symbol)
+                .await
+                .unwrap_or(1.0)
+        } else {
+            self.market_data
+                .read()
+                .unwrap()
+                .get(symbol)
+                .and_then(|s| s.derivatives.latest())
+                .map(|d| d.long_short_ratio)
+                .unwrap_or(1.0)
+        };
+        let mut deriv = self.exchange.fetch_derivatives_metrics(symbol).await?;
+        if (deriv.long_short_ratio - 1.0).abs() < 1e-6 && (ls_ratio - 1.0).abs() > 1e-6 {
+            deriv.long_short_ratio = ls_ratio;
+        }
+        // If adapter didn't yet compute OI delta on cold boot, compute directly from 5m OI history
+        if deriv.open_interest_delta_pct.abs() < 1e-6 && oi_hist.len() >= 2 {
+            let prev_oi = oi_hist[oi_hist.len() - 2].1;
+            let cur_oi = if deriv.open_interest > Decimal::ZERO {
+                deriv.open_interest
+            } else {
+                oi_hist.last().unwrap().1
+            };
+            if prev_oi > Decimal::ZERO {
+                deriv.open_interest_delta_pct = (((cur_oi - prev_oi) / prev_oi)
+                    * Decimal::new(100, 0))
+                .to_f64()
+                .unwrap_or(0.0);
+            }
+        }
+
+        // Seed recent aggTrades ONCE on cold symbols before rotating WS takes over tick-by-tick!
+        let seeded_trades = if need_trades_seed {
+            self.exchange
+                .fetch_recent_trades(symbol, 80)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
 
         {
             let mut md = self.market_data.write().unwrap();
@@ -838,6 +986,40 @@ impl EngineRuntime {
                     all_candles_ok = false;
                 }
             }
+            // Push historical OI snapshots (oldest -> newest) before live `deriv`
+            if oi_hist.len() >= 2 {
+                for w in oi_hist.windows(2) {
+                    let prev_oi = w[0].1;
+                    let (ts_ms, cur_oi) = w[1];
+                    let delta_pct = if prev_oi > Decimal::ZERO {
+                        (((cur_oi - prev_oi) / prev_oi) * Decimal::new(100, 0))
+                            .to_f64()
+                            .unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let ts = chrono::TimeZone::timestamp_millis_opt(&Utc, ts_ms)
+                        .single()
+                        .unwrap_or_else(Utc::now);
+                    md.push_derivatives(DerivativesMetrics {
+                        symbol: symbol.clone(),
+                        mark_price: deriv.mark_price,
+                        index_price: deriv.index_price,
+                        last_price: deriv.last_price,
+                        open_interest: cur_oi,
+                        open_interest_delta_pct: delta_pct,
+                        funding_rate: deriv.funding_rate,
+                        next_funding_time: deriv.next_funding_time,
+                        long_short_ratio: deriv.long_short_ratio,
+                        basis_bps: deriv.basis_bps,
+                        timestamp: ts,
+                    });
+                }
+            }
+            for t in seeded_trades {
+                md.push_trade(t);
+            }
+            // Apply live order book & live derivatives LAST so `last_update_utc` reflects `Utc::now()`
             md.set_order_book_snapshot(book);
             md.push_derivatives(deriv);
             // Auto-heal transient quarantine once a clean full REST refresh succeeds!
@@ -883,6 +1065,34 @@ impl EngineRuntime {
         let liqs = state.liquidations.as_vec();
         let book_snap = state.order_book.as_ref().map(|b| b.to_snapshot(20));
 
+        // Cross-Asset Beta & Idiosyncratic Residual Alpha vs BTCUSDT (0 extra API calls!)
+        let alpha_vs_btc = if symbol.as_str() == "BTCUSDT" {
+            CrossAssetAlphaContext {
+                beta_to_btc: 1.0,
+                ..Default::default()
+            }
+        } else {
+            let btc_sym = Symbol::new("BTCUSDT");
+            if let Some(btc_state) = md.get(&btc_sym) {
+                let btc_5m = btc_state
+                    .candles_by_tf
+                    .get(&Timeframe::M5)
+                    .map(|b| b.as_vec())
+                    .unwrap_or_default();
+                let btc_1h = btc_state
+                    .candles_by_tf
+                    .get(&Timeframe::H1)
+                    .map(|b| b.as_vec())
+                    .unwrap_or_else(|| btc_5m.clone());
+                compute_cross_asset_alpha(&ltf, &btc_5m, &htf, &btc_1h)
+            } else {
+                CrossAssetAlphaContext {
+                    beta_to_btc: 1.0,
+                    ..Default::default()
+                }
+            }
+        };
+
         let features = compute_shared_features(&ltf);
         let structure = analyze_market_structure(&ltf, &htf);
         let order_flow = analyze_order_flow(&trades, book_snap.as_ref(), 50_000.0);
@@ -922,7 +1132,12 @@ impl EngineRuntime {
             target_notional,
         );
         let regime = assess_regime(&features, &ltf);
-        let cal_mult = self.accountability.read().unwrap().calibration_multiplier();
+        // Regime-aware reliability calibration (isolates Sideways noise from Trending conviction!)
+        let cal_mult = self
+            .accountability
+            .read()
+            .unwrap()
+            .calibration_multiplier_for(regime.regime, None);
         let prediction = generate_prediction(
             symbol,
             &features,
@@ -944,6 +1159,7 @@ impl EngineRuntime {
             liquidity,
             regime,
             prediction,
+            alpha_vs_btc,
         })
     }
 
@@ -1019,10 +1235,24 @@ impl EngineRuntime {
             }
         }
 
-        let (candidates, breadth) = self.scanner.select_candidates_for_capital(
+        let risk_budget = (cap_profile.equity_usdt
+            * cap_profile.effective_max_risk_per_trade_pct
+            / Decimal::new(100, 0))
+        .to_f64()
+        .unwrap_or(0.0);
+        let max_aff_f64 = cap_profile
+            .max_affordable_notional_usdt
+            .to_f64()
+            .unwrap_or(0.0);
+
+        // 100% Pure Market-Driven Tier-Aware Selection (Nano -> Micro -> Mini -> Small -> Standard -> Institutional):
+        // ZERO hardcoded VIP pair injection — majors (BTC, ETH, SOL, XRP, DOGE, etc.) compete on equal footing
+        // with every active Binance Futures perpetual!
+        let (candidates, breadth) = self.scanner.select_candidates_for_tier(
             &tickers,
             Some(&specs_snap),
             Some(cap_profile.max_affordable_notional_usdt),
+            Some(risk_budget),
             btc_live_shock,
         );
         *self.last_breadth.write().unwrap() = breadth.clone();
@@ -1030,115 +1260,172 @@ impl EngineRuntime {
             .iter()
             .map(|c| (c.symbol.clone(), c.relative_strength_vs_btc))
             .collect();
-        let mut deep_syms = self.scanner.select_deep_symbols(&candidates);
-        // Always deep-scan the configured universe majors too: at small equity
-        // they are often the only symbols whose ATR-based stop is tight enough
-        // for the risk budget to reach the exchange minimum notional.
-        for u in &self.config.exchange.universe {
-            let sym = Symbol::new(u);
-            if !deep_syms.contains(&sym) {
-                deep_syms.push(sym);
-            }
-        }
 
-        // Refresh any deep-scanned candidate that is missing OR older than half the stale window!
-        // (WS-streamed pairs stay <1s fresh so they incur ZERO extra REST weight, while
-        // scanner-discovered pairs outside the initial 10 WS streams AND Paper mode stay continuously fresh!)
-        // Refresh stale candidates in parallel: sequential REST refresh of
-        // 10+ symbols made the whole scan cycle take minutes.
-        let stale_syms: Vec<Symbol> = deep_syms
-            .iter()
-            .filter(|sym| {
-                self.market_data
-                    .read()
-                    .unwrap()
-                    .get(sym)
-                    .map(|s| (now_refresh - s.last_update_utc).num_milliseconds())
-                    .unwrap_or(i64::MAX)
-                    > half_stale_ms
-            })
-            .cloned()
-            .collect();
-        futures_util::future::join_all(
-            stale_syms.iter().map(|sym| self.refresh_symbol_data(sym)),
-        )
-        .await;
-
-        // Refresh BTC + all pairwise Spearman/Lower-Tail Dependence stress correlations
-        let pairwise_stress = self.refresh_pairwise_stress_correlations(&deep_syms);
-
+        // Adaptive Multi-Batch Market Fallback:
+        // Evaluate top `deep_limit` market candidates first; if smaller tiers (Nano/Micro) lose symbols to
+        // `size_infeasible` (wild ATR meme coins) or quarantine, automatically pull the next market-ranked
+        // batch (#11..#30) in parallel until enough viable tradable opportunities are found (capped at 30/cycle).
+        let target_viable = self.config.scanner.deep_limit.max(1).min(candidates.len());
+        let max_deep_probe = candidates.len().min(self.config.scanner.deep_limit.max(10) * 3).min(30);
+        let mut cursor = 0usize;
+        let mut deep_syms_probed: Vec<Symbol> = Vec::new();
+        let mut viable_syms: Vec<Symbol> = Vec::new();
+        let mut funding_rates_bps: HashMap<Symbol, f64> = HashMap::new();
+        let mut alpha_context_map: HashMap<Symbol, (f64, f64, f64)> = HashMap::new();
         let mut inputs = Vec::new();
         let mut skipped_quarantined = 0usize;
         let mut skipped_tradfi = 0usize;
         let mut skipped_size_infeasible = 0usize;
-        for sym in &deep_syms {
-            // Skip quarantined symbols so broken feeds NEVER hog Top-3 ranking slots!
-            if self.market_data.read().unwrap().is_quarantined(sym) {
-                skipped_quarantined += 1;
-                continue;
+
+        while cursor < max_deep_probe && inputs.len() < target_viable {
+            let batch_size = if cursor == 0 {
+                self.config.scanner.deep_limit.max(1)
+            } else {
+                8
+            };
+            let end = (cursor + batch_size).min(max_deep_probe);
+            let batch_syms: Vec<Symbol> = candidates[cursor..end]
+                .iter()
+                .map(|c| c.symbol.clone())
+                .collect();
+            cursor = end;
+            if batch_syms.is_empty() {
+                break;
             }
-            if let Ok(a) = self.analyze_symbol(sym) {
-                // Size-feasibility filter: skip candidates whose ATR-based stop
-                // is so wide that the per-trade risk budget cannot reach the
-                // contract minimum notional (order would be rejected downstream).
-                let risk_budget = (cap_profile.equity_usdt
-                    * cap_profile.effective_max_risk_per_trade_pct
-                    / Decimal::new(100, 0))
-                .to_f64()
-                .unwrap_or(0.0);
-                let min_notional = specs_snap
+            deep_syms_probed.extend(batch_syms.iter().cloned());
+
+            // Refresh any candidate in this batch that has <20 5m candles OR is older than half the stale window in parallel
+            let stale_syms: Vec<Symbol> = batch_syms
+                .iter()
+                .filter(|sym| {
+                    self.market_data
+                        .read()
+                        .unwrap()
+                        .get(sym)
+                        .map(|s| {
+                            let m5_len = s
+                                .candles_by_tf
+                                .get(&Timeframe::M5)
+                                .map(|b| b.len())
+                                .unwrap_or(0);
+                            m5_len < 20
+                                || (now_refresh - s.last_update_utc).num_milliseconds()
+                                    > half_stale_ms
+                        })
+                        .unwrap_or(true)
+                })
+                .cloned()
+                .collect();
+            if !stale_syms.is_empty() {
+                futures_util::future::join_all(
+                    stale_syms.iter().map(|sym| self.refresh_symbol_data(sym)),
+                )
+                .await;
+            }
+
+            for sym in &batch_syms {
+                if inputs.len() >= target_viable {
+                    break;
+                }
+                // Skip quarantined symbols so broken feeds NEVER hog Top-3 ranking slots!
+                if self.market_data.read().unwrap().is_quarantined(sym) {
+                    skipped_quarantined += 1;
+                    continue;
+                }
+                if specs_snap
                     .get(sym)
-                    .map(|sp| sp.min_notional.to_f64().unwrap_or(5.0))
-                    .unwrap_or(5.0);
-                let sl_pct = (a.features.atr_pct * 1.8).max(0.004);
-                if specs_snap.get(sym).map(|sp| sp.requires_tradfi_agreement).unwrap_or(false) {
+                    .map(|sp| sp.requires_tradfi_agreement)
+                    .unwrap_or(false)
+                {
                     skipped_tradfi += 1;
                     continue;
                 }
-                if min_notional > cap_profile.max_affordable_notional_usdt.to_f64().unwrap_or(0.0) {
-                    skipped_size_infeasible += 1;
-                    continue;
-                }
-                if risk_budget > 0.0 && risk_budget / sl_pct < min_notional * 1.12 {
-                    skipped_size_infeasible += 1;
-                    continue;
-                }
-                let max_corr = self.portfolio.read().unwrap().max_correlation_with_open(sym);
-                let est_rr = if let Some(side) = a.prediction.preferred_side {
-                    let spot = Decimal::try_from(a.features.last_price).unwrap_or(Decimal::ONE);
-                    let sl_dist =
-                        Decimal::try_from((a.features.atr * 1.8).max(a.features.last_price * 0.004))
-                            .unwrap_or(Decimal::ONE);
-                    let sl = match side {
-                        domain::Side::Long => (spot - sl_dist).max(Decimal::new(1, 8)),
-                        domain::Side::Short => spot + sl_dist,
-                    };
-                    build_predictive_tp_plan(spot, sl, side, &a.features, &a.structure, &a.liquidity)
+                if let Ok(a) = self.analyze_symbol(sym) {
+                    if a.features.last_price <= 0.0 || a.features.atr_pct <= 0.0 {
+                        continue;
+                    }
+                    let min_notional = specs_snap
+                        .get(sym)
+                        .map(|sp| sp.min_notional.to_f64().unwrap_or(5.0))
+                        .unwrap_or(5.0);
+                    let sl_pct = (a.features.atr_pct * 1.8).max(0.004);
+                    if min_notional > max_aff_f64 {
+                        skipped_size_infeasible += 1;
+                        continue;
+                    }
+                    if risk_budget > 0.0 && risk_budget / sl_pct < min_notional * 1.05 {
+                        skipped_size_infeasible += 1;
+                        continue;
+                    }
+                    let max_corr = self.portfolio.read().unwrap().max_correlation_with_open(sym);
+                    let est_rr = if let Some(side) = a.prediction.preferred_side {
+                        let spot = Decimal::try_from(a.features.last_price).unwrap_or(Decimal::ONE);
+                        let sl_dist = Decimal::try_from(
+                            (a.features.atr * 1.8).max(a.features.last_price * 0.004),
+                        )
+                        .unwrap_or(Decimal::ONE);
+                        let sl = match side {
+                            domain::Side::Long => (spot - sl_dist).max(Decimal::new(1, 8)),
+                            domain::Side::Short => spot + sl_dist,
+                        };
+                        build_predictive_tp_plan(
+                            spot,
+                            sl,
+                            side,
+                            &a.features,
+                            &a.structure,
+                            &a.liquidity,
+                        )
                         .expected_rr
                         .to_f64()
                         .unwrap_or(1.8)
-                } else {
-                    1.8
-                };
-                inputs.push(OpportunityInput {
-                    prediction: a.prediction,
-                    liquidity: a.liquidity,
-                    max_corr_with_open: max_corr,
-                    est_rr,
-                    relative_strength_vs_btc: rs_map.get(sym).copied().unwrap_or(0.0),
-                });
+                    } else {
+                        1.8
+                    };
+                    viable_syms.push(sym.clone());
+                    funding_rates_bps.insert(sym.clone(), a.derivatives.funding_rate_bps);
+                    alpha_context_map.insert(
+                        sym.clone(),
+                        (
+                            a.alpha_vs_btc.beta_to_btc,
+                            a.alpha_vs_btc.residual_alpha_5m_pct,
+                            a.alpha_vs_btc.btc_momentum_15m_pct,
+                        ),
+                    );
+                    inputs.push(OpportunityInput {
+                        prediction: a.prediction,
+                        liquidity: a.liquidity,
+                        max_corr_with_open: max_corr,
+                        est_rr,
+                        relative_strength_vs_btc: rs_map.get(sym).copied().unwrap_or(0.0),
+                    });
+                }
             }
         }
+
+        // Refresh BTC + all pairwise Spearman/Lower-Tail Dependence stress correlations on viable pool
+        let corr_pool = if !viable_syms.is_empty() {
+            &viable_syms
+        } else {
+            &deep_syms_probed
+        };
+        // Attach Dynamic Rotating Top-10 WebSocket Pool so ALL active market leaders stream real-time
+        // aggTrade (CVD/Whale/Absorption), forceOrder (Hawkes Cascade), depth20@500ms & markPrice@1s!
+        self.sync_rotating_top_ws_pool(corr_pool, 10);
+        let pairwise_stress = self.refresh_pairwise_stress_correlations(corr_pool);
+        let deep_syms = deep_syms_probed;
         let taker_bps = self
             .config
             .exchange
             .taker_fee_bps
             .to_f64()
             .unwrap_or(5.0);
-        let ranked = self.scanner.rank_opportunities_smart(
+        let ranked = self.scanner.rank_opportunities_smart_v3(
             &inputs,
             &breadth,
             &pairwise_stress,
+            Some(&funding_rates_bps),
+            Some(&alpha_context_map),
             taker_bps,
         );
 
@@ -1473,13 +1760,15 @@ impl EngineRuntime {
                 analysis.structure.momentum_score,
                 analysis.structure.momentum_exhaustion,
             );
-            let prot = evaluate_profit_protection_with_spike(
+            let self_tuning = self.learning.read().unwrap().self_tuning();
+            let prot = evaluate_profit_protection_tuned(
                 &mut pos,
                 mark_px,
                 analysis.features.atr,
                 pos_cont,
                 roundtrip_cost_bps,
                 favorable_spike,
+                self_tuning.trailing_atr_delta,
             );
 
             // Sync tightened exchange-side trailing SL if improved (skip private exchange calls in Shadow mode)
@@ -1491,9 +1780,11 @@ impl EngineRuntime {
                     "info",
                     Some(sym.clone()),
                     if prot.moved_to_breakeven {
-                        "Break-even SL locked (0.7R+)"
+                        "Break-even SL locked (1.05R+)"
                     } else if prot.ultra_tight_spike_trailing {
                         "Ultra-tight Windfall trailing SL (0.45x ATR)"
+                    } else if prot.reason.contains("Step-1") {
+                        "Step-1 risk reduction SL locked (-0.35R)"
                     } else {
                         "Adaptive trailing SL tightened"
                     },
@@ -1507,7 +1798,7 @@ impl EngineRuntime {
                 }
             }
 
-            let exit_action = evaluate_dynamic_exit(
+            let exit_action = evaluate_dynamic_exit_tuned(
                 &pos,
                 mark_px,
                 mode,
@@ -1521,10 +1812,72 @@ impl EngineRuntime {
                 &analysis.prediction,
                 &prot,
                 now,
+                self_tuning.runner_promo_cont_delta,
             );
 
             match exit_action {
                 ExitAction::Hold { .. } => {
+                    let _ = self.store.upsert_position(&pos);
+                    self.portfolio
+                        .write()
+                        .unwrap()
+                        .open_positions
+                        .insert(sym, pos);
+                }
+                ExitAction::PromoteRunner {
+                    min_lock_r,
+                    trail_atr_mult,
+                    mark_tp1,
+                    mark_tp2,
+                    continuation_score,
+                    reversal_score,
+                    note,
+                } => {
+                    if mark_tp1 {
+                        pos.tp1_hit = true;
+                    }
+                    if mark_tp2 {
+                        pos.tp2_hit = true;
+                    }
+                    pos.stage = domain::LifecycleStage::PostTp;
+                    let locked_sl = profit_protection::promote_runner_stop(
+                        &mut pos,
+                        mark_px,
+                        analysis.features.atr,
+                        min_lock_r,
+                        trail_atr_mult,
+                    );
+                    let rem_qty = pos.remaining_quantity;
+                    if !is_shadow && locked_sl != old_active_sl {
+                        let _ = self
+                            .execution
+                            .replace_protective_sl(&mut pos, &spec, locked_sl, rem_qty, "promo")
+                            .await;
+                    }
+                    let update_body = NotificationService::format_update_report(
+                        &pos,
+                        "Runner Promoted",
+                        Decimal::ZERO,
+                        Decimal::new(100, 0),
+                        continuation_score,
+                        reversal_score,
+                        "Hold Promoted Runner to TP3/WTP",
+                        &format!("Profit Floor +{min_lock_r}R & Tight {trail_atr_mult}x ATR Trail"),
+                        &note,
+                    );
+                    self.notifications.emit(
+                        "UPDATE",
+                        sym.clone(),
+                        Some(pos.position_id),
+                        update_body,
+                    );
+                    self.push_live_event(
+                        "guardian",
+                        "success",
+                        Some(sym.clone()),
+                        format!("Runner Promoted on {sym} (SL locked @ {locked_sl})"),
+                        note,
+                    );
                     let _ = self.store.upsert_position(&pos);
                     self.portfolio
                         .write()
@@ -1625,13 +1978,14 @@ impl EngineRuntime {
                         if is_windfall {
                             pos.windfall_harvested = true;
                             // Immediately snap ultra-tight 0.45x ATR trailing SL on the runner!
-                            let _ = evaluate_profit_protection_with_spike(
+                            let _ = evaluate_profit_protection_tuned(
                                 &mut pos,
                                 mark_px,
                                 analysis.features.atr,
                                 pos_cont,
                                 roundtrip_cost_bps,
                                 true,
+                                0.0,
                             );
                         }
                         let closed_pct = ((pos.quantity - pos.remaining_quantity)
@@ -1900,9 +2254,15 @@ impl EngineRuntime {
                         self.accountability
                             .write()
                             .unwrap()
-                            .record_resolved(pred_prob, record.net_pnl > Decimal::ZERO);
+                            .record_resolved_with_context(
+                                record.regime,
+                                record.side,
+                                pred_prob,
+                                record.net_pnl > Decimal::ZERO,
+                            );
 
                         // Counterfactual Intelligence post-trade evaluation -> persisted to SQLite WAL
+                        // AND fed directly back into the Closed-Loop Counterfactual Auto-Tuner!
                         if let Some(candles) = self
                             .market_data
                             .read()
@@ -1912,6 +2272,13 @@ impl EngineRuntime {
                             .map(|b| b.as_vec())
                         {
                             let cf = evaluate_counterfactual(&record, hard_sl, &tp_plan, &candles, 0.05);
+                            let mfe_f = record.mfe_r.to_f64().unwrap_or(0.0);
+                            self.learning.write().unwrap().record_counterfactual(
+                                cf.actual_net_r,
+                                mfe_f,
+                                &cf.best_alternative,
+                                cf.regret_r,
+                            );
                             let _ = self.store.insert_counterfactual(&StoredCounterfactual {
                                 cf_id: cf.cf_id,
                                 trade_id: cf.trade_id,
@@ -1931,7 +2298,7 @@ impl EngineRuntime {
                                 actual_r = cf.actual_net_r,
                                 best_alt = %cf.best_alternative,
                                 regret_r = cf.regret_r,
-                                "Counterfactual evaluation completed & persisted"
+                                "Counterfactual evaluation completed, persisted & fed into Closed-Loop Auto-Tuner"
                             );
                         }
 
@@ -2003,6 +2370,7 @@ impl EngineRuntime {
                 pullback_watchlist_count: wl_cnt,
                 entries_executed: 0,
                 shadow_signals: 0,
+                tournament: None,
             });
             self.push_live_event(
                 "cycle",
@@ -2039,6 +2407,7 @@ impl EngineRuntime {
                 pullback_watchlist_count: wl_cnt,
                 entries_executed: 0,
                 shadow_signals: 0,
+                tournament: None,
             });
             if let Some(note) = cap_floor_note {
                 if cycle_id <= 2 || cycle_id.is_multiple_of(30) {
@@ -2048,6 +2417,11 @@ impl EngineRuntime {
             return Ok(());
         }
         let _ = active_mode;
+        // Periodically pick up newly DSR-validated Challengers persisted by offline `research-worker`
+        if cycle_id == 1 || cycle_id.is_multiple_of(60) {
+            self.sync_evolution_from_db();
+        }
+        let active_session = TradingSession::from_utc(cycle_started);
         let ranked = self.scan_opportunities().await?;
         let marks = self.collect_mark_prices();
 
@@ -2082,10 +2456,30 @@ impl EngineRuntime {
             }
         }
 
-        // Evaluate up to 8 healthy, fresh candidates per cycle (plus any active watchlist items),
-        // capturing full end-to-end CandidatePipelineTrace for live glass-box observability!
+        // Phase 1 (Full-Cycle Tournament Selection — Deep Quant v3):
+        // Evaluate ALL up-to-8 healthy candidates FIRST instead of blindly executing #1,
+        // score every approved setup by Fat-Tail Net EV + Fused Score + Alpha + Session/Symbol Edge + Funding,
+        // and execute the #1 sharpest Sniper setup of the entire cycle!
+        struct TournamentContender {
+            eval_idx: usize,
+            sym: Symbol,
+            analysis: SymbolFullAnalysis,
+            sig: strategy::StrategySignal,
+            plan: domain::TpPlan,
+            thesis: domain::TradeThesis,
+            spec: ContractSpec,
+            sizing: capital_management::SizingPlan,
+            kelly_ctx: KellyVolContext,
+            fused_score: f64,
+            net_ev_r: f64,
+            session_weight: f64,
+            symbol_weight: f64,
+            tournament_score: f64,
+        }
+
         let mut evaluated_count = 0usize;
         let mut evaluations: Vec<CandidatePipelineTrace> = Vec::new();
+        let mut contenders: Vec<TournamentContender> = Vec::new();
         let mut entries_executed = 0usize;
         let mut shadow_signals = 0usize;
 
@@ -2126,6 +2520,11 @@ impl EngineRuntime {
                 sizing_partial_mode: None,
                 routing_mode: None,
                 execution_outcome: None,
+                net_ev_r: None,
+                tournament_score: None,
+                aggression_imbalance: None,
+                oi_delta_pct: None,
+                alpha_vs_btc_pct: None,
             };
 
             if let Err(e) = self
@@ -2160,6 +2559,9 @@ impl EngineRuntime {
             trace.p_bearish = analysis.prediction.scenarios.bearish_reversal;
             trace.confidence = analysis.prediction.directional_confidence_0_100;
             trace.uncertainty = analysis.prediction.uncertainty_score;
+            trace.aggression_imbalance = Some(analysis.order_flow.aggression_imbalance);
+            trace.oi_delta_pct = Some(analysis.derivatives.oi_delta_pct);
+            trace.alpha_vs_btc_pct = Some(analysis.alpha_vs_btc.residual_alpha_5m_pct);
 
             let m5_candles = self
                 .market_data
@@ -2255,7 +2657,6 @@ impl EngineRuntime {
                         .write()
                         .unwrap()
                         .enqueue_from_wait(sig, t, Utc::now());
-                    // Dynamically attach live WS feed so Top-500 pullback targets trigger cleanly!
                     self.ensure_ws_subscribed(&sym);
                 }
             }
@@ -2282,7 +2683,6 @@ impl EngineRuntime {
                 .unwrap_or_else(|| ContractSpec::default_usdt_perp(sym.as_str()));
 
             // Pre-trade TP adaptation (consistent with actual Nano/Micro/Standard notional!)
-            // Prevents evaluating decision/Kelly on 3-stage 2.51R then cutting fills to 1-stage 1.5R.
             let live_eq_now = self.portfolio.read().unwrap().equity_usdt;
             let cap_prof = resolve_capital_profile(live_eq_now, &self.config.risk);
             let tp_plan = signal.as_ref().map(|sig| {
@@ -2341,10 +2741,12 @@ impl EngineRuntime {
                 .and_then(|s| s.derivatives.latest())
                 .map(|d| (d.next_funding_time - Utc::now()).num_seconds());
 
+            let maker_bps = self.config.exchange.maker_fee_bps.to_f64().unwrap_or(2.0);
+            let taker_bps = self.config.exchange.taker_fee_bps.to_f64().unwrap_or(5.0);
             let mode = self.risk.read().unwrap().mode();
-            let dec = {
+            let (dec, session_weight, symbol_weight) = {
                 let learning = self.learning.read().unwrap();
-                evaluate_entry_decision_full(
+                let d = evaluate_entry_decision_full(
                     &sym,
                     mode,
                     &self.config.risk,
@@ -2355,11 +2757,12 @@ impl EngineRuntime {
                     &learning,
                     est_rr,
                     analysis.derivatives.funding_rate_bps,
-                    self.config.exchange.maker_fee_bps.to_f64().unwrap_or(2.0),
-                    self.config.exchange.taker_fee_bps.to_f64().unwrap_or(5.0),
+                    maker_bps,
+                    taker_bps,
                     sl_dist_bps,
                     secs_to_next_funding,
-                )
+                );
+                (d, learning.session_weight(active_session), learning.symbol_weight(&sym))
             };
 
             trace.decision_action = Some(format!("{:?}", dec.action));
@@ -2397,7 +2800,7 @@ impl EngineRuntime {
                 evaluations.push(trace);
                 continue;
             };
-            let Some(mut plan) = tp_plan else {
+            let Some(plan) = tp_plan else {
                 evaluations.push(trace);
                 continue;
             };
@@ -2415,9 +2818,16 @@ impl EngineRuntime {
                 .garch_volatility
                 .max(analysis.features.yang_zhang_volatility)
                 .max(analysis.features.ewma_volatility);
-            let kelly_ctx = KellyVolContext::quarter_kelly(
+            let (losing_streak_now, live_mode_now) = (
+                self.portfolio.read().unwrap().consecutive_losses,
+                self.risk.read().unwrap().mode(),
+            );
+            let kelly_ctx = KellyVolContext::for_capital_tier(
+                cap_prof.tier,
+                losing_streak_now,
+                live_mode_now,
                 win_prob,
-                plan.expected_rr.to_f64().unwrap_or(1.8),
+                plan.expected_rr.to_f64().unwrap_or(1.5),
                 forecast_vol,
             );
             let approval = {
@@ -2464,9 +2874,134 @@ impl EngineRuntime {
             trace.sizing_risk_pct = Some(sizing.risk_pct_of_equity);
             trace.sizing_partial_mode = Some(format!("{:?}", sizing.partial_exit_mode));
 
+            // Compute True Fat-Tail Net Expected Value (EV_R) + composite Tournament Score
+            let rt_cost_bps = maker_bps
+                + taker_bps
+                + analysis.liquidity.spread_bps
+                + analysis.liquidity.effective_slippage_bps();
+            let net_ev_r = compute_plan_net_ev_r(
+                &plan,
+                sig.entry_price,
+                sig.suggested_hard_sl,
+                win_prob,
+                rt_cost_bps,
+            );
+            let signed_alpha = match sig.side {
+                domain::Side::Long => analysis.alpha_vs_btc.residual_alpha_5m_pct,
+                domain::Side::Short => -analysis.alpha_vs_btc.residual_alpha_5m_pct,
+            };
+            let alpha_mult = (1.0 + (signed_alpha.clamp(-2.5, 2.5) * 0.05)).clamp(0.88, 1.14);
+            let fav_funding = match sig.side {
+                domain::Side::Long => (-analysis.derivatives.funding_rate_bps).max(0.0),
+                domain::Side::Short => analysis.derivatives.funding_rate_bps.max(0.0),
+            };
+            let funding_mult = (1.0 + fav_funding.min(10.0) * 0.012).clamp(1.0, 1.12);
+            let raw_t_score = (net_ev_r.max(0.0) * 42.0 + dec.fused_score_0_100 * 0.45).max(1.0);
+            let tournament_score =
+                raw_t_score * session_weight * symbol_weight * alpha_mult * funding_mult;
+
+            trace.net_ev_r = Some(net_ev_r);
+            trace.tournament_score = Some(tournament_score);
+            trace.terminal_stage = "tournament".into();
+            let eval_idx = evaluations.len();
+            evaluations.push(trace);
+
+            contenders.push(TournamentContender {
+                eval_idx,
+                sym,
+                analysis,
+                sig,
+                plan,
+                thesis,
+                spec,
+                sizing,
+                kelly_ctx,
+                fused_score: dec.fused_score_0_100,
+                net_ev_r,
+                session_weight,
+                symbol_weight,
+                tournament_score,
+            });
+        }
+
+        // Phase 2: Rank ALL approved setups in this cycle descending by Tournament Score (sharpest EV sniper #1!)
+        contenders.sort_by(|a, b| {
+            b.tournament_score
+                .partial_cmp(&a.tournament_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut tournament_rows: Vec<TournamentContenderSummary> = contenders
+            .iter()
+            .enumerate()
+            .map(|(i, c)| TournamentContenderSummary {
+                rank: i + 1,
+                symbol: c.sym.clone(),
+                side: c.sig.side,
+                strategy_id: c.sig.strategy_id.clone(),
+                net_ev_r: c.net_ev_r,
+                fused_score: c.fused_score,
+                estimated_rr: c.plan.expected_rr,
+                alpha_vs_btc_pct: c.analysis.alpha_vs_btc.residual_alpha_5m_pct,
+                aggression_imbalance: c.analysis.order_flow.aggression_imbalance,
+                oi_delta_pct: c.analysis.derivatives.oi_delta_pct,
+                funding_rate_bps: c.analysis.derivatives.funding_rate_bps,
+                session_weight: c.session_weight,
+                symbol_weight: c.symbol_weight,
+                tournament_score: c.tournament_score,
+                selected: false,
+                outcome: "queued".into(),
+            })
+            .collect();
+
+        // Phase 3: Execute contenders strictly in Tournament Rank order!
+        for (rank_idx, contender) in contenders.into_iter().enumerate() {
+            let TournamentContender {
+                eval_idx,
+                sym,
+                analysis,
+                sig,
+                mut plan,
+                thesis,
+                spec,
+                mut sizing,
+                kelly_ctx,
+                ..
+            } = contender;
+
+            // For rank >= 2, re-check RiskGateway against updated PortfolioBook (respects max 1 slot on Nano/Micro
+            // and correlation/exposure limits on multi-slot tiers!).
+            if rank_idx > 0 {
+                let recheck = {
+                    let risk = self.risk.read().unwrap();
+                    let book = self.portfolio.read().unwrap();
+                    risk.approve_entry_with_kelly(
+                        &sym,
+                        sig.side,
+                        sig.entry_price,
+                        sig.suggested_hard_sl,
+                        analysis.features.atr_pct,
+                        &spec,
+                        &book,
+                        &marks,
+                        Some(kelly_ctx),
+                    )
+                };
+                if !recheck.approved {
+                    let rej = recheck
+                        .rejection_reason
+                        .unwrap_or_else(|| "Outranked by #1 Tournament winner".into());
+                    evaluations[eval_idx].terminal_stage = "outranked".into();
+                    evaluations[eval_idx].execution_outcome = Some(format!("outranked: {rej}"));
+                    tournament_rows[rank_idx].outcome = "outranked".into();
+                    continue;
+                }
+                if let Some(new_sz) = recheck.sizing {
+                    sizing = new_sz;
+                }
+            }
+
             // Shadow Virtual Portfolio: simulate realistic live-data entry & open a virtual Position
-            // in PortfolioBook so Position Guardian tracks Break-Even 0.7R, Trailing 1.25R, Windfall,
-            // TP/SL, and records real Win Rate & Net PnL on LIVE Binance feeds with ZERO live orders!
             if self.config.engine.mode == domain::ExecutionMode::Shadow {
                 let routing = decide_entry_order_routing(
                     &sig.strategy_id,
@@ -2509,7 +3044,8 @@ impl EngineRuntime {
                 self.persist_risk_state();
 
                 let note = format!(
-                    "SHADOW VIRTUAL OPEN: {} {} qty={} lev={}x entry={} sl={} tp1={} (tier={:?}, partial={:?}, RR={})",
+                    "SHADOW VIRTUAL OPEN [Rank #{}]: {} {} qty={} lev={}x entry={} sl={} tp1={} (tier={:?}, partial={:?}, RR={})",
+                    rank_idx + 1,
                     sym,
                     sig.side,
                     sizing.quantity,
@@ -2530,6 +3066,7 @@ impl EngineRuntime {
                     explanation: note.clone(),
                     evidence_json: serde_json::json!({
                         "shadow_virtual": true,
+                        "tournament_rank": rank_idx + 1,
                         "position_id": pos.position_id,
                         "side": sig.side,
                         "strategy_id": sig.strategy_id,
@@ -2549,15 +3086,16 @@ impl EngineRuntime {
                     "decision",
                     "info",
                     Some(sym.clone()),
-                    format!("Shadow virtual {} {}x ({})", sig.side, sizing.leverage, sig.strategy_id),
+                    format!("Shadow virtual #{} {} {}x ({})", rank_idx + 1, sig.side, sizing.leverage, sig.strategy_id),
                     note,
                 );
                 self.bus.publish(EngineEvent::PositionOpened(pos));
                 shadow_signals += 1;
-                trace.terminal_stage = "shadow".into();
-                trace.routing_mode = Some(routing.reason.to_string());
-                trace.execution_outcome = Some("shadow_virtual_opened".into());
-                evaluations.push(trace);
+                evaluations[eval_idx].terminal_stage = "shadow".into();
+                evaluations[eval_idx].routing_mode = Some(routing.reason.to_string());
+                evaluations[eval_idx].execution_outcome = Some("shadow_virtual_opened".into());
+                tournament_rows[rank_idx].selected = true;
+                tournament_rows[rank_idx].outcome = "shadow_opened".into();
                 continue;
             }
 
@@ -2568,7 +3106,12 @@ impl EngineRuntime {
                 analysis.features.atr_pct,
                 analysis.regime.shock_detected,
             );
-            trace.routing_mode = Some(routing.reason.to_string());
+            let micro_note = if analysis.order_flow.microprice > 0.0 {
+                format!("{} (microprice={:.6})", routing.reason, analysis.order_flow.microprice)
+            } else {
+                routing.reason.to_string()
+            };
+            evaluations[eval_idx].routing_mode = Some(micro_note);
             let (best_bid, best_ask) = self
                 .market_data
                 .read()
@@ -2616,8 +3159,6 @@ impl EngineRuntime {
                         .round_dp(6)
                     };
                     let rounded_hard_sl = spec.round_price(sig.suggested_hard_sl);
-                    // Adapt TP partial schedule (1-stage 100% / 2-stage 50/50% / 3-stage 40/35/25%)
-                    // strictly to actual filled notional vs Binance min_notional!
                     adapt_tp_plan_for_notional(
                         &mut plan,
                         rep.fill.avg_price,
@@ -2639,15 +3180,12 @@ impl EngineRuntime {
                     );
                     pos.exchange_sl_order_id = rep.exchange_sl_order_id;
                     let _ = PositionLifecycleFsm::transition(&mut pos, domain::LifecycleStage::PreTp);
-                    // Install P1 exchange-side Windfall TP Ceiling (TAKE_PROFIT_MARKET reduceOnly)
-                    // to catch ultra-fast (<500ms) parabolic wicks directly on Binance servers!
                     let _ = self
                         .execution
                         .install_or_replace_windfall_tp_ceiling(&mut pos, &spec, "init")
                         .await;
                     let _ = self.store.upsert_position(&pos);
                     self.portfolio.write().unwrap().register_open_position(pos.clone());
-                    // Attach dynamic WS stream if this symbol came from Top-500 scanner outside universe!
                     self.ensure_ws_subscribed(&sym);
                     self.persist_risk_state();
 
@@ -2656,7 +3194,7 @@ impl EngineRuntime {
                         &self.config.risk,
                         analysis.regime.regime,
                         analysis.prediction.directional_confidence_0_100,
-                        &format!("{} [routing={}]", sig.rationale, routing.reason),
+                        &format!("{} [tournament_rank=#{}, routing={}]", sig.rationale, rank_idx + 1, routing.reason),
                     );
                     self.notifications
                         .emit("SETUP", sym.clone(), Some(pos.position_id), setup_msg);
@@ -2664,7 +3202,7 @@ impl EngineRuntime {
                         "position",
                         "success",
                         Some(sym.clone()),
-                        format!("Opened {} {}x ({})", pos.side, pos.leverage, pos.strategy_id),
+                        format!("Opened #{} {} {}x ({})", rank_idx + 1, pos.side, pos.leverage, pos.strategy_id),
                         format!(
                             "Entry {} | Hard SL {} | TP1 {} | qty {}",
                             pos.entry_price, pos.hard_sl, pos.tp_plan.tp1_price, pos.quantity
@@ -2672,15 +3210,12 @@ impl EngineRuntime {
                     );
                     self.bus.publish(EngineEvent::PositionOpened(pos));
                     entries_executed += 1;
-                    trace.terminal_stage = "entered".into();
-                    trace.execution_outcome = Some("filled_with_hard_sl".into());
-                    evaluations.push(trace);
+                    evaluations[eval_idx].terminal_stage = "entered".into();
+                    evaluations[eval_idx].execution_outcome = Some("filled_with_hard_sl".into());
+                    tournament_rows[rank_idx].selected = true;
+                    tournament_rows[rank_idx].outcome = "entered".into();
                 }
                 Ok(rep) if rep.emergency_closed_due_to_sl_failure => {
-                    // Hard SL could not be installed and the position was
-                    // emergency-closed. Halt new entries via self-healing so
-                    // the scan cannot re-enter the same setup every cycle
-                    // and bleed fees (observed 2026-12-18: 22 cycles/min).
                     error!(symbol = %sym, "Emergency close due to Hard SL failure; halting entries");
                     let mut healing = self.self_healing.write().unwrap();
                     let mut risk = self.risk.write().unwrap();
@@ -2703,15 +3238,15 @@ impl EngineRuntime {
                         "Emergency close on Hard SL rejection",
                         "Halted entries via self-healing to prevent re-entry fee bleed",
                     );
-                    trace.terminal_stage = "execution".into();
-                    trace.execution_outcome = Some("emergency_sl_failed".into());
-                    evaluations.push(trace);
+                    evaluations[eval_idx].terminal_stage = "execution".into();
+                    evaluations[eval_idx].execution_outcome = Some("emergency_sl_failed".into());
+                    tournament_rows[rank_idx].outcome = "emergency_sl_failed".into();
                     break;
                 }
                 Ok(_) => {
-                    trace.terminal_stage = "execution".into();
-                    trace.execution_outcome = Some("zero_fill".into());
-                    evaluations.push(trace);
+                    evaluations[eval_idx].terminal_stage = "execution".into();
+                    evaluations[eval_idx].execution_outcome = Some("zero_fill".into());
+                    tournament_rows[rank_idx].outcome = "zero_fill".into();
                 }
                 Err(e) => {
                     error!(symbol = %sym, error = %e, "Entry execution failed");
@@ -2736,12 +3271,69 @@ impl EngineRuntime {
                         "Entry execution error",
                         e.to_string(),
                     );
-                    trace.terminal_stage = "execution".into();
-                    trace.execution_outcome = Some(format!("error: {e}"));
-                    evaluations.push(trace);
+                    evaluations[eval_idx].terminal_stage = "execution".into();
+                    evaluations[eval_idx].execution_outcome = Some(format!("error: {e}"));
+                    tournament_rows[rank_idx].outcome = "error".into();
                 }
             }
         }
+
+        let tournament_summary = if tournament_rows.is_empty() {
+            Some(TournamentSummary {
+                active_session: Some(active_session),
+                contenders_count: 0,
+                winner_symbol: None,
+                winner_side: None,
+                winner_strategy: None,
+                winner_ev_r: None,
+                runner_up_ev_r: None,
+                rationale: format!(
+                    "No setup cleared all gates in {} (evaluated {} candidates)",
+                    active_session.label(),
+                    evaluated_count
+                ),
+                contenders: Vec::new(),
+            })
+        } else {
+            let w = &tournament_rows[0];
+            let r2_ev = tournament_rows.get(1).map(|r| r.net_ev_r);
+            let rationale = if let Some(r2) = tournament_rows.get(1) {
+                format!(
+                    "{} {} ({}) won #1 (EV {:+.2}R, Score {:.1}, α {:+.2}%, CVD {:+.2}) over {} ({:+.2}R)",
+                    w.symbol,
+                    w.side,
+                    w.strategy_id,
+                    w.net_ev_r,
+                    w.tournament_score,
+                    w.alpha_vs_btc_pct,
+                    w.aggression_imbalance,
+                    r2.symbol,
+                    r2.net_ev_r
+                )
+            } else {
+                format!(
+                    "{} {} ({}) cleared all gates solo (EV {:+.2}R, Score {:.1}, α {:+.2}%, CVD {:+.2})",
+                    w.symbol,
+                    w.side,
+                    w.strategy_id,
+                    w.net_ev_r,
+                    w.tournament_score,
+                    w.alpha_vs_btc_pct,
+                    w.aggression_imbalance
+                )
+            };
+            Some(TournamentSummary {
+                active_session: Some(active_session),
+                contenders_count: tournament_rows.len(),
+                winner_symbol: Some(w.symbol.clone()),
+                winner_side: Some(w.side),
+                winner_strategy: Some(w.strategy_id.clone()),
+                winner_ev_r: Some(w.net_ev_r),
+                runner_up_ev_r: r2_ev,
+                rationale,
+                contenders: tournament_rows,
+            })
+        };
 
         let eq = self.portfolio.read().unwrap().equity_usdt;
         let cap = resolve_capital_profile(eq, &self.config.risk);
@@ -2762,6 +3354,7 @@ impl EngineRuntime {
             pullback_watchlist_count: wl_cnt,
             entries_executed,
             shadow_signals,
+            tournament: tournament_summary,
         });
         if entries_executed > 0 || shadow_signals > 0 || cycle_id <= 3 || cycle_id.is_multiple_of(12) {
             self.push_live_event(
@@ -3274,6 +3867,38 @@ impl EngineRuntime {
                     .as_ref()
                     .map(|a| a.derivatives.long_squeeze_score)
                     .unwrap_or(0.0),
+                aggression_imbalance: analysis
+                    .as_ref()
+                    .map(|a| a.order_flow.aggression_imbalance)
+                    .unwrap_or(0.0),
+                smart_money_proxy_score: analysis
+                    .as_ref()
+                    .map(|a| a.order_flow.smart_money_proxy_score)
+                    .unwrap_or(0.0),
+                oi_delta_pct: analysis
+                    .as_ref()
+                    .map(|a| a.derivatives.oi_delta_pct)
+                    .unwrap_or(0.0),
+                hawkes_liq_intensity: analysis
+                    .as_ref()
+                    .map(|a| {
+                        a.derivatives
+                            .hawkes_buy_liq_intensity
+                            .max(a.derivatives.hawkes_sell_liq_intensity)
+                    })
+                    .unwrap_or(0.0),
+                alpha_vs_btc_pct: analysis
+                    .as_ref()
+                    .map(|a| a.alpha_vs_btc.residual_alpha_5m_pct)
+                    .unwrap_or(0.0),
+                beta_to_btc: analysis
+                    .as_ref()
+                    .map(|a| a.alpha_vs_btc.beta_to_btc)
+                    .unwrap_or(1.0),
+                rsi_14: analysis
+                    .as_ref()
+                    .map(|a| a.structure.rsi_14)
+                    .unwrap_or(50.0),
                 quarantined,
                 quarantine_reason,
                 last_update_utc,
@@ -3316,6 +3941,7 @@ impl EngineRuntime {
             tracked_symbols,
             active_cooldowns,
             active_ws_streams,
+            active_session: TradingSession::from_utc(now_snap),
             active_config,
             rate_limit_used_weight: self.exchange.rate_limit_used_weight(),
             rate_limit_max_weight: self.config.exchange.max_weight_per_minute,
@@ -3630,9 +4256,9 @@ impl EngineRuntime {
             BinanceWsMessage::Reconnected { attempt } => {
                 info!(attempt, "Binance WS reconnected -> refreshing snapshots");
                 let syms: Vec<Symbol> = self
-                    .config
-                    .exchange
-                    .universe
+                    .active_ws_symbols
+                    .read()
+                    .unwrap()
                     .iter()
                     .map(Symbol::new)
                     .collect();
@@ -3659,11 +4285,17 @@ impl EngineRuntime {
         ) {
             let mut streams = Vec::new();
             let mut initial_syms: BTreeSet<String> = BTreeSet::new();
+            // Always subscribe BTCUSDT as market compass/benchmark (Breadth, Shock, RS vs BTC)
+            // so Dynamic WS & Fast-Path Guardian ALWAYS start even when `universe = []`!
+            initial_syms.insert("BTCUSDT".to_string());
             for s in self.config.exchange.universe.iter().take(10) {
                 initial_syms.insert(s.to_uppercase());
             }
             for open_sym in self.portfolio.read().unwrap().open_positions.keys() {
                 initial_syms.insert(open_sym.as_str().to_string());
+            }
+            for wl in self.pullback_watchlist.read().unwrap().list() {
+                initial_syms.insert(wl.symbol.as_str().to_string());
             }
             {
                 let mut active = self.active_ws_symbols.write().unwrap();
@@ -3790,11 +4422,11 @@ impl EngineRuntime {
                     {
                         rt.last_deriv_oi_refresh_ms.store(now_ms, Ordering::Relaxed);
                         let mut oi_syms: Vec<Symbol> = rt
-                            .config
-                            .exchange
-                            .universe
+                            .active_ws_symbols
+                            .read()
+                            .unwrap()
                             .iter()
-                            .take(10)
+                            .take(12)
                             .map(Symbol::new)
                             .collect();
                         for osym in rt.portfolio.read().unwrap().open_positions.keys() {

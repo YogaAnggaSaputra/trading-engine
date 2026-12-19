@@ -28,7 +28,9 @@ taker_fee_bps = "5.0"
 default_margin_type = "ISOLATED"
 use_exchange_side_hard_sl = true
 default_trigger_type = "MARK_PRICE"
-universe = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "AVAXUSDT", "LINKUSDT", "SUIUSDT"]
+# Empty = 100% Pure Market-Driven (scans all Binance Futures active pairs fairly from Nano -> Institutional;
+# BTCUSDT stays benchmark-only for Market Breadth, RS vs BTC, & Flash Crash protection)
+universe = []
 
 [scanner]
 broad_limit = 500

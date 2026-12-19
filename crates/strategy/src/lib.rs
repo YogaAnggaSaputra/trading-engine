@@ -272,14 +272,19 @@ impl QuantStrategy for BreakoutVolatilityStrategy {
         } else {
             return None;
         };
+        let squeeze_note = if ctx.features.bb_width_percentile <= 0.25 {
+            " [Volatility Squeeze Release]"
+        } else {
+            ""
+        };
         build_signal(
             self.id(),
             ctx,
             side,
             &self.params,
             format!(
-                "Validated breakout {} confirmed by RVOL {:.2}x & aggressive flow ({:+.2})",
-                side, ctx.features.relative_volume_rvol, ctx.flow.aggression_imbalance
+                "Validated breakout{} {} confirmed by RVOL {:.2}x & aggressive flow ({:+.2})",
+                squeeze_note, side, ctx.features.relative_volume_rvol, ctx.flow.aggression_imbalance
             ),
         )
     }
@@ -349,6 +354,194 @@ impl QuantStrategy for SqueezeReversalStrategy {
     }
 }
 
+/// Strategy #5: Liquidity Sweep & Reclaim (Stop-Hunt Reversal / Turtle Soup — `liquidity-zones` skill).
+///
+/// Captures high-R:R closed-bar sweeps of Sell-Side / Buy-Side liquidity clusters with rejection & flow/RSI confirmation.
+pub struct LiquiditySweepReclaimStrategy {
+    pub strategy_id: String,
+    pub params: StrategyParams,
+}
+
+impl LiquiditySweepReclaimStrategy {
+    pub fn default_v1() -> Self {
+        Self {
+            strategy_id: "liquidity_sweep_reclaim_v1".into(),
+            params: StrategyParams {
+                sl_atr_multiplier: 1.5,
+                min_confidence: 38.0,
+                max_z_overextension: 2.8,
+                min_momentum: 18.0,
+                max_hold_secs: 3 * 3600,
+            },
+        }
+    }
+}
+
+impl QuantStrategy for LiquiditySweepReclaimStrategy {
+    fn id(&self) -> &str {
+        &self.strategy_id
+    }
+
+    fn allowed_regimes(&self) -> &[MarketRegime] {
+        &[
+            MarketRegime::Sideways,
+            MarketRegime::Transition,
+            MarketRegime::Volatile,
+        ]
+    }
+
+    fn params(&self) -> &StrategyParams {
+        &self.params
+    }
+
+    fn evaluate(&self, ctx: &StrategyContext<'_>) -> Option<StrategySignal> {
+        if !self.matches_regime(ctx.regime.regime)
+            || ctx.regime.flash_crash_detected
+            || ctx.regime.extreme_pump_detected
+        {
+            return None;
+        }
+        if ctx.prediction.directional_confidence_0_100 < self.params.min_confidence {
+            return None;
+        }
+        let side = if (ctx.structure.ssl_sweep_reclaim
+            || (ctx.structure.bear_trap_detected && ctx.structure.bullish_regular_divergence))
+            && !ctx.structure.bull_trap_detected
+            && (ctx.flow.aggression_imbalance >= -0.05
+                || ctx.flow.absorption_detected
+                || ctx.structure.rsi_14 <= 42.0)
+        {
+            Side::Long
+        } else if (ctx.structure.bsl_sweep_reclaim
+            || (ctx.structure.bull_trap_detected && ctx.structure.bearish_regular_divergence))
+            && !ctx.structure.bear_trap_detected
+            && (ctx.flow.aggression_imbalance <= 0.05
+                || ctx.flow.absorption_detected
+                || ctx.structure.rsi_14 >= 58.0)
+        {
+            Side::Short
+        } else {
+            return None;
+        };
+
+        build_signal_with_anchor(
+            self.id(),
+            ctx,
+            side,
+            &self.params,
+            ctx.structure.sweep_wick_extreme,
+            format!(
+                "Liquidity sweep reclaim {} (SSL={}, BSL={}, RSI={:.1}, flow={:+.2})",
+                side,
+                ctx.structure.ssl_sweep_reclaim,
+                ctx.structure.bsl_sweep_reclaim,
+                ctx.structure.rsi_14,
+                ctx.flow.aggression_imbalance
+            ),
+        )
+    }
+}
+
+/// Strategy #6: Session VWAP + 3-Candle FVG Pullback Reload (`fair-value-gaps` & `vwap-trading` skills).
+///
+/// Enters directional trend pullbacks precisely into unfilled 5m FVG or Session VWAP + hidden divergence.
+pub struct VwapFvgPullbackStrategy {
+    pub strategy_id: String,
+    pub params: StrategyParams,
+}
+
+impl VwapFvgPullbackStrategy {
+    pub fn default_v1() -> Self {
+        Self {
+            strategy_id: "vwap_fvg_pullback_v1".into(),
+            params: StrategyParams {
+                sl_atr_multiplier: 1.6,
+                min_confidence: 46.0,
+                max_z_overextension: 2.3,
+                min_momentum: 28.0,
+                max_hold_secs: 4 * 3600,
+            },
+        }
+    }
+}
+
+impl QuantStrategy for VwapFvgPullbackStrategy {
+    fn id(&self) -> &str {
+        &self.strategy_id
+    }
+
+    fn allowed_regimes(&self) -> &[MarketRegime] {
+        &[MarketRegime::Trending, MarketRegime::Transition]
+    }
+
+    fn params(&self) -> &StrategyParams {
+        &self.params
+    }
+
+    fn evaluate(&self, ctx: &StrategyContext<'_>) -> Option<StrategySignal> {
+        if !self.matches_regime(ctx.regime.regime) || ctx.regime.shock_detected {
+            return None;
+        }
+        if ctx.prediction.directional_confidence_0_100 < self.params.min_confidence {
+            return None;
+        }
+        let near_vwap_long = ctx.features.vwap_distance_atr >= -0.85
+            && ctx.features.vwap_distance_atr <= 0.45;
+        let near_vwap_short = ctx.features.vwap_distance_atr <= 0.85
+            && ctx.features.vwap_distance_atr >= -0.45;
+
+        let (side, anchor) = if ctx.structure.mtf_aligned_long
+            && !ctx.structure.bull_trap_detected
+            && ctx.derivs.driver != DerivativesDriver::ShortCovering
+            && ctx.flow.aggression_imbalance >= -0.10
+            && (ctx.structure.price_in_bullish_fvg
+                || (near_vwap_long && ctx.structure.bullish_hidden_divergence))
+        {
+            (
+                Side::Long,
+                ctx.structure
+                    .active_bullish_fvg
+                    .map(|(lo, _)| lo)
+                    .or(ctx.structure.nearest_fractal_swing_low),
+            )
+        } else if ctx.structure.mtf_aligned_short
+            && !ctx.structure.bear_trap_detected
+            && ctx.derivs.driver != DerivativesDriver::LongLiquidationUnwind
+            && ctx.flow.aggression_imbalance <= 0.10
+            && (ctx.structure.price_in_bearish_fvg
+                || (near_vwap_short && ctx.structure.bearish_hidden_divergence))
+        {
+            (
+                Side::Short,
+                ctx.structure
+                    .active_bearish_fvg
+                    .map(|(_, hi)| hi)
+                    .or(ctx.structure.nearest_fractal_swing_high),
+            )
+        } else {
+            return None;
+        };
+
+        build_signal_with_anchor(
+            self.id(),
+            ctx,
+            side,
+            &self.params,
+            anchor,
+            format!(
+                "MTF {:?}/{:?} VWAP+FVG reload {} (FVG_in={}, VWAP_z={:+.2}, RSI={:.1})",
+                ctx.structure.mtf_15m_bias,
+                ctx.structure.htf_1h_bias,
+                side,
+                side == Side::Long && ctx.structure.price_in_bullish_fvg
+                    || side == Side::Short && ctx.structure.price_in_bearish_fvg,
+                ctx.features.vwap_distance_atr,
+                ctx.structure.rsi_14
+            ),
+        )
+    }
+}
+
 fn build_signal(
     id: &str,
     ctx: &StrategyContext<'_>,
@@ -356,12 +549,46 @@ fn build_signal(
     params: &StrategyParams,
     rationale: String,
 ) -> Option<StrategySignal> {
+    let default_anchor = match side {
+        Side::Long => ctx.structure.nearest_fractal_swing_low,
+        Side::Short => ctx.structure.nearest_fractal_swing_high,
+    };
+    build_signal_with_anchor(id, ctx, side, params, default_anchor, rationale)
+}
+
+/// Structure-Anchored Smart Hard SL builder:
+/// Places Hard SL cleanly behind confirmed fractal swing / sweep wick / FVG boundary (+ 0.28x ATR anti-wick buffer),
+/// clamped strictly within `[1.15x ATR, 2.35x ATR]` and `>= 0.45%` floor so stops avoid stop-hunt pockets
+/// WITHOUT ever blowing up per-trade risk or fee-to-risk ratios!
+fn build_signal_with_anchor(
+    id: &str,
+    ctx: &StrategyContext<'_>,
+    side: Side,
+    params: &StrategyParams,
+    structural_anchor: Option<Decimal>,
+    rationale: String,
+) -> Option<StrategySignal> {
+    use rust_decimal::prelude::ToPrimitive;
     let spot = ctx.features.last_price;
     if spot <= 0.0 {
         return None;
     }
     let atr = ctx.features.atr.max(spot * 0.004);
-    let sl_dist = atr * params.sl_atr_multiplier;
+    let base_sl_dist = atr * params.sl_atr_multiplier;
+    let min_dist = (atr * 1.15).max(spot * 0.0045);
+    let max_dist = (atr * 2.35).max(base_sl_dist * 1.15);
+
+    let sl_dist = if let Some(anchor_f) = structural_anchor.and_then(|d| d.to_f64()) {
+        let candidate_dist = match side {
+            Side::Long if anchor_f < spot => (spot - anchor_f) + atr * 0.28,
+            Side::Short if anchor_f > spot => (anchor_f - spot) + atr * 0.28,
+            _ => base_sl_dist,
+        };
+        candidate_dist.clamp(min_dist, max_dist)
+    } else {
+        base_sl_dist.clamp(min_dist, max_dist)
+    };
+
     let raw_sl = match side {
         Side::Long => (spot - sl_dist).max(spot * 0.85),
         Side::Short => (spot + sl_dist).min(spot * 1.15),
@@ -386,8 +613,10 @@ fn build_signal(
 pub fn default_strategy_suite() -> Vec<Box<dyn QuantStrategy>> {
     vec![
         Box::new(TrendContinuationStrategy::default_v1()),
+        Box::new(VwapFvgPullbackStrategy::default_v1()),
         Box::new(MeanReversionRangeStrategy::default_v1()),
         Box::new(BreakoutVolatilityStrategy::default_v1()),
+        Box::new(LiquiditySweepReclaimStrategy::default_v1()),
         Box::new(SqueezeReversalStrategy::default_v1()),
     ]
 }

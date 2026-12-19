@@ -261,6 +261,30 @@ pub fn run_backtest(
                     book.open_positions.insert(cfg.symbol.clone(), pos.clone());
                     active_pos = Some(pos);
                 }
+                ExitAction::PromoteRunner {
+                    min_lock_r,
+                    trail_atr_mult,
+                    mark_tp1,
+                    mark_tp2,
+                    ..
+                } => {
+                    if mark_tp1 {
+                        pos.tp1_hit = true;
+                    }
+                    if mark_tp2 {
+                        pos.tp2_hit = true;
+                    }
+                    pos.stage = domain::LifecycleStage::PostTp;
+                    profit_protection::promote_runner_stop(
+                        &mut pos,
+                        eval_px,
+                        features.atr,
+                        min_lock_r,
+                        trail_atr_mult,
+                    );
+                    book.open_positions.insert(cfg.symbol.clone(), pos.clone());
+                    active_pos = Some(pos);
+                }
                 ExitAction::PartialClose {
                     close_pct, label, ..
                 } => {

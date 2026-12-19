@@ -85,10 +85,23 @@ async fn main() -> anyhow::Result<()> {
             }
             Arc::new(adapter)
         }
-        ExecutionMode::Paper => Arc::new(PaperExchangeAdapter::new(
-            cfg.engine.initial_equity_usdt,
-            &cfg.exchange.universe,
-        )),
+        ExecutionMode::Paper => {
+            let paper_syms: Vec<String> = if cfg.exchange.universe.is_empty() {
+                vec![
+                    "BTCUSDT".into(),
+                    "ETHUSDT".into(),
+                    "SOLUSDT".into(),
+                    "XRPUSDT".into(),
+                    "DOGEUSDT".into(),
+                ]
+            } else {
+                cfg.exchange.universe.clone()
+            };
+            Arc::new(PaperExchangeAdapter::new(
+                cfg.engine.initial_equity_usdt,
+                &paper_syms,
+            ))
+        }
     };
 
     let rt = EngineRuntime::new(cfg.clone(), exchange, store, parquet)?;

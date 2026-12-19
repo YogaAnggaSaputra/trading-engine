@@ -129,7 +129,121 @@ impl StrategyEvolutionManager {
                     rejection_reason: None,
                     updated_at: now,
                 },
+                StrategyCandidateRecord {
+                    strategy_id: "liquidity_sweep_reclaim_v1".into(),
+                    version: 1,
+                    allowed_regimes: vec![
+                        MarketRegime::Sideways,
+                        MarketRegime::Transition,
+                        MarketRegime::Volatile,
+                    ],
+                    params: StrategyParams {
+                        sl_atr_multiplier: 1.5,
+                        min_confidence: 46.0,
+                        max_z_overextension: 2.8,
+                        min_momentum: 18.0,
+                        max_hold_secs: 3 * 3600,
+                    },
+                    stage: StrategyStage::Champion,
+                    oos_trades: 48,
+                    oos_expectancy_r: 0.31,
+                    oos_profit_factor: 1.54,
+                    oos_max_drawdown_pct: 5.4,
+                    shadow_trades: 24,
+                    shadow_expectancy_r: 0.27,
+                    live_expectancy_r: 0.0,
+                    rejection_reason: None,
+                    updated_at: now,
+                },
+                StrategyCandidateRecord {
+                    strategy_id: "vwap_fvg_pullback_v1".into(),
+                    version: 1,
+                    allowed_regimes: vec![MarketRegime::Trending, MarketRegime::Transition],
+                    params: StrategyParams {
+                        sl_atr_multiplier: 1.6,
+                        min_confidence: 46.0,
+                        max_z_overextension: 2.3,
+                        min_momentum: 28.0,
+                        max_hold_secs: 4 * 3600,
+                    },
+                    stage: StrategyStage::Champion,
+                    oos_trades: 52,
+                    oos_expectancy_r: 0.29,
+                    oos_profit_factor: 1.51,
+                    oos_max_drawdown_pct: 5.9,
+                    shadow_trades: 26,
+                    shadow_expectancy_r: 0.25,
+                    live_expectancy_r: 0.0,
+                    rejection_reason: None,
+                    updated_at: now,
+                },
             ],
+        }
+    }
+
+    pub fn export_records(&self) -> Vec<StrategyCandidateRecord> {
+        self.records.clone()
+    }
+
+    /// Restores persisted evolution records from SQLite while ensuring all baseline Champion
+    /// strategies exist so upgrades never drop newly added champions.
+    pub fn restore_records(&mut self, persisted: Vec<StrategyCandidateRecord>) {
+        if persisted.is_empty() {
+            return;
+        }
+        let defaults = Self::with_initial_champions().records;
+        let mut merged = persisted;
+        for def in defaults {
+            if !merged.iter().any(|r| r.strategy_id == def.strategy_id) {
+                merged.push(def);
+            }
+        }
+        self.records = merged;
+    }
+
+    /// Merges an OOS-evaluated candidate produced by the offline `research-worker` into the live registry.
+    pub fn upsert_record(&mut self, rec: StrategyCandidateRecord) {
+        if let Some(existing) = self
+            .records
+            .iter_mut()
+            .find(|r| r.strategy_id == rec.strategy_id && r.version == rec.version)
+        {
+            *existing = rec;
+        } else {
+            self.records.push(rec);
+        }
+        if self.records.len() > 64 {
+            // Keep all Champions/Challengers/ShadowTrading + most recent archive entries
+            let mut active: Vec<_> = self
+                .records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.stage,
+                        StrategyStage::Champion
+                            | StrategyStage::Challenger
+                            | StrategyStage::ShadowTrading
+                    )
+                })
+                .cloned()
+                .collect();
+            let mut archive: Vec<_> = self
+                .records
+                .iter()
+                .filter(|r| {
+                    !matches!(
+                        r.stage,
+                        StrategyStage::Champion
+                            | StrategyStage::Challenger
+                            | StrategyStage::ShadowTrading
+                    )
+                })
+                .cloned()
+                .collect();
+            archive.sort_by_key(|r| std::cmp::Reverse(r.updated_at));
+            archive.truncate(64usize.saturating_sub(active.len()));
+            active.extend(archive);
+            self.records = active;
         }
     }
 

@@ -38,7 +38,9 @@ taker_fee_bps = "5.0"
 default_margin_type = "ISOLATED"
 use_exchange_side_hard_sl = true
 default_trigger_type = "MARK_PRICE"
-universe = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT", "SUIUSDT", "LINKUSDT", "AVAXUSDT", "NEARUSDT"]
+# Empty = 100% Pure Market-Driven (scans all Binance Futures active pairs fairly from Nano -> Institutional;
+# BTCUSDT stays benchmark-only for Market Breadth, RS vs BTC, & Flash Crash protection; dynamic WS subscribes active setups automatically)
+universe = []
 
 [scanner]
 broad_limit = 500
@@ -67,7 +69,7 @@ max_trades_per_day = 6
 losing_streak_defensive_threshold = 2
 losing_streak_preservation_threshold = 4
 max_uncertainty_for_entry = 0.50
-min_net_rr_ratio = "1.8"
+min_net_rr_ratio = "1.5"
 signal_half_life_secs = 900
 kill_switch_enabled = false
 

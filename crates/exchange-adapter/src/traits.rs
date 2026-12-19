@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use domain::{
     AccountBalance, Candle, ContractSpec, DerivativesMetrics, DomainError,
     ExchangePositionSnapshot, OrderBookSnapshot, OrderFill, OrderRequest, PriorityLevel, Symbol,
-    Ticker24h, Timeframe,
+    TickTrade, Ticker24h, Timeframe,
 };
 use rust_decimal::Decimal;
 
@@ -120,5 +120,30 @@ pub trait ExchangeAdapter: Send + Sync {
     /// Extends validity of the active User Data Stream `listenKey` (Binance requires keepalive < 60m).
     async fn keepalive_user_data_listen_key(&self) -> Result<(), DomainError> {
         Ok(())
+    }
+
+    /// Fetches recent aggregated trades (`/fapi/v1/aggTrades`) to warm CVD, aggression imbalance,
+    /// absorption, and smart-money flow on newly discovered scanner symbols before WS fills the buffer.
+    async fn fetch_recent_trades(
+        &self,
+        _symbol: &Symbol,
+        _limit: usize,
+    ) -> Result<Vec<TickTrade>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches historical 5m Open Interest snapshots (`/futures/data/openInterestHist`) so
+    /// newly discovered scanner symbols immediately have real OI delta & OU basis history.
+    async fn fetch_open_interest_history(
+        &self,
+        _symbol: &Symbol,
+        _limit: usize,
+    ) -> Result<Vec<(i64, Decimal)>, DomainError> {
+        Ok(Vec::new())
+    }
+
+    /// Fetches latest global account long/short positioning ratio (`/futures/data/globalLongShortAccountRatio`).
+    async fn fetch_long_short_ratio(&self, _symbol: &Symbol) -> Result<f64, DomainError> {
+        Ok(1.0)
     }
 }

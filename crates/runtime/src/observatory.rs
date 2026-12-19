@@ -1,4 +1,4 @@
-use adaptive_learning::AdaptiveLearningSummary;
+use adaptive_learning::{AdaptiveLearningSummary, TradingSession};
 use capital_management::CapitalTier;
 use chrono::{DateTime, Utc};
 use domain::{
@@ -90,6 +90,55 @@ pub struct CandidatePipelineTrace {
     pub sizing_partial_mode: Option<String>,
     pub routing_mode: Option<String>,
     pub execution_outcome: Option<String>,
+    /// True Fat-Tail Net Expected Value (`EV_R`) computed from Bayesian + Student-t First-Passage probabilities.
+    #[serde(default)]
+    pub net_ev_r: Option<f64>,
+    /// Full-cycle Tournament Selection score (highest wins execution slot first).
+    #[serde(default)]
+    pub tournament_score: Option<f64>,
+    /// Live Order Flow aggression imbalance `[-1, +1]` (awake via rotating Top-10 WS + aggTrades seed).
+    #[serde(default)]
+    pub aggression_imbalance: Option<f64>,
+    /// Live 5m Open Interest delta (%) & residual alpha vs BTC (%).
+    #[serde(default)]
+    pub oi_delta_pct: Option<f64>,
+    #[serde(default)]
+    pub alpha_vs_btc_pct: Option<f64>,
+}
+
+/// One approved setup competing inside Full-Cycle Tournament Selection (Deep Quant v3).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TournamentContenderSummary {
+    pub rank: usize,
+    pub symbol: Symbol,
+    pub side: Side,
+    pub strategy_id: String,
+    pub net_ev_r: f64,
+    pub fused_score: f64,
+    pub estimated_rr: Decimal,
+    pub alpha_vs_btc_pct: f64,
+    pub aggression_imbalance: f64,
+    pub oi_delta_pct: f64,
+    pub funding_rate_bps: f64,
+    pub session_weight: f64,
+    pub symbol_weight: f64,
+    pub tournament_score: f64,
+    pub selected: bool,
+    pub outcome: String,
+}
+
+/// Summary of Full-Cycle Tournament Selection explaining WHY the #1 setup beat runner-ups.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct TournamentSummary {
+    pub active_session: Option<TradingSession>,
+    pub contenders_count: usize,
+    pub winner_symbol: Option<Symbol>,
+    pub winner_side: Option<Side>,
+    pub winner_strategy: Option<String>,
+    pub winner_ev_r: Option<f64>,
+    pub runner_up_ev_r: Option<f64>,
+    pub rationale: String,
+    pub contenders: Vec<TournamentContenderSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -106,6 +155,9 @@ pub struct PipelineCycleTrace {
     pub pullback_watchlist_count: usize,
     pub entries_executed: usize,
     pub shadow_signals: usize,
+    /// Full-cycle Tournament Selection breakdown (Deep Quant v3).
+    #[serde(default)]
+    pub tournament: Option<TournamentSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -148,11 +200,29 @@ pub struct SymbolStatusSummary {
     pub funding_rate_bps: f64,
     pub short_squeeze_score: f64,
     pub long_squeeze_score: f64,
+    #[serde(default)]
+    pub aggression_imbalance: f64,
+    #[serde(default)]
+    pub smart_money_proxy_score: f64,
+    #[serde(default)]
+    pub oi_delta_pct: f64,
+    #[serde(default)]
+    pub hawkes_liq_intensity: f64,
+    #[serde(default)]
+    pub alpha_vs_btc_pct: f64,
+    #[serde(default = "default_beta_one")]
+    pub beta_to_btc: f64,
+    #[serde(default)]
+    pub rsi_14: f64,
     pub quarantined: bool,
     pub quarantine_reason: Option<String>,
     pub has_open_position: bool,
     pub in_pullback_watchlist: bool,
     pub last_update_utc: DateTime<Utc>,
+}
+
+fn default_beta_one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,6 +313,8 @@ pub struct ObservatorySnapshot {
     pub tracked_symbols: Vec<SymbolStatusSummary>,
     pub active_cooldowns: Vec<ActiveCooldownSummary>,
     pub active_ws_streams: Vec<String>,
+    /// Current UTC trading session (`Asia` / `London` / `NewYork` / `LowLiq`).
+    pub active_session: TradingSession,
     pub active_config: ActiveConfigSummary,
     pub rate_limit_used_weight: u32,
     pub rate_limit_max_weight: u32,

@@ -104,10 +104,20 @@ pub struct RankedOpportunity {
     pub correlation_penalty: f64,
     pub liquidity_quality_0_100: f64,
     pub relative_strength_vs_btc: f64,
+    /// Rolling OLS sensitivity (`beta`) vs BTCUSDT on 5m returns.
+    #[serde(default = "default_beta")]
+    pub beta_to_btc: f64,
+    /// Intraday idiosyncratic residual alpha (`r_alt - beta * r_btc`, %) on trailing 1h of 5m bars.
+    #[serde(default)]
+    pub idiosyncratic_alpha_pct: f64,
     pub breadth_regime: BreadthRegime,
     pub cluster_deduplicated: bool,
     pub opportunity_cost_score: f64,
     pub rationale: String,
+}
+
+fn default_beta() -> f64 {
+    1.0
 }
 
 /// Hierarchical Market Scanner & Opportunity Cost Ranking Engine (PRD Doc 02 Sec 5.1 & Doc 04 Sec 7.1).
@@ -190,31 +200,36 @@ impl HierarchicalScanner {
     }
 
     /// Tier 1 (All Binance USDT-M Futures -> Top Liquid Broad) -> Tier 2 (Candidate ~50):
+    /// - 100% Pure Market-Driven: ZERO hardcoded favorite pairs; all active pairs compete equally!
     /// - Scans ALL qualifying USDT perpetuals BEFORE truncating by `broad_limit` (never misses newer popular pairs #301+!)
     /// - Permanently excludes stablecoin & fiat-pegged pairs (`USDCUSDT`, `FDUSDUSDT`, `USDEUSDT`, `EURUSDT`, etc.)
     /// - Permanently excludes dead/flat pairs with negligible movement (`range_24h < 1.2%` AND `|change_24h| < 0.4%`)
-    /// - Excludes halted / maintenance / pending-delisting contracts when `active_specs` is provided
+    /// - Excludes halted / maintenance / pending-delisting / TradFi-restricted contracts when `active_specs` is provided
     /// - Filters out pairs whose `min_notional` exceeds the account's `max_affordable_notional` (e.g. skips BTC $100 min on $6 accounts while still using BTC for Breadth/RS!)
+    /// - Applies smooth Tier-Aware Risk Feasibility weighting from Nano ($5) -> Micro -> Mini -> Small -> Standard -> Institutional
+    ///   so smaller accounts prioritize tradable, well-behaved liquid pairs instead of wasting Top-10 slots on wild meme coins that fail `size_infeasible`
     /// - Filters extreme vertical pump-and-dump blowoffs (`|change| > 45%` & `range > 55%`)
-    pub fn select_candidates_for_capital(
+    pub fn select_candidates_for_tier(
         &self,
         tickers: &[Ticker24h],
         active_specs: Option<&HashMap<Symbol, ContractSpec>>,
         max_affordable_notional: Option<Decimal>,
+        per_trade_risk_budget_usdt: Option<f64>,
         btc_live_shock: bool,
     ) -> (Vec<BroadScanCandidate>, MarketBreadthContext) {
         let breadth = self.compute_market_breadth(tickers, btc_live_shock);
 
         // 1. Pre-filter ALL tickers first (hygiene + liquidity + tradability + affordability + movement)
-        let mut eligible: Vec<(&Ticker24h, f64)> = tickers
+        let mut eligible: Vec<(&Ticker24h, f64, f64)> = tickers
             .iter()
             .filter_map(|t| {
                 if is_excluded_stable_or_fiat_pair(&t.symbol) {
                     return None;
                 }
+                let mut min_notional_f64 = 5.0_f64;
                 if let Some(specs) = active_specs {
                     if let Some(sp) = specs.get(&t.symbol) {
-                        if sp.status != ContractStatus::Trading {
+                        if sp.status != ContractStatus::Trading || sp.requires_tradfi_agreement {
                             return None;
                         }
                         if let Some(max_aff) = max_affordable_notional {
@@ -222,6 +237,7 @@ impl HierarchicalScanner {
                                 return None;
                             }
                         }
+                        min_notional_f64 = sp.min_notional.to_f64().unwrap_or(5.0).max(1.0);
                     }
                 }
                 if t.quote_volume_24h < self.cfg.min_24h_quote_volume_usdt
@@ -245,7 +261,7 @@ impl HierarchicalScanner {
                 if abs_chg > 45.0 && range_pct > 55.0 {
                     return None;
                 }
-                Some((t, range_pct))
+                Some((t, range_pct, min_notional_f64))
             })
             .collect();
 
@@ -254,10 +270,11 @@ impl HierarchicalScanner {
         eligible.sort_by_key(|a| std::cmp::Reverse(a.0.quote_volume_24h));
         eligible.truncate(self.cfg.broad_limit);
 
-        // 3. Score broad universe by liquidity, directional movement, RS vs BTC, & volume/range efficiency
+        // 3. Score broad universe by liquidity, directional movement, RS vs BTC, volume/range efficiency,
+        //    and Tier-Aware Risk Feasibility (scales smoothly from Nano -> Micro -> Mini -> Small -> Standard -> Institutional)
         let mut candidates: Vec<BroadScanCandidate> = eligible
             .into_iter()
-            .map(|(t, range_pct)| {
+            .map(|(t, range_pct, min_notional_f64)| {
                 let vol_log = t
                     .quote_volume_24h
                     .to_f64()
@@ -273,6 +290,26 @@ impl HierarchicalScanner {
                 let mut score = vol_log * 4.0 + movement_score + vol_range_eff * 0.6;
                 if breadth.btc_stress_active && t.symbol.as_str() != "BTCUSDT" && rs_vs_btc > 3.0 {
                     score *= 0.85;
+                }
+
+                // Tier-Aware Feasibility Adjustment (Nano -> Institutional):
+                // Estimate typical 5m ATR stop % from 24h high-low range (empirical crypto ratio ~range/4.2).
+                // On Nano/Micro accounts ($5-$50), pairs whose minimum-notional stop risk exceeds per-trade risk budget
+                // get softly deprioritized so actually-executable market leaders surface into Top-10 first,
+                // while on Small/Standard/Institutional accounts (`load << 0.85`) every asset competes with zero penalty.
+                if let Some(budget) = per_trade_risk_budget_usdt.filter(|&b| b > 0.0) {
+                    let est_sl_pct = (range_pct / 100.0 / 4.2).max(0.006);
+                    let est_min_risk_usdt = min_notional_f64 * est_sl_pct;
+                    let risk_load = est_min_risk_usdt / budget;
+                    if risk_load <= 0.75 {
+                        score *= 1.06;
+                    } else if risk_load <= 1.10 {
+                        score *= 0.94;
+                    } else if risk_load <= 1.60 {
+                        score *= 0.72;
+                    } else {
+                        score *= 0.50;
+                    }
                 }
 
                 BroadScanCandidate {
@@ -294,6 +331,23 @@ impl HierarchicalScanner {
         });
         candidates.truncate(self.cfg.candidate_limit);
         (candidates, breadth)
+    }
+
+    /// Backward-compatible Tier 1 -> Tier 2 selector with affordability filtering.
+    pub fn select_candidates_for_capital(
+        &self,
+        tickers: &[Ticker24h],
+        active_specs: Option<&HashMap<Symbol, ContractSpec>>,
+        max_affordable_notional: Option<Decimal>,
+        btc_live_shock: bool,
+    ) -> (Vec<BroadScanCandidate>, MarketBreadthContext) {
+        self.select_candidates_for_tier(
+            tickers,
+            active_specs,
+            max_affordable_notional,
+            None,
+            btc_live_shock,
+        )
     }
 
     /// Backward-compatible Tier 1 -> Tier 2 selector with active contract filtering.
@@ -333,11 +387,54 @@ impl HierarchicalScanner {
     /// - Relative Strength vs BTC alignment (leaders for Long, laggards for Short)
     /// - Market Breadth & BTC Stress Gate (protects against catching falling alt knives)
     /// - Pairwise Stress / Lower-Tail Dependence Cluster Deduplication (eliminates redundant correlated setups)
+    /// - Non-blocking Funding Carry Tailwind Bonus (prioritizes setups where funding PAYS our side!)
     pub fn rank_opportunities_smart(
         &self,
         inputs: &[OpportunityInput],
         breadth: &MarketBreadthContext,
         pairwise_stress_corr: &HashMap<(Symbol, Symbol), f64>,
+        taker_fee_bps: f64,
+    ) -> Vec<RankedOpportunity> {
+        self.rank_opportunities_smart_with_funding(
+            inputs,
+            breadth,
+            pairwise_stress_corr,
+            None,
+            taker_fee_bps,
+        )
+    }
+
+    pub fn rank_opportunities_smart_with_funding(
+        &self,
+        inputs: &[OpportunityInput],
+        breadth: &MarketBreadthContext,
+        pairwise_stress_corr: &HashMap<(Symbol, Symbol), f64>,
+        funding_rates_bps: Option<&HashMap<Symbol, f64>>,
+        taker_fee_bps: f64,
+    ) -> Vec<RankedOpportunity> {
+        self.rank_opportunities_smart_v3(
+            inputs,
+            breadth,
+            pairwise_stress_corr,
+            funding_rates_bps,
+            None,
+            taker_fee_bps,
+        )
+    }
+
+    /// Deep Quant v3 Opportunity Ranking adding:
+    /// - Rolling OLS Beta & Intraday Idiosyncratic Residual Alpha (`r_alt - beta * r_btc`)
+    /// - BTC 15m Lead-Lag Momentum Alignment (deprioritizes counter-trend alt entries into live BTC impulse)
+    /// - Funding Carry Tailwind Bonus + Pairwise Tail-Dependence Cluster Deduplication.
+    ///
+    /// `alpha_context_map`: `symbol -> (beta_to_btc, residual_alpha_5m_pct, btc_momentum_15m_pct)`.
+    pub fn rank_opportunities_smart_v3(
+        &self,
+        inputs: &[OpportunityInput],
+        breadth: &MarketBreadthContext,
+        pairwise_stress_corr: &HashMap<(Symbol, Symbol), f64>,
+        funding_rates_bps: Option<&HashMap<Symbol, f64>>,
+        alpha_context_map: Option<&HashMap<Symbol, (f64, f64, f64)>>,
         taker_fee_bps: f64,
     ) -> Vec<RankedOpportunity> {
         let mut ranked = Vec::new();
@@ -368,6 +465,39 @@ impl HierarchicalScanner {
             };
             let rs_mult = (1.0 + (signed_rs.clamp(-8.0, 8.0) * 0.022)).clamp(0.80, 1.18);
 
+            // Intraday Beta-Adjusted Idiosyncratic Alpha + BTC Lead-Lag alignment (non-blocking)
+            let (beta_btc, idio_alpha, btc_mom_15m) = alpha_context_map
+                .and_then(|m| m.get(&pred.symbol).copied())
+                .unwrap_or((1.0, 0.0, 0.0));
+            let signed_alpha = match side {
+                Side::Long => idio_alpha,
+                Side::Short => -idio_alpha,
+            };
+            let alpha_mult = (1.0 + (signed_alpha.clamp(-3.0, 3.0) * 0.06)).clamp(0.84, 1.18);
+            let btc_lead_mult = if pred.symbol.as_str() == "BTCUSDT" {
+                1.0
+            } else {
+                match side {
+                    Side::Long if btc_mom_15m <= -0.45 => 0.78,
+                    Side::Short if btc_mom_15m >= 0.45 => 0.78,
+                    Side::Long if btc_mom_15m >= 0.30 => 1.07,
+                    Side::Short if btc_mom_15m <= -0.30 => 1.07,
+                    _ => 1.0,
+                }
+            };
+
+            // Funding Carry Tailwind Bonus (never blocks any trade; gently boosts setups where market pays us!)
+            let funding_mult = funding_rates_bps
+                .and_then(|m| m.get(&pred.symbol))
+                .map(|&f_bps| {
+                    let favorable_bps = match side {
+                        Side::Long => (-f_bps).max(0.0),
+                        Side::Short => f_bps.max(0.0),
+                    };
+                    (1.0 + favorable_bps.min(12.0) * 0.012).clamp(1.0, 1.14)
+                })
+                .unwrap_or(1.0);
+
             // Market Breadth & BTC Stress Gate
             let breadth_mult = if breadth.btc_stress_active
                 && side == Side::Long
@@ -390,11 +520,11 @@ impl HierarchicalScanner {
             let base_score = (expected_net_r * (liq_quality / 100.0))
                 * (1.0 - corr_penalty)
                 * (1.0 - uncertainty_penalty);
-            // Apply alignment multipliers strictly to positive expectancy setups; deepen negative ones gently
+            let total_mult = rs_mult * alpha_mult * btc_lead_mult * breadth_mult * funding_mult;
             let score = if base_score > 0.0 {
-                base_score * rs_mult * breadth_mult
+                base_score * total_mult
             } else {
-                base_score / (rs_mult * breadth_mult).max(0.5)
+                base_score / total_mult.max(0.5)
             };
 
             ranked.push(RankedOpportunity {
@@ -407,18 +537,21 @@ impl HierarchicalScanner {
                 correlation_penalty: corr_penalty,
                 liquidity_quality_0_100: liq_quality,
                 relative_strength_vs_btc: item.relative_strength_vs_btc,
+                beta_to_btc: beta_btc,
+                idiosyncratic_alpha_pct: idio_alpha,
                 breadth_regime: breadth.breadth_regime,
                 cluster_deduplicated: false,
                 opportunity_cost_score: score,
                 rationale: format!(
-                    "E[R]={:+.2} (p={:.0}%, RR={:.2}, cost={:.1}bps, RS_BTC={:+.1}%, breadth={:?}, corr_pen={:.2})",
+                    "E[R]={:+.2} (p={:.0}%, RR={:.2}, cost={:.1}bps, RS={:+.1}%, α_BTC={:+.2}%, β={:.2}, breadth={:?})",
                     expected_net_r,
                     p_win * 100.0,
                     item.est_rr,
                     est_cost_bps,
                     item.relative_strength_vs_btc,
+                    idio_alpha,
+                    beta_btc,
                     breadth.breadth_regime,
-                    corr_penalty,
                 ),
             });
         }

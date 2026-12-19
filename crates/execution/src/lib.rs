@@ -238,14 +238,16 @@ impl ExecutionEngine {
             }
         };
 
-        // Post-Only Maker (GTX) Live Execution Handling:
+        // Post-Only Maker (GTX) Live Execution Handling with 1x Fast Top-of-Book Re-quote:
         // On live Binance Futures, GTX either rests (`OrderStatus::New`, filled=0) or expires immediately
-        // if price crossed by 1 tick. Give a resting GTX order a short bounded maker window (1500ms)
-        // before canceling cleanly and falling back to an IOC Market order so valid signals never silently vanish!
+        // if price crossed by 1 tick. Wait 1200ms; if still 0 filled, perform 1 fast re-quote at fresh
+        // Best Bid (Long) / Best Ask (Short) for another 1200ms (~2.4s total bounded maker window) to maximize
+        // 2 bps Maker fill rate (saving 60% fees on Nano/Micro accounts!), then fallback cleanly to Market IOC
+        // so valid signals NEVER vanish!
         let mut actual_filled = spec.round_quantity(fill.filled_qty);
         if prefer_limit && actual_filled <= Decimal::ZERO {
             if fill.status == OrderStatus::New {
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
                 let still_open = self
                     .exchange
                     .fetch_open_orders(Some(symbol))
@@ -262,7 +264,6 @@ impl ExecutionEngine {
                         .cancel_order(symbol, &entry_req.client_order_id, PriorityLevel::P1)
                         .await;
                 }
-                // Check authoritative exchange position in case maker filled/partially filled during the 1.5s window
                 if let Ok(ex_positions) = self.exchange.fetch_open_positions().await {
                     if let Some(ex_pos) = ex_positions.into_iter().find(|p| &p.symbol == symbol && p.quantity > Decimal::ZERO) {
                         actual_filled = spec.round_quantity(ex_pos.quantity);
@@ -280,7 +281,87 @@ impl ExecutionEngine {
                 }
             }
 
-            // Still 0 filled (GTX expired post-only or unfilled after 1.5s maker window) -> clean Taker Market fallback!
+            // 1x Fast Re-quote at fresh top-of-book (Best Bid for Long / Best Ask for Short) if still 0 filled
+            if actual_filled <= Decimal::ZERO
+                && matches!(fill.status, OrderStatus::New | OrderStatus::Expired | OrderStatus::Canceled)
+            {
+                let fresh_px = self
+                    .exchange
+                    .fetch_order_book(symbol, 5)
+                    .await
+                    .ok()
+                    .and_then(|snap| match side {
+                        Side::Long => snap.bids.first().map(|l| l.price),
+                        Side::Short => snap.asks.first().map(|l| l.price),
+                    })
+                    .map(|p| spec.round_price(p))
+                    .filter(|&p| p > Decimal::ZERO && p != px);
+
+                if let Some(rq_px) = fresh_px {
+                    let rq_key = format!("{idempotency_key}_gtx_rq1");
+                    let rq_req = OrderRequest {
+                        client_order_id: Self::build_client_order_id("ENT", &rq_key),
+                        idempotency_key: rq_key,
+                        position_id: None,
+                        symbol: symbol.clone(),
+                        side: side.entry_order_side(),
+                        order_type: OrderType::Limit,
+                        quantity: qty,
+                        price: Some(rq_px),
+                        stop_price: None,
+                        reduce_only: false,
+                        time_in_force: TimeInForce::Gtx,
+                        trigger_type: TriggerType::MarkPrice,
+                    };
+                    if self.store.reserve_order_idempotent(&rq_req).is_ok() {
+                        self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
+                        if let Ok(rq_fill) = self.exchange.place_order(&rq_req, PriorityLevel::P1).await {
+                            let _ = self.store.record_order_fill(&rq_fill);
+                            fill = rq_fill;
+                            actual_filled = spec.round_quantity(fill.filled_qty);
+                            if actual_filled <= Decimal::ZERO && fill.status == OrderStatus::New {
+                                tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                                let still_open = self
+                                    .exchange
+                                    .fetch_open_orders(Some(symbol))
+                                    .await
+                                    .map(|orders| {
+                                        orders
+                                            .iter()
+                                            .any(|o| o.client_order_id == rq_req.client_order_id)
+                                    })
+                                    .unwrap_or(true);
+                                if still_open {
+                                    let _ = self
+                                        .exchange
+                                        .cancel_order(symbol, &rq_req.client_order_id, PriorityLevel::P1)
+                                        .await;
+                                }
+                                if let Ok(ex_positions) = self.exchange.fetch_open_positions().await {
+                                    if let Some(ex_pos) = ex_positions
+                                        .into_iter()
+                                        .find(|p| &p.symbol == symbol && p.quantity > Decimal::ZERO)
+                                    {
+                                        actual_filled = spec.round_quantity(ex_pos.quantity);
+                                        fill.filled_qty = actual_filled;
+                                        if ex_pos.entry_price > Decimal::ZERO {
+                                            fill.avg_price = ex_pos.entry_price;
+                                        }
+                                        fill.status = if actual_filled >= qty {
+                                            OrderStatus::Filled
+                                        } else {
+                                            OrderStatus::PartiallyFilled
+                                        };
+                                        let _ = self.store.record_order_fill(&fill);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Still 0 filled (GTX expired post-only or unfilled after maker + 1x re-quote window) -> clean Taker Market fallback!
             if actual_filled <= Decimal::ZERO
                 && matches!(fill.status, OrderStatus::New | OrderStatus::Expired | OrderStatus::Canceled)
             {

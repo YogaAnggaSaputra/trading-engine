@@ -266,6 +266,20 @@ export const LearningRiskView: React.FC<Props> = ({ snapshot, lang, density }) =
                     {fmtUptime(snapshot.engine_uptime_secs, lang)} · {snapshot.clock_drift_ms ?? 0}ms
                   </div>
                 </div>
+                <div>
+                  <div className="kv-label">{tr(lang, 'Mode Pemilihan Pair', 'Pair Discovery Mode')}</div>
+                  <div>
+                    {cfg.universe.length === 0 ? (
+                      <span className="ink-emerald">
+                        {tr(lang, '100% Pasar Dinamis (Auto)', '100% Pure Market-Driven')}
+                      </span>
+                    ) : (
+                      <span>
+                        {tr(lang, `Auto + ${cfg.universe.length} Seed`, `Auto + ${cfg.universe.length} Seed`)}
+                      </span>
+                    )}
+                  </div>
+                </div>
               </div>
             ) : (
               <div className="ink-muted" style={{ fontSize: '0.8rem' }}>
@@ -392,6 +406,40 @@ export const LearningRiskView: React.FC<Props> = ({ snapshot, lang, density }) =
               </div>
             )}
 
+            {acc.context_calibrations && acc.context_calibrations.length > 0 && (
+              <div style={{ marginBottom: 14 }}>
+                <div className="kv-label" style={{ marginBottom: 6 }}>
+                  {tr(lang, 'Kalibrasi Mandiri per Rezim × Arah (v3)', 'Regime × Side Independent Calibration (v3)')}
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>Rezim × Arah</th>
+                        <th className="text-right">N</th>
+                        <th className="text-right">Acc</th>
+                        <th className="text-right">Brier</th>
+                        <th className="text-right">Mult</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {acc.context_calibrations.slice(0, 8).map((c, idx) => (
+                        <tr key={idx}>
+                          <td className="mono" style={{ fontSize: '0.74rem' }}>
+                            {humanizeCode(c.regime)} · {c.side}
+                          </td>
+                          <td className="mono text-right">{c.sample_count}</td>
+                          <td className="mono text-right">{(c.directional_accuracy * 100).toFixed(1)}%</td>
+                          <td className="mono text-right">{c.brier_score.toFixed(3)}</td>
+                          <td className="mono text-right ink-cobalt">×{c.calibration_multiplier.toFixed(2)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
             {/* Live Prediction Feed */}
             <div className="kv-label" style={{ marginBottom: 6 }}>
               {tr(lang, 'Riwayat Prediksi Terbaru (SQLite)', 'Recent Prediction Ledger (SQLite)')}
@@ -513,6 +561,78 @@ export const LearningRiskView: React.FC<Props> = ({ snapshot, lang, density }) =
                   <li key={i}>{l}</li>
                 ))}
               </ul>
+            </div>
+          )}
+
+          {/* Closed-Loop Counterfactual Auto-Tuner + UTC Session Edge Matrix (Deep Quant v3) */}
+          {learning.self_tuning && (
+            <div className="pane-body" style={{ borderTop: '1px solid var(--seam-subtle)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8, flexWrap: 'wrap', gap: 6 }}>
+                <span className="kv-label">
+                  {tr(lang, 'Closed-Loop Counterfactual Auto-Tuner', 'Closed-Loop Counterfactual Auto-Tuner')}
+                </span>
+                <span className="tag cobalt mono">
+                  Trail {fmtSigned(learning.self_tuning.trailing_atr_delta, 2, '× ATR')} · Promo{' '}
+                  {fmtSigned(learning.self_tuning.runner_promo_cont_delta, 1, ' cont')}
+                </span>
+              </div>
+              <div style={{ fontSize: '0.78rem', color: 'var(--ink-secondary)', marginBottom: 10 }}>
+                {learning.self_tuning.last_adjustment_note}
+              </div>
+              <div className="grid-auto-3 mono" style={{ fontSize: '0.74rem', marginBottom: 12 }}>
+                <div>
+                  <div className="kv-label">Replays / Avg Regret</div>
+                  <div>
+                    {learning.self_tuning.counterfactuals_analyzed} · {learning.self_tuning.avg_regret_r.toFixed(2)}R
+                  </div>
+                </div>
+                <div>
+                  <div className="kv-label">{tr(lang, 'Rasio Exit Kepagian', 'Early-Exit Rate')}</div>
+                  <div className={learning.self_tuning.early_exit_rate > 0.35 ? 'ink-amber' : 'ink-secondary'}>
+                    {(learning.self_tuning.early_exit_rate * 100).toFixed(0)}%
+                  </div>
+                </div>
+                <div>
+                  <div className="kv-label">{tr(lang, 'Rasio Profit Giveback', 'Profit Giveback Rate')}</div>
+                  <div className={learning.self_tuning.giveback_rate > 0.35 ? 'ink-scarlet' : 'ink-emerald'}>
+                    {(learning.self_tuning.giveback_rate * 100).toFixed(0)}%
+                  </div>
+                </div>
+              </div>
+
+              {learning.session_stats && learning.session_stats.length > 0 && (
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>{tr(lang, 'Sesi UTC (Kill-Zones)', 'UTC Session Edge')}</th>
+                        <th className="text-right">Trades</th>
+                        <th className="text-right">Win %</th>
+                        <th className="text-right">Exp R</th>
+                        <th className="text-right">Weight</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {learning.session_stats.map((s) => (
+                        <tr key={s.session}>
+                          <td className="mono" style={{ fontSize: '0.74rem' }}>
+                            {s.label}
+                            {snapshot.active_session === s.session && (
+                              <span className="tag emerald" style={{ marginLeft: 6 }}>NOW</span>
+                            )}
+                          </td>
+                          <td className="mono text-right">{s.total_trades}</td>
+                          <td className="mono text-right">{(s.win_rate * 100).toFixed(0)}%</td>
+                          <td className={`mono text-right ${s.net_expectancy_r >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}>
+                            {fmtSigned(s.net_expectancy_r, 2, 'R')}
+                          </td>
+                          <td className="mono text-right ink-cobalt">{s.empirical_weight.toFixed(2)}×</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
         </section>

@@ -4,8 +4,11 @@ import {
   ArrowRight,
   CandlestickChart as ChartIcon,
   Clock,
+  Cpu,
+  Radio,
   ShieldCheck,
   TrendingUp,
+  Trophy,
 } from 'lucide-react';
 import type { ObservatorySnapshot } from '../types/observatory';
 import type { WorkspaceTab } from '../components/MobileBottomNav';
@@ -45,13 +48,37 @@ export const OverviewView: React.FC<Props> = ({
   onNavigate,
   onInspectMarket,
 }) => {
-  const { health, portfolio, risk_limits, performance } = snapshot;
+  const { health, portfolio, risk_limits, performance, learning } = snapshot;
   const cycle = snapshot.latest_cycle;
   const evals = cycle?.evaluations ?? [];
   const positions = snapshot.active_positions;
   const liveMeta = snapshot.position_live_meta ?? {};
   const cooldowns = snapshot.active_cooldowns ?? [];
   const breadth = cycle?.funnel.breadth;
+  const tournament = cycle?.tournament ?? null;
+  const selfTuning = learning.self_tuning ?? null;
+  const activeSession = snapshot.active_session ?? tournament?.active_session ?? null;
+  const sessionLabel =
+    activeSession === 'asia'
+      ? 'Asia (00–07 UTC)'
+      : activeSession === 'london'
+        ? 'London (07–13 UTC)'
+        : activeSession === 'new_york'
+          ? 'NY / Overlap (13–20 UTC)'
+          : activeSession === 'low_liq'
+            ? 'Late / Low-Liq (20–00 UTC)'
+            : '—';
+  const radarSymbols = useMemo(() => {
+    return [...snapshot.tracked_symbols]
+      .filter((s) => !s.quarantined)
+      .sort(
+        (a, b) =>
+          Math.abs(b.aggression_imbalance ?? 0) +
+          Math.abs(b.alpha_vs_btc_pct ?? 0) * 0.2 -
+          (Math.abs(a.aggression_imbalance ?? 0) + Math.abs(a.alpha_vs_btc_pct ?? 0) * 0.2),
+      )
+      .slice(0, 8);
+  }, [snapshot.tracked_symbols]);
 
   // Summarize top WAIT reason from recent decisions in human language
   const topWaitSummary = useMemo(() => {
@@ -251,9 +278,189 @@ export const OverviewView: React.FC<Props> = ({
                   : tr(lang, 'Belum ada trade', 'No trades yet')}
               </span>
             </div>
+            <div className="pulse-item mono">
+              <span className="pulse-key">{tr(lang, 'Sesi UTC', 'Session')}</span>
+              <span className="tag cobalt">{sessionLabel}</span>
+            </div>
+            <div className="pulse-item mono">
+              <span className="pulse-key">WS Live Pool</span>
+              <span className="ink-emerald">{snapshot.active_ws_streams?.length ?? 0} pair</span>
+            </div>
+            {selfTuning && (
+              <div className="pulse-item mono">
+                <span className="pulse-key">Auto-Tuner</span>
+                <span className={selfTuning.trailing_atr_delta === 0 ? 'ink-secondary' : 'ink-cobalt'}>
+                  Trail {fmtSigned(selfTuning.trailing_atr_delta, 2, '× ATR')} ({selfTuning.counterfactuals_analyzed} CF)
+                </span>
+              </div>
+            )}
           </div>
         )}
       </section>
+
+      {/* 1b. Quant Brain v3: Tournament Winner Banner + Live Microstructure & Alpha Radar */}
+      <div className="split-2 section-band">
+        <section className="pane">
+          <div className="section-header">
+            <h2 className="section-title">
+              <Trophy size={15} strokeWidth={1.7} />
+              {tr(lang, 'Seleksi Turnamen Sniper (Full-Cycle EV)', 'Full-Cycle EV Tournament')}
+            </h2>
+            <span className="tag cobalt mono">
+              {tournament ? `${tournament.contenders_count} ${tr(lang, 'kontestan', 'contenders')}` : 'v3 Quant'}
+            </span>
+          </div>
+          <div className="pane-body">
+            {tournament && tournament.contenders.length > 0 ? (
+              <div>
+                <div style={{ fontSize: '0.82rem', marginBottom: 10, color: 'var(--ink-primary)' }}>
+                  {tournament.rationale}
+                </div>
+                <div className="table-wrap">
+                  <table className="data-table">
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        <th>Pair</th>
+                        <th>{tr(lang, 'Strategi', 'Strategy')}</th>
+                        <th className="text-right">Net EV</th>
+                        <th className="text-right">α vs BTC</th>
+                        <th className="text-right">CVD Flow</th>
+                        <th>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {tournament.contenders.slice(0, 4).map((c) => (
+                        <tr key={`${c.rank}-${c.symbol}`}>
+                          <td className="mono" style={{ fontWeight: 700 }}>#{c.rank}</td>
+                          <td className="mono">
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              style={{ padding: '2px 6px' }}
+                              onClick={() => onInspectMarket(c.symbol)}
+                            >
+                              {c.symbol}
+                            </button>{' '}
+                            <span className={`tag ${c.side === 'LONG' ? 'emerald' : 'scarlet'}`}>{c.side}</span>
+                          </td>
+                          <td className="mono" style={{ fontSize: '0.73rem' }}>{c.strategy_id}</td>
+                          <td className={`mono text-right ${c.net_ev_r >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}>
+                            {fmtSigned(c.net_ev_r, 2, 'R')}
+                          </td>
+                          <td className={`mono text-right ${c.alpha_vs_btc_pct >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}>
+                            {fmtSigned(c.alpha_vs_btc_pct, 2, '%')}
+                          </td>
+                          <td className={`mono text-right ${c.aggression_imbalance >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}>
+                            {fmtSigned(c.aggression_imbalance, 2, '')}
+                          </td>
+                          <td>
+                            <span className={`tag ${c.selected ? 'emerald' : 'amber'}`}>
+                              {c.selected ? tr(lang, 'Terpilih', 'Selected') : humanizeCode(c.outcome)}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div style={{ fontSize: '0.81rem', color: 'var(--ink-secondary)' }}>
+                <div style={{ marginBottom: 6 }}>
+                  {tournament?.rationale ??
+                    tr(
+                      lang,
+                      'Engine mengevaluasi seluruh kandidat terlebih dahulu lalu memilih 1 setup dengan Expected Value (EV) & Alpha tertinggi — bukan sekadar pair pertama yang lewat.',
+                      'The engine evaluates all candidates first and selects the single highest Net-EV & Alpha setup rather than taking the first passing symbol.',
+                    )}
+                </div>
+                {selfTuning && (
+                  <div className="mono ink-muted" style={{ fontSize: '0.74rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <Cpu size={13} />
+                    <span>{selfTuning.last_adjustment_note}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </section>
+
+        <section className="pane">
+          <div className="section-header">
+            <h2 className="section-title">
+              <Radio size={15} strokeWidth={1.7} />
+              {tr(lang, 'Radar Mikrostruktur, OI & Alpha vs BTC', 'Live Microstructure, OI & Alpha Radar')}
+            </h2>
+            <span className="tag emerald mono">
+              WS Top-{snapshot.active_ws_streams?.length ?? 0}
+            </span>
+          </div>
+          <div className="table-wrap" style={{ maxHeight: 240, overflowY: 'auto' }}>
+            {radarSymbols.length === 0 ? (
+              <div className="empty-state">
+                <strong>{tr(lang, 'Menunggu stream mikrostruktur', 'Awaiting live microstructure stream')}</strong>
+                {tr(
+                  lang,
+                  'CVD, Whale Flow, OI Δ 5m, Hawkes Liquidation & Alpha vs BTC tampil otomatis setelah siklus scan pertama.',
+                  'Live CVD, Whale Flow, 5m OI Delta, Hawkes Liquidation intensity, and Alpha vs BTC populate after the first scan cycle.',
+                )}
+              </div>
+            ) : (
+              <table className="data-table">
+                <thead>
+                  <tr>
+                    <th>Pair</th>
+                    <th className="text-right">CVD Flow</th>
+                    <th className="text-right">OI Δ 5m</th>
+                    <th className="text-right">α vs BTC</th>
+                    <th className="text-right">β</th>
+                    <th className="text-right">Hawkes</th>
+                    <th className="text-right">RSI</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {radarSymbols.map((s) => {
+                    const cvd = s.aggression_imbalance ?? 0;
+                    const oi = s.oi_delta_pct ?? 0;
+                    const alpha = s.alpha_vs_btc_pct ?? 0;
+                    const beta = s.beta_to_btc ?? 1;
+                    const hawkes = s.hawkes_liq_intensity ?? 0;
+                    const rsi = s.rsi_14 ?? 50;
+                    return (
+                      <tr
+                        key={s.symbol}
+                        style={{ cursor: 'pointer' }}
+                        onClick={() => onInspectMarket(s.symbol)}
+                      >
+                        <td className="mono" style={{ fontWeight: 600 }}>
+                          {s.symbol.replace('USDT', '')}
+                        </td>
+                        <td className={`mono text-right ${cvd > 0.1 ? 'ink-emerald' : cvd < -0.1 ? 'ink-scarlet' : 'ink-muted'}`}>
+                          {fmtSigned(cvd, 2, '')}
+                        </td>
+                        <td className={`mono text-right ${oi > 0.5 ? 'ink-emerald' : oi < -0.5 ? 'ink-scarlet' : 'ink-muted'}`}>
+                          {fmtSigned(oi, 2, '%')}
+                        </td>
+                        <td className={`mono text-right ${alpha >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}>
+                          {fmtSigned(alpha, 2, '%')}
+                        </td>
+                        <td className="mono text-right ink-secondary">{beta.toFixed(2)}</td>
+                        <td className={`mono text-right ${hawkes >= 2.0 ? 'ink-amber' : 'ink-muted'}`}>
+                          {hawkes.toFixed(2)}
+                        </td>
+                        <td className={`mono text-right ${rsi <= 32 ? 'ink-emerald' : rsi >= 68 ? 'ink-scarlet' : 'ink-secondary'}`}>
+                          {rsi.toFixed(0)}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+      </div>
 
       {/* 2. Active Positions Direct Snapshot */}
       <section className="section-band">
@@ -440,6 +647,24 @@ export const OverviewView: React.FC<Props> = ({
                         {ev.estimated_rr && (
                           <span className="mono ink-cobalt" style={{ fontSize: '0.76rem' }}>
                             R:R {ev.estimated_rr}
+                          </span>
+                        )}
+                        {ev.net_ev_r !== null && ev.net_ev_r !== undefined && (
+                          <span
+                            className={`mono ${ev.net_ev_r >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}
+                            style={{ fontSize: '0.74rem' }}
+                          >
+                            EV {fmtSigned(ev.net_ev_r, 2, 'R')}
+                          </span>
+                        )}
+                        {ev.aggression_imbalance !== null && ev.aggression_imbalance !== undefined && (
+                          <span className="mono ink-muted" style={{ fontSize: '0.73rem' }}>
+                            CVD {fmtSigned(ev.aggression_imbalance, 2, '')}
+                          </span>
+                        )}
+                        {ev.alpha_vs_btc_pct !== null && ev.alpha_vs_btc_pct !== undefined && (
+                          <span className="mono ink-muted" style={{ fontSize: '0.73rem' }}>
+                            α {fmtSigned(ev.alpha_vs_btc_pct, 2, '%')}
                           </span>
                         )}
                       </div>
