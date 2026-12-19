@@ -10,4 +10,5 @@ rust_decimal.workspace = true
 serde.workspace = true
 statistics.workspace = true
 statrs.workspace = true
+strategy.workspace = true
 utoipa.workspace = true

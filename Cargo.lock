@@ -2608,6 +2608,7 @@ dependencies = [
  "rayon",
  "serde_json",
  "simulation",
+ "strategy",
  "strategy-evolution",
  "uuid",
  "validation",
@@ -3752,6 +3753,7 @@ dependencies = [
  "serde",
  "statistics",
  "statrs",
+ "strategy",
  "utoipa",
 ]
 

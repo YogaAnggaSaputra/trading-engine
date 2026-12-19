@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -194,8 +194,12 @@ impl ReconciliationEngine {
                             "{} (reconciled {})",
                             record.partial_summary, tp_source_label
                         );
-                        let _ = self.store.insert_trade(&record);
-                        let _ = self.store.upsert_position(&pos);
+                        if let Err(e) = self.store.insert_trade(&record) {
+                            error!(symbol = %record.symbol, error = %e, "SQLite insert_trade failed during reconciliation");
+                        }
+                        if let Err(e) = self.store.upsert_position(&pos) {
+                            error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed during reconciliation");
+                        }
                         closed_trades.push(record);
                         stale_closed += 1;
                         actions.push(format!(
@@ -218,7 +222,9 @@ impl ReconciliationEngine {
                                 ex_pos.quantity,
                                 &spec,
                             );
-                            let _ = self.store.upsert_position(local_pos);
+                            if let Err(e) = self.store.upsert_position(local_pos) {
+                                error!(symbol = %local_pos.symbol, error = %e, "SQLite upsert_position failed during reconciliation");
+                            }
                             qty_fixes += 1;
                             actions.push(format!(
                                 "Synced {sym} quantity to exchange truth ({})",
@@ -246,7 +252,9 @@ impl ReconciliationEngine {
                                 .await
                             {
                                 local_pos.exchange_sl_order_id = Some(sl_id);
-                                let _ = self.store.upsert_position(local_pos);
+                                if let Err(e) = self.store.upsert_position(local_pos) {
+                                error!(symbol = %local_pos.symbol, error = %e, "SQLite upsert_position failed during reconciliation");
+                            }
                                 sl_restored += 1;
                                 actions.push(format!(
                                     "Restored missing P0 exchange-side Hard SL on {sym} at {}",
@@ -348,7 +356,9 @@ impl ReconciliationEngine {
                         sl_restored += 1;
                     }
                 }
-                let _ = self.store.upsert_position(&adopted);
+                if let Err(e) = self.store.upsert_position(&adopted) {
+                    error!(symbol = %adopted.symbol, error = %e, "SQLite upsert_position failed for adopted orphan");
+                }
                 book.open_positions.insert(sym.clone(), adopted);
                 orphans_adopted += 1;
                 actions.push(format!(
@@ -421,7 +431,9 @@ impl ReconciliationEngine {
                 if let Some(pos) = book.open_positions.get_mut(&sym) {
                     if pos.exchange_sl_order_id.as_deref() != Some(&keep_id) {
                         pos.exchange_sl_order_id = Some(keep_id);
-                        let _ = self.store.upsert_position(pos);
+                        if let Err(e) = self.store.upsert_position(pos) {
+                            error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed during reconciliation");
+                        }
                     }
                 }
             }
@@ -471,7 +483,9 @@ impl ReconciliationEngine {
                 if let Some(pos) = book.open_positions.get_mut(&sym) {
                     if pos.exchange_tp_ceiling_order_id.as_deref() != Some(&keep_id) {
                         pos.exchange_tp_ceiling_order_id = Some(keep_id);
-                        let _ = self.store.upsert_position(pos);
+                        if let Err(e) = self.store.upsert_position(pos) {
+                            error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed during reconciliation");
+                        }
                     }
                 }
             }

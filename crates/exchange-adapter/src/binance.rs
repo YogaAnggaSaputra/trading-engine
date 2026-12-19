@@ -36,6 +36,7 @@ pub struct BinanceFuturesAdapter {
     clock_offset_ms: AtomicI64,
     last_latency_ms: AtomicU64,
     prev_open_interest: RwLock<HashMap<Symbol, Decimal>>,
+    allow_tradfi_perpetuals: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +214,7 @@ impl BinanceFuturesAdapter {
             clock_offset_ms: AtomicI64::new(0),
             last_latency_ms: AtomicU64::new(0),
             prev_open_interest: RwLock::new(HashMap::new()),
+            allow_tradfi_perpetuals: cfg.allow_tradfi_perpetuals,
         })
     }
 
@@ -778,10 +780,68 @@ impl BinanceFuturesAdapter {
                     }
                 }
                 attempt = attempt.saturating_add(1);
-                let backoff = (1_000u64 << attempt.min(5)).min(30_000);
+                let backoff = compute_ws_reconnect_backoff_ms(attempt, rand::random::<u64>());
                 tokio::time::sleep(Duration::from_millis(backoff)).await;
             }
         })
+    }
+
+    /// Paginated historical kline fetcher (`/fapi/v1/klines` with optional `endTime` ms)
+    /// used by `trading-engine-cli backfill-klines` to populate real Parquet history cleanly.
+    pub async fn fetch_candles_before(
+        &self,
+        symbol: &Symbol,
+        timeframe: Timeframe,
+        end_time_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Candle>, DomainError> {
+        let interval = timeframe.as_binance_str();
+        let clamped_limit = limit.clamp(1, 1500);
+        let weight = match clamped_limit {
+            1..=99 => 1,
+            100..=499 => 2,
+            500..=1000 => 5,
+            _ => 10,
+        };
+        let mut params = vec![
+            ("symbol", symbol.as_str().to_string()),
+            ("interval", interval.to_string()),
+            ("limit", clamped_limit.to_string()),
+        ];
+        if let Some(end_ms) = end_time_ms {
+            params.push(("endTime", end_ms.to_string()));
+        }
+        let v = self
+            .get_public("/fapi/v1/klines", &params, weight, PriorityLevel::P4)
+            .await?;
+        let arr = v
+            .as_array()
+            .ok_or_else(|| DomainError::Exchange("invalid klines response".into()))?;
+        let now_ms = Utc::now().timestamp_millis();
+        let mut out = Vec::with_capacity(arr.len());
+        for row in arr {
+            let Some(a) = row.as_array() else { continue };
+            if a.len() < 9 {
+                continue;
+            }
+            let open_ms = a[0].as_i64().unwrap_or(0);
+            let close_ms = a[6].as_i64().unwrap_or(open_ms);
+            out.push(Candle {
+                symbol: symbol.clone(),
+                timeframe,
+                open_time: Utc.timestamp_millis_opt(open_ms).single().unwrap_or_else(Utc::now),
+                close_time: Utc.timestamp_millis_opt(close_ms).single().unwrap_or_else(Utc::now),
+                open: parse_dec_val(&a[1]),
+                high: parse_dec_val(&a[2]),
+                low: parse_dec_val(&a[3]),
+                close: parse_dec_val(&a[4]),
+                volume: parse_dec_val(&a[5]),
+                quote_volume: parse_dec_val(&a[7]),
+                trades: a[8].as_u64().unwrap_or(0),
+                is_closed: close_ms <= now_ms,
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -816,7 +876,9 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         for s in symbols {
             let sym = s["symbol"].as_str().unwrap_or_default();
             let contract_type = s["contractType"].as_str().unwrap_or("PERPETUAL");
-            if !sym.ends_with("USDT") || !matches!(contract_type, "PERPETUAL" | "TRADIFI_PERPETUAL") {
+            let allowed_type = contract_type == "PERPETUAL"
+                || (self.allow_tradfi_perpetuals && contract_type == "TRADIFI_PERPETUAL");
+            if !sym.ends_with("USDT") || !allowed_type {
                 continue;
             }
             let status = match s["status"].as_str().unwrap_or("") {

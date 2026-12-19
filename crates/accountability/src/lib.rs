@@ -19,6 +19,9 @@ struct PendingPrediction {
     resolve_after: DateTime<Utc>,
 }
 
+/// Serializable `(MarketRegime, Side, [(predicted_prob, hit)])` bucket for persistence.
+pub type ContextResolvedBucket = (MarketRegime, Side, Vec<(f64, bool)>);
+
 /// Regime- & Side-specific reliability calibration snapshot (Deep Quant v3).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ContextCalibrationSummary {
@@ -164,6 +167,37 @@ impl PredictionAccountabilityEngine {
             self.resolved.drain(0..drain_n);
         }
         self.total_logged = self.total_logged.max(self.resolved.len());
+    }
+
+    /// Exports regime- & side-segmented reliability calibration samples for SQLite persistence.
+    pub fn export_context_resolved(&self) -> Vec<ContextResolvedBucket> {
+        self.resolved_by_context
+            .iter()
+            .filter(|(_, samples)| !samples.is_empty())
+            .map(|((reg, side), samples)| (*reg, *side, samples.clone()))
+            .collect()
+    }
+
+    /// Restores regime- & side-segmented reliability calibration samples across restarts.
+    pub fn restore_context_resolved(&mut self, items: Vec<ContextResolvedBucket>) {
+        self.resolved_by_context.clear();
+        for (reg, side, mut samples) in items {
+            if samples.len() > 500 {
+                let drain_n = samples.len() - 500;
+                samples.drain(0..drain_n);
+            }
+            if !samples.is_empty() {
+                self.resolved_by_context.insert((reg, side), samples);
+            }
+        }
+    }
+
+    pub fn export_total_logged(&self) -> usize {
+        self.total_logged
+    }
+
+    pub fn restore_total_logged(&mut self, total: usize) {
+        self.total_logged = self.total_logged.max(total).max(self.resolved.len());
     }
 
     /// Directly records a resolved observation (for replay/tests/trade close calibration).

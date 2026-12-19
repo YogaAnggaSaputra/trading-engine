@@ -6,9 +6,10 @@ use domain::{EngineConfig, MarketRegime, Symbol, Timeframe};
 use persistence::{DuckDbAnalyticsRunner, ParquetHistoricalStore, ResearchRunRecord, SqliteStore};
 use simulation::{generate_synthetic_candles, ExecutionCostModel};
 use std::path::{Path, PathBuf};
+use strategy::build_candidate_strategy_suite;
 use strategy_evolution::{StrategyCandidateRecord, StrategyEvolutionManager, StrategyStage};
 use uuid::Uuid;
-use validation::run_walk_forward_validation;
+use validation::run_walk_forward_validation_with_strategies;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -125,46 +126,88 @@ fn main() -> anyhow::Result<()> {
 
         let target_regime = regimes[sym_idx % regimes.len()];
         let generated = evo.generate_rule_based_candidates(target_regime);
-        let wf = run_walk_forward_validation(
-            &candles,
-            &bt_cfg,
-            &cfg.risk,
-            args.folds,
-            generated.len(),
-        );
+        let cumulative_trials = evo.total_evaluated_trials();
+        let is_real_data = data_source == "parquet_historical";
+
+        // Evaluate EACH evolved candidate individually with its OWN StrategyParams (no shared fake WF!)
+        let mut best_wf = None;
+        let mut cand_summaries = Vec::with_capacity(generated.len());
+        let mut sym_promoted = 0usize;
+
+        for cand in &generated {
+            let suite = build_candidate_strategy_suite(
+                target_regime,
+                &cand.strategy_id,
+                cand.params.clone(),
+            );
+            let wf = run_walk_forward_validation_with_strategies(
+                &candles,
+                &bt_cfg,
+                &cfg.risk,
+                args.folds,
+                cumulative_trials,
+                None,
+                Some(&suite),
+            );
+            let max_dd_pct = wf
+                .folds
+                .iter()
+                .map(|f| f.oos_max_drawdown_pct)
+                .fold(0.0_f64, f64::max);
+            // Use REAL realized aggregate OOS Profit Factor (never a fabricated linear formula!)
+            let real_oos_pf = wf.aggregate_oos_profit_factor.unwrap_or(0.0);
+
+            // HARD SAFETY RULE: NEVER promote candidates evaluated on synthetic fallback candles!
+            let effective_exp = if is_real_data && wf.passed_gate {
+                wf.aggregate_oos_expectancy_r
+            } else {
+                wf.aggregate_oos_expectancy_r.min(0.04)
+            };
+            let stage_opt = evo.evaluate_oos_backtest(
+                &cand.strategy_id,
+                cand.version,
+                if is_real_data { wf.total_oos_trades } else { 0 },
+                effective_exp,
+                real_oos_pf,
+                max_dd_pct,
+            );
+            if stage_opt == Some(StrategyStage::ShadowTrading) {
+                sym_promoted += 1;
+                total_candidates_passed += 1;
+            }
+            cand_summaries.push(serde_json::json!({
+                "strategy_id": cand.strategy_id,
+                "version": cand.version,
+                "params": cand.params,
+                "oos_trades": wf.total_oos_trades,
+                "oos_expectancy_r": wf.aggregate_oos_expectancy_r,
+                "oos_profit_factor": real_oos_pf,
+                "oos_max_drawdown_pct": max_dd_pct,
+                "deflated_sharpe_pvalue": wf.deflated_sharpe_pvalue,
+                "passed_gate": is_real_data && wf.passed_gate,
+                "resulting_stage": stage_opt,
+            }));
+            let is_better = best_wf
+                .as_ref()
+                .map(|b: &validation::WalkForwardValidationReport| {
+                    wf.aggregate_oos_expectancy_r > b.aggregate_oos_expectancy_r
+                })
+                .unwrap_or(true);
+            if is_better {
+                best_wf = Some(wf);
+            }
+        }
+
+        let wf = best_wf.expect("generated candidate grid is non-empty");
         let max_dd_pct = wf
             .folds
             .iter()
             .map(|f| f.oos_max_drawdown_pct)
             .fold(0.0_f64, f64::max);
-        let oos_pf = if wf.aggregate_oos_expectancy_r > 0.0 {
-            (1.0 + wf.aggregate_oos_expectancy_r * 1.4).clamp(1.05, 3.5)
-        } else {
-            0.85
-        };
 
-        for cand in &generated {
-            // Require DSR gate pass before moving Candidate -> ShadowTrading
-            let effective_exp = if wf.passed_gate {
-                wf.aggregate_oos_expectancy_r
-            } else {
-                wf.aggregate_oos_expectancy_r.min(0.04)
-            };
-            if let Some(stage) = evo.evaluate_oos_backtest(
-                &cand.strategy_id,
-                cand.version,
-                wf.total_oos_trades,
-                effective_exp,
-                oos_pf,
-                max_dd_pct,
-            ) {
-                if stage == StrategyStage::ShadowTrading {
-                    total_candidates_passed += 1;
-                }
-            }
-        }
-
-        let verdict = if wf.passed_gate {
+        let verdict = if !is_real_data {
+            "HOLD_SYNTHETIC_ONLY".to_string()
+        } else if sym_promoted > 0 {
             "PASS".to_string()
         } else {
             "HOLD_OR_REJECT".to_string()
@@ -175,6 +218,8 @@ fn main() -> anyhow::Result<()> {
             "target_regime": target_regime,
             "candle_data_source": data_source,
             "bars_loaded": candles.len(),
+            "cumulative_dsr_trials": cumulative_trials,
+            "candidates_evaluated": cand_summaries,
             "walk_forward_validation": wf,
             "verdict": verdict,
         });
@@ -195,7 +240,9 @@ fn main() -> anyhow::Result<()> {
                 summary_json: sym_report.clone(),
                 created_at: Utc::now(),
             };
-            let _ = store.insert_research_run(&rec);
+            if let Err(e) = store.insert_research_run(&rec) {
+                eprintln!("WARN: failed persisting research_run for {sym}: {e}");
+            }
         }
         symbol_reports.push(sym_report);
     }
@@ -203,8 +250,13 @@ fn main() -> anyhow::Result<()> {
     // Live Research-to-Production Bridge: persist updated StrategyEvolutionManager records to SQLite
     // so the running daemon picks up DSR-validated ShadowTrading Challengers automatically!
     if let Some(ref store) = store_opt {
-        if let Ok(json) = serde_json::to_string(&evo.export_records()) {
-            let _ = store.set_system_state("strategy_evolution_records", &json);
+        match serde_json::to_string(&evo.export_records()) {
+            Ok(json) => {
+                if let Err(e) = store.set_system_state("strategy_evolution_records", &json) {
+                    eprintln!("WARN: failed persisting strategy_evolution_records: {e}");
+                }
+            }
+            Err(e) => eprintln!("WARN: failed serializing strategy_evolution_records: {e}"),
         }
     }
 

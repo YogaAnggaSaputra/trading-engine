@@ -227,6 +227,7 @@ fn parquet_zstd_roundtrip_candles() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// Verifies OpenAPI 3.1 JSON export & Muse from Meta Least-Privilege Access Matrix (PRD Doc 06).
 #[tokio::test]
 async fn openapi_gateway_enforces_muse_permission_matrix_and_hmac() {
@@ -421,6 +422,7 @@ async fn openapi_gateway_enforces_muse_permission_matrix_and_hmac() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// Regression (BUG-EXEC-3): client_order_id SHA-256 hashing prevents truncation collisions on long UUID keys.
 #[test]
@@ -1126,6 +1128,7 @@ async fn regression_reconciliation_sl_tracking_and_bounded_accountability() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// Upgrade 1: Altcoin Rotation (Relative Strength vs BTC), Market Breadth, Pump-and-Dump Filter & BTC Stress Gate.
 #[test]
 fn upgrade_1_altcoin_rotation_rs_breadth_and_btc_stress_gate() {
@@ -1710,6 +1713,7 @@ async fn windfall_1_asymmetric_btc_pump_and_75pct_harvest_25pct_runner() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// Windfall Behavior 3:
 /// - Event-Driven WebSocket Fast-Path Guardian Wakeup (< 5 ms on TP/SL/1.5R spike)
 /// - Exchange-Side Windfall Ceiling (`WTP_` TAKE_PROFIT_MARKET reduceOnly) persistence & reconciliation cleanup
@@ -1818,6 +1822,7 @@ async fn windfall_2_ws_fast_path_wakeup_and_wtp_ceiling_reconciliation() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// Scanner Universe Hygiene:
 /// - Scans > 100 popular active pairs across a 380+ ticker Binance Futures universe (including pairs past index #300!)
@@ -3151,6 +3156,7 @@ async fn stale_deep_candidates_refresh_continuously_and_shadow_mode_skips_privat
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// Regression from live VPS telemetry (2,080 predictions & scan-freeze incident):
 /// 1. Top-2 Dominance Ambiguity `1 - (p1 - p2)` spreads uncertainty cleanly across [0, 1]
 ///    instead of compressing 76% of live crypto predictions into a narrow 0.50-0.60 band.
@@ -3231,6 +3237,7 @@ async fn uncertainty_top2_margin_depth20_snapshot_and_quarantined_scan_fallback(
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// Regression: Parquet same-day merge preserves earlier bars without overwriting & `read_candles_for_symbol`
 /// loads chronological history across multiple daily partitions.
 #[test]
@@ -3272,6 +3279,7 @@ fn regression_parquet_daily_merge_and_symbol_history_loader() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// Regression: Counterfactual SQLite persistence + Reconciled Exchange-Side Close computes real
 /// `net_pnl_pct` / `r_multiple`, feeds `AdaptiveLearningEngine`, and emits a `CLOSE` notification.
 #[tokio::test]
@@ -3296,6 +3304,7 @@ async fn regression_reconciled_exchange_close_feeds_learning_and_counterfactual_
             trade_id: cf_trade_id,
             symbol: Symbol::new("BTCUSDT"),
             actual_net_r: 1.45,
+            mfe_r: 2.05,
             tp1_full_r: 1.10,
             tp2_full_r: 1.85,
             trailing_only_r: 1.60,
@@ -3392,6 +3401,7 @@ async fn regression_reconciled_exchange_close_feeds_learning_and_counterfactual_
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// Regression: Live Observatory Tailscale network gating (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, loopback)
 /// plus end-to-end PipelineCycleTrace & `/ui/api/snapshot` + `/ui/api/market/{pair}/chart` payloads.
@@ -3530,6 +3540,7 @@ async fn regression_observatory_tailscale_gate_and_live_pipeline_trace() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 // ============================================================================
 // Fase A–C System Hardening & Nano-Account Verification Tests (16 new tests)
@@ -3843,6 +3854,7 @@ async fn nano_minimum_capital_floor_pauses_below_3_85() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// 6. Midnight UTC rollover & flat-state mode recovery eliminate midnight & flat-mode deadlocks!
 #[tokio::test]
 async fn midnight_rollover_and_flat_mode_recovery_prevents_deadlock() {
@@ -3887,6 +3899,7 @@ async fn midnight_rollover_and_flat_mode_recovery_prevents_deadlock() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// 7. SelfHealingCoordinator::record_api_success prevents distant sporadic errors from tripping Kill Switch.
 #[test]
@@ -3935,6 +3948,7 @@ fn self_healing_record_api_success_resets_consecutive_errors() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// 8. Per-symbol Post-SL cooldown blocks whipsaw re-entry and survives EngineRuntime restart via SQLite!
 #[tokio::test]
 async fn post_sl_cooldown_blocks_whipsaw_and_persists_across_restart() {
@@ -3974,6 +3988,7 @@ async fn post_sl_cooldown_blocks_whipsaw_and_persists_across_restart() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// 9. Reconciliation uses exact `userTrades` fill & `FUNDING_FEE` income to distinguish Windfall TP Ceiling from Hard SL!
 #[tokio::test]
@@ -4069,6 +4084,7 @@ async fn reconciliation_exact_exchange_fill_distinguishes_windfall_tp_vs_hard_sl
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// 10. External withdrawal while flat adjusts drawdown anchors downward cleanly without fake drawdown.
 #[test]
 fn external_withdrawal_while_flat_avoids_false_drawdown() {
@@ -4151,6 +4167,7 @@ async fn sqlite_risk_state_cli_kill_switch_and_vacuum_backup() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// 12. Notification service builds native Discord vs Slack payloads, Telegram detection, and Daily Recap.
 #[test]
 fn notification_discord_vs_slack_payload_and_daily_recap() {
@@ -4194,6 +4211,7 @@ fn notification_discord_vs_slack_payload_and_daily_recap() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// 13. Smart Maker GTX routing expands to Trend/Squeeze in calm books & smart limit TP exit works cleanly.
 #[tokio::test]
@@ -4259,6 +4277,7 @@ async fn smart_maker_gtx_routing_and_smart_limit_tp_exit() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// 14. Private User Data Stream JSON parser & dynamic WS subscribe/unsubscribe control channel.
 #[tokio::test]
@@ -4347,6 +4366,7 @@ async fn binance_user_data_stream_payload_parser_and_dynamic_ws_control() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// 15. Shadow Virtual Portfolio tracks virtual position & closes cleanly into SQLite `trades` with ZERO exchange orders!
 #[tokio::test]
@@ -4448,6 +4468,7 @@ async fn shadow_virtual_portfolio_closes_position_into_trades_without_exchange_o
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// 16. Strategy Evolution registers all 4 champions, SQLite persists `research_runs`, & Observatory exposes new read-only telemetry.
 #[tokio::test]
 async fn strategy_evolution_four_champions_research_runs_and_new_observatory_telemetry() {
@@ -4507,6 +4528,7 @@ async fn strategy_evolution_four_champions_research_runs_and_new_observatory_tel
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// 17. Pure Market-Driven `universe = []`: zero hardcoded VIP bias, BTCUSDT kept as benchmark-only,
 ///     and Dynamic WS control keeps BTCUSDT protected while unsubscribing idle market pairs.
 #[tokio::test]
@@ -4560,6 +4582,7 @@ async fn pure_market_driven_empty_universe_no_vip_bias_and_btc_benchmark() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// 18. Tier-Aware Fair Market Discovery (Nano $5.39 -> Institutional $10,000):
 ///     - Nano prioritizes executable, well-behaved liquid market pairs over wild 32%-range meme coins
@@ -4728,6 +4751,7 @@ async fn tier_aware_market_scanner_nano_to_institutional_progression() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// 19. Nano Profit Accelerators (Zero Entry Tightening):
 ///     - SingleStage100 Runner Promotion at TP1 (+2.0R) with strong momentum locks >= +1.5R SL floor
@@ -5484,6 +5508,7 @@ async fn binance_rate_limit_shield_two_way_sync_retry_after_ticker_cache_and_inc
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 #[test]
 fn strategy_maturity_grade_a_b_confluence_consensus_sideways_unblock_and_8_strategies() {
     use capital_management::{compute_position_sizing_with_kelly, KellyVolContext};
@@ -6198,6 +6223,7 @@ async fn ws_disconnect_marks_all_data_stale_and_blocks_entry_until_live_recovery
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+
 /// Dynamic WS Pool Test 4: Control frame batching (<= 60 streams/frame, <= 4 msgs/sec),
 /// Binance error-reply tolerance (does not kill WS), reconnect backoff+jitter, and Observatory SSE headers.
 #[tokio::test]
@@ -6305,6 +6331,7 @@ async fn ws_control_batching_pacing_error_reply_and_observatory_sse_headers() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
 
 /// Quantitative Before/After Benchmark verifying exact REST weight/min, rate-limit errors/hr,
 /// and oldest candidate data age across 12 scan cycles (1 minute at 5s interval, 10 deep-scan pairs).
@@ -6445,8 +6472,320 @@ async fn ws_pool_before_after_rest_weight_and_freshness_measurement() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Maturity Wave 1 Test: Counterfactual strictly excludes pre-entry candles, computes real fee R-cost,
+/// uses conservative intrabar trailing stop ordering (never peeks at same-bar high before stop check),
+/// marks-to-market when trailing stop isn't hit, and persists `mfe_r` in SQLite across restarts.
+#[test]
+fn maturity_wave1_counterfactual_post_entry_slice_conservative_trailing_and_mfe_persistence() {
+    use counterfactual::{actual_fee_r_cost, evaluate_counterfactual, post_entry_candles};
+    use domain::{Candle, ExitMechanism, MarketRegime, Side, Symbol, Timeframe, TpPlan, TradeRecord};
 
+    let t0 = Utc::now() - chrono::Duration::minutes(30);
+    let opened_at = t0 + chrono::Duration::minutes(15);
+    let mk = |mins: i64, o: i64, h: i64, l: i64, c: i64| Candle {
+        symbol: Symbol::new("SOLUSDT"),
+        timeframe: Timeframe::M5,
+        open_time: t0 + chrono::Duration::minutes(mins),
+        close_time: t0 + chrono::Duration::minutes(mins + 5),
+        open: Decimal::new(o, 0),
+        high: Decimal::new(h, 0),
+        low: Decimal::new(l, 0),
+        close: Decimal::new(c, 0),
+        volume: Decimal::new(100, 0),
+        quote_volume: Decimal::new(10000, 0),
+        trades: 50,
+        is_closed: true,
+    };
+    // Pre-entry bar crashed to 50 (MUST be ignored!), post-entry bar dips to 95 (SL=90) while high=120
+    let candles = vec![
+        mk(0, 100, 102, 50, 99),
+        mk(15, 100, 120, 95, 112),
+        mk(20, 112, 118, 111, 115),
+    ];
+    let post = post_entry_candles(&candles, opened_at);
+    assert_eq!(post.len(), 2, "Pre-entry crashing candle MUST be excluded!");
 
+    let trade = TradeRecord {
+        trade_id: Uuid::new_v4(),
+        position_id: Uuid::new_v4(),
+        symbol: Symbol::new("SOLUSDT"),
+        strategy_id: "trend_continuation_v1".into(),
+        side: Side::Long,
+        regime: MarketRegime::Trending,
+        entry_price: Decimal::new(100, 0),
+        final_exit_price: Decimal::new(105, 0),
+        quantity: Decimal::new(1, 0),
+        leverage: Decimal::new(5, 0),
+        gross_pnl: Decimal::new(5, 0),
+        fees: Decimal::new(1, 0),
+        funding: Decimal::new(5, 1),
+        slippage_cost: Decimal::new(5, 1),
+        net_pnl: Decimal::new(3, 0),
+        net_pnl_pct: Decimal::new(3, 0),
+        r_multiple: Decimal::new(3, 1),
+        mfe_r: Decimal::new(20, 1),
+        mae_r: Decimal::new(-5, 1),
+        duration_secs: 600,
+        exit_reason: ExitMechanism::PartialExit,
+        tp_source: "predictive".into(),
+        partial_summary: "closed".into(),
+        attribution: serde_json::json!({}),
+        opened_at,
+        closed_at: opened_at + chrono::Duration::minutes(10),
+    };
+    let hard_sl = Decimal::new(90, 0); // risk_unit = 10 -> initial risk = 10 USDT
+    let fee_r = actual_fee_r_cost(&trade, hard_sl);
+    assert!((fee_r - 0.20).abs() < 1e-6, "Real cost (1+0.5+0.5)/10 = 0.20R, got {fee_r}");
 
+    let tp_plan = TpPlan {
+        tp1_price: Decimal::new(130, 0),
+        tp2_price: Decimal::new(140, 0),
+        tp3_price: Decimal::new(150, 0),
+        tp1_close_pct: Decimal::new(50, 0),
+        tp2_close_pct: Decimal::new(50, 0),
+        tp3_close_pct: Decimal::ZERO,
+        expected_rr: Decimal::new(3, 0),
+        tp1_first_passage_prob: 0.55,
+        tp2_first_passage_prob: 0.35,
+        tp3_first_passage_prob: 0.20,
+    };
+    let cf = evaluate_counterfactual(&trade, hard_sl, &tp_plan, &post, fee_r);
+    // Mark-to-market at close=115: (115-100)/10 - 0.20 = +1.30R (NOT -1.0R from pre-entry 50 wick!)
+    assert!(
+        (cf.tp1_full_r - 1.30).abs() < 1e-6,
+        "Expected +1.30R mtm (no pre-entry contamination), got {}",
+        cf.tp1_full_r
+    );
+    // Conservative trailing check: bar 1 stop=max(90,100-9)=91 (low 95 survives), best_fav becomes 120;
+    // bar 2 stop=max(90,120-9)=111 (low 111 triggers EXACTLY at 111 -> (111-100)/10 - 0.20 = 0.90R)
+    assert!(
+        (cf.trailing_only_r - 0.90).abs() < 1e-6,
+        "Expected conservative trailing stop +0.90R, got {}",
+        cf.trailing_only_r
+    );
 
+    // Verify SQLite persists & restores mfe_r across migration/re-open
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .insert_counterfactual(&persistence::StoredCounterfactual {
+            cf_id: cf.cf_id,
+            trade_id: cf.trade_id,
+            symbol: cf.symbol.clone(),
+            actual_net_r: cf.actual_net_r,
+            mfe_r: 2.0,
+            tp1_full_r: cf.tp1_full_r,
+            tp2_full_r: cf.tp2_full_r,
+            trailing_only_r: cf.trailing_only_r,
+            hold_tp3_r: cf.hold_tp3_r,
+            no_trade_r: 0.0,
+            best_alternative: cf.best_alternative,
+            regret_r: cf.regret_r,
+            created_at: Utc::now(),
+        })
+        .unwrap();
+    let loaded = store.list_recent_counterfactuals(5).unwrap();
+    assert_eq!(loaded.len(), 1);
+    assert!((loaded[0].mfe_r - 2.0).abs() < 1e-6);
+    store.wal_checkpoint_truncate().unwrap();
+}
 
+/// Maturity Wave 1 Test: Accountability `(MarketRegime, Side)` context calibration AND
+/// non-expired `PullbackWatchlist` setups both persist cleanly across daemon restarts.
+#[test]
+fn maturity_wave1_accountability_context_calibration_and_watchlist_survive_restart() {
+    use domain::{MarketRegime, Side, Symbol};
+    use entry_intelligence::{PendingPullbackSetup, PullbackWatchlist};
+    use strategy::SetupGrade;
+
+    let tmp = std::env::temp_dir().join(format!("qengine_mat_w1_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db_path = tmp.join("e.db");
+    let pq_path = tmp.join("pq");
+    let cfg = EngineConfig::default_paper();
+    let now = Utc::now();
+
+    // First daemon instance records overconfident Sideways Short context + live pullback setup
+    {
+        let store = SqliteStore::open(&db_path).unwrap();
+        let parquet = ParquetHistoricalStore::new(&pq_path, 7).unwrap();
+        let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(100, 0), &["BTCUSDT".into()]));
+        let rt = EngineRuntime::new(cfg.clone(), paper, store, parquet).unwrap();
+        {
+            let mut acc = rt.accountability.write().unwrap();
+            for _ in 0..14 {
+                acc.record_resolved_with_context(MarketRegime::Sideways, Side::Short, 0.85, false);
+            }
+        }
+        {
+            let mut wl = rt.pullback_watchlist.write().unwrap();
+            wl.restore(
+                vec![PendingPullbackSetup {
+                    setup_id: Uuid::new_v4(),
+                    symbol: Symbol::new("ETHUSDT"),
+                    side: Side::Long,
+                    strategy_id: "trend_continuation_v1".into(),
+                    regime: MarketRegime::Trending,
+                    trigger_price: Decimal::new(3000, 0),
+                    hard_sl: Decimal::new(2940, 0),
+                    confidence_0_100: 68.0,
+                    max_hold_secs: 3600,
+                    max_z_overextension: 2.2,
+                    created_at: now,
+                    expires_at: now + chrono::Duration::minutes(15),
+                    rationale: "persisted pullback test".into(),
+                    setup_grade: SetupGrade::GradeA,
+                    confluence_score_0_100: 78.0,
+                }],
+                now,
+            );
+        }
+        rt.persist_risk_state();
+        rt.store.wal_checkpoint_truncate().unwrap();
+    }
+
+    // Second daemon instance MUST restore context calibration + watchlist intact!
+    {
+        let store = SqliteStore::open(&db_path).unwrap();
+        let parquet = ParquetHistoricalStore::new(&pq_path, 7).unwrap();
+        let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(100, 0), &["BTCUSDT".into()]));
+        let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+        let mult = rt
+            .accountability
+            .read()
+            .unwrap()
+            .calibration_multiplier_for(MarketRegime::Sideways, Some(Side::Short));
+        assert!(
+            mult < 0.90,
+            "Restored Sideways+Short overconfidence must damp calibration multiplier (<0.90), got {mult}"
+        );
+        let wl = rt.pullback_watchlist.read().unwrap().list();
+        assert_eq!(wl.len(), 1);
+        assert_eq!(wl[0].symbol, Symbol::new("ETHUSDT"));
+        let mut check_wl = PullbackWatchlist::default();
+        check_wl.restore(wl, now + chrono::Duration::minutes(30));
+        assert!(check_wl.is_empty(), "Expired setups must be dropped on restore");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Maturity Wave 2 Test: `StrategyEvolutionManager` marks seed baselines, tracks cumulative DSR trials,
+/// detects rolled-back strategies as inactive, and `EngineRuntime::sync_evolution_from_db()` applies
+/// evolved Champion `StrategyParams` into the live strategy suite!
+#[test]
+fn maturity_wave2_evolution_seed_flags_shadow_promotion_and_live_param_injection() {
+    use domain::MarketRegime;
+    use strategy::{build_candidate_strategy_suite, StrategyParams};
+    use strategy_evolution::{StrategyEvolutionManager, StrategyStage};
+
+    let mut evo = StrategyEvolutionManager::with_initial_champions();
+    assert!(evo.list_records().iter().all(|r| r.is_seed_baseline));
+    assert_eq!(evo.total_evaluated_trials(), 1);
+
+    let generated = evo.generate_rule_based_candidates(MarketRegime::Trending);
+    assert_eq!(generated.len(), 3);
+    assert!(evo.total_evaluated_trials() >= 3);
+    let cand_suite = build_candidate_strategy_suite(
+        MarketRegime::Trending,
+        &generated[0].strategy_id,
+        generated[0].params.clone(),
+    );
+    assert_eq!(cand_suite.len(), 2);
+    assert_eq!(cand_suite[0].params().min_confidence, generated[0].params.min_confidence);
+
+    // Promote candidate to Shadow -> record 20 strong shadow outcomes -> Challenger beats rolled-back baseline
+    let st = evo.evaluate_oos_backtest(&generated[0].strategy_id, generated[0].version, 35, 0.30, 1.55, 6.0);
+    assert_eq!(st, Some(StrategyStage::ShadowTrading));
+    for _ in 0..20 {
+        let _ = evo.record_shadow_outcome(&generated[0].strategy_id, 0.45);
+    }
+    let promoted = evo
+        .evaluate_champion_vs_challenger(&generated[0].strategy_id, generated[0].version, 20, 0.45)
+        .unwrap();
+    assert!(promoted, "Strong shadow Challenger should beat baseline Champion");
+    assert!(evo.is_strategy_inactive("trend_continuation_v1"));
+
+    // Verify EngineRuntime injects evolved Champion params on `sync_evolution_from_db()`
+    let tmp = std::env::temp_dir().join(format!("qengine_mat_w2_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let mut recs = StrategyEvolutionManager::with_initial_champions().export_records();
+    recs[0].params = StrategyParams {
+        sl_atr_multiplier: 2.15,
+        min_confidence: 47.0,
+        max_z_overextension: 2.05,
+        min_momentum: 26.0,
+        max_hold_secs: 7200,
+    };
+    store
+        .set_system_state(
+            "strategy_evolution_records",
+            &serde_json::to_string(&recs).unwrap(),
+        )
+        .unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(100, 0), &["BTCUSDT".into()]));
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    rt.sync_evolution_from_db();
+    let live_strat = rt
+        .strategies
+        .read()
+        .unwrap()
+        .iter()
+        .find(|s| s.id() == "trend_continuation_v1")
+        .map(|s| s.params().clone())
+        .unwrap();
+    assert!((live_strat.sl_atr_multiplier - 2.15).abs() < 1e-6);
+    assert!((live_strat.min_confidence - 47.0).abs() < 1e-6);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Maturity Wave 2 Test: Purged walk-forward accepts custom candidate strategy suites, reports real
+/// aggregate OOS Profit Factor (no linear formula), and `allow_tradfi_perpetuals` defaults safely.
+#[test]
+fn maturity_wave2_walk_forward_custom_candidate_and_tradfi_config_toggle() {
+    use backtesting::BacktestConfig;
+    use domain::{MarketRegime, Symbol, Timeframe};
+    use simulation::{generate_synthetic_candles, ExecutionCostModel};
+    use strategy::{build_candidate_strategy_suite, StrategyParams};
+    use validation::run_walk_forward_validation_with_strategies;
+
+    let mut cfg = EngineConfig::default_paper();
+    assert!(cfg.exchange.allow_tradfi_perpetuals);
+    cfg.exchange.allow_tradfi_perpetuals = false;
+    assert!(!cfg.exchange.allow_tradfi_perpetuals);
+
+    let candles = generate_synthetic_candles("BTCUSDT", Timeframe::M5, 720, 90_000.0, 0.0006, 0.004);
+    let bt_cfg = BacktestConfig {
+        symbol: Symbol::new("BTCUSDT"),
+        initial_equity_usdt: Decimal::new(1_000, 0),
+        cost_model: ExecutionCostModel::default(),
+        warmup_bars: 30,
+    };
+    let suite = build_candidate_strategy_suite(
+        MarketRegime::Trending,
+        "cand_custom_test",
+        StrategyParams {
+            sl_atr_multiplier: 1.7,
+            min_confidence: 42.0,
+            max_z_overextension: 2.2,
+            min_momentum: 18.0,
+            max_hold_secs: 3 * 3600,
+        },
+    );
+    let wf = run_walk_forward_validation_with_strategies(
+        &candles,
+        &bt_cfg,
+        &cfg.risk,
+        4,
+        12,
+        None,
+        Some(&suite),
+    );
+    assert!(wf.folds.len() >= 2);
+    if let Some(pf) = wf.aggregate_oos_profit_factor {
+        assert!(pf.is_finite() && pf >= 0.0);
+    }
+}

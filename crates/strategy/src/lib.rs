@@ -1239,11 +1239,40 @@ pub fn evaluate_strategy_suite_with_consensus(
     strategies: &[Box<dyn QuantStrategy>],
     ctx: &StrategyContext<'_>,
 ) -> Option<StrategySignal> {
+    evaluate_strategy_suite_adaptive(strategies, ctx, |_| false, |_, _| 1.0)
+}
+
+/// Adaptive consensus evaluator honoring runtime learning suspensions & Empirical Bayes weights:
+/// - Skips any strategy where `is_suspended(id)` is `true` (e.g., auto-suspended due to decay or RolledBack).
+/// - Scales effective confluence ranking gently via bounded `weight_fn(id, regime)` (`[0.40, 1.35]`)
+///   so proven strategies win close tournaments while weak ones gracefully yield.
+pub fn evaluate_strategy_suite_adaptive<F, W>(
+    strategies: &[Box<dyn QuantStrategy>],
+    ctx: &StrategyContext<'_>,
+    is_suspended: F,
+    weight_fn: W,
+) -> Option<StrategySignal>
+where
+    F: Fn(&str) -> bool,
+    W: Fn(&str, MarketRegime) -> f64,
+{
     let mut longs: Vec<StrategySignal> = Vec::new();
     let mut shorts: Vec<StrategySignal> = Vec::new();
 
     for strat in strategies {
-        if let Some(sig) = strat.evaluate(ctx) {
+        let sid = strat.id();
+        if is_suspended(sid) {
+            continue;
+        }
+        if let Some(mut sig) = strat.evaluate(ctx) {
+            let w = weight_fn(sid, ctx.regime.regime).clamp(0.40, 1.35);
+            if (w - 1.0).abs() > 1e-4 {
+                // Smooth bounded adjustment in roughly [-7, +5] confluence points (never overrides traps!)
+                let adj = ((w - 1.0) * 12.0).clamp(-8.0, 5.0);
+                sig.confluence_score_0_100 = (sig.confluence_score_0_100 + adj).clamp(0.0, 100.0);
+                sig.confluence_factors
+                    .push(format!("Adaptive weight {w:.2}x ({adj:+.1})"));
+            }
             match sig.side {
                 Side::Long => longs.push(sig),
                 Side::Short => shorts.push(sig),
@@ -1321,14 +1350,111 @@ pub fn evaluate_strategy_suite_with_consensus(
 }
 
 pub fn default_strategy_suite() -> Vec<Box<dyn QuantStrategy>> {
+    build_strategy_suite_with_overrides(&[])
+}
+
+/// Builds the full 8-strategy suite applying any evolved/promoted Champion `StrategyParams` overrides
+/// keyed by `strategy_id` (so `StrategyEvolutionManager` actually drives live strategy behavior!).
+pub fn build_strategy_suite_with_overrides(
+    overrides: &[(String, StrategyParams)],
+) -> Vec<Box<dyn QuantStrategy>> {
+    let find_params = |id: &str| -> Option<StrategyParams> {
+        overrides
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, p)| p.clone())
+    };
+    let mut s1 = TrendContinuationStrategy::default_v1();
+    if let Some(p) = find_params(&s1.strategy_id) {
+        s1.params = p;
+    }
+    let mut s2 = VwapFvgPullbackStrategy::default_v1();
+    if let Some(p) = find_params(&s2.strategy_id) {
+        s2.params = p;
+    }
+    let mut s3 = MomentumPullbackStrategy::default_v1();
+    if let Some(p) = find_params(&s3.strategy_id) {
+        s3.params = p;
+    }
+    let mut s4 = VolatilitySqueezeExpansionStrategy::default_v1();
+    if let Some(p) = find_params(&s4.strategy_id) {
+        s4.params = p;
+    }
+    let mut s5 = BreakoutVolatilityStrategy::default_v1();
+    if let Some(p) = find_params(&s5.strategy_id) {
+        s5.params = p;
+    }
+    let mut s6 = MeanReversionRangeStrategy::default_v1();
+    if let Some(p) = find_params(&s6.strategy_id) {
+        s6.params = p;
+    }
+    let mut s7 = LiquiditySweepReclaimStrategy::default_v1();
+    if let Some(p) = find_params(&s7.strategy_id) {
+        s7.params = p;
+    }
+    let mut s8 = SqueezeReversalStrategy::default_v1();
+    if let Some(p) = find_params(&s8.strategy_id) {
+        s8.params = p;
+    }
     vec![
-        Box::new(TrendContinuationStrategy::default_v1()),
-        Box::new(VwapFvgPullbackStrategy::default_v1()),
-        Box::new(MomentumPullbackStrategy::default_v1()),
-        Box::new(VolatilitySqueezeExpansionStrategy::default_v1()),
-        Box::new(BreakoutVolatilityStrategy::default_v1()),
-        Box::new(MeanReversionRangeStrategy::default_v1()),
-        Box::new(LiquiditySweepReclaimStrategy::default_v1()),
-        Box::new(SqueezeReversalStrategy::default_v1()),
+        Box::new(s1),
+        Box::new(s2),
+        Box::new(s3),
+        Box::new(s4),
+        Box::new(s5),
+        Box::new(s6),
+        Box::new(s7),
+        Box::new(s8),
     ]
+}
+
+/// Builds a regime-matched single-candidate strategy suite with `params` so `research-worker`
+/// and purged walk-forward validation evaluate each evolved candidate's ACTUAL parameters!
+pub fn build_candidate_strategy_suite(
+    target_regime: MarketRegime,
+    strategy_id: &str,
+    params: StrategyParams,
+) -> Vec<Box<dyn QuantStrategy>> {
+    match target_regime {
+        MarketRegime::Trending => vec![
+            Box::new(TrendContinuationStrategy {
+                strategy_id: strategy_id.to_string(),
+                params: params.clone(),
+            }),
+            Box::new(MomentumPullbackStrategy {
+                strategy_id: format!("{strategy_id}_mpb"),
+                params,
+            }),
+        ],
+        MarketRegime::Sideways => vec![
+            Box::new(MeanReversionRangeStrategy {
+                strategy_id: strategy_id.to_string(),
+                params: params.clone(),
+            }),
+            Box::new(LiquiditySweepReclaimStrategy {
+                strategy_id: format!("{strategy_id}_lsw"),
+                params,
+            }),
+        ],
+        MarketRegime::Transition => vec![
+            Box::new(BreakoutVolatilityStrategy {
+                strategy_id: strategy_id.to_string(),
+                params: params.clone(),
+            }),
+            Box::new(VolatilitySqueezeExpansionStrategy {
+                strategy_id: format!("{strategy_id}_vse"),
+                params,
+            }),
+        ],
+        MarketRegime::Volatile => vec![
+            Box::new(SqueezeReversalStrategy {
+                strategy_id: strategy_id.to_string(),
+                params: params.clone(),
+            }),
+            Box::new(LiquiditySweepReclaimStrategy {
+                strategy_id: format!("{strategy_id}_lsw"),
+                params,
+            }),
+        ],
+    }
 }

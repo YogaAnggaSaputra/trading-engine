@@ -47,6 +47,10 @@ pub struct ExchangeSection {
     pub default_trigger_type: String,
     #[serde(default)]
     pub universe: Vec<String>,
+    /// Allow Binance `TRADIFI_PERPETUAL` contracts (tokenized equities/ETFs such as SOXLUSDT).
+    /// Defaults to `true` for backward compatibility; set `false` for pure 24/7 crypto futures.
+    #[serde(default = "default_true")]
+    pub allow_tradfi_perpetuals: bool,
 }
 
 impl ExchangeSection {
@@ -224,6 +228,7 @@ impl EngineConfig {
                     "BNBUSDT".into(),
                     "XRPUSDT".into(),
                 ],
+                allow_tradfi_perpetuals: true,
             },
             scanner: ScannerSection {
                 broad_limit: 500,

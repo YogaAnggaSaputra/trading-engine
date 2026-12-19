@@ -1,9 +1,10 @@
-use backtesting::{run_backtest, BacktestConfig};
-use domain::{Candle, RiskHardLimits};
+use backtesting::{run_backtest_with_spec, BacktestConfig};
+use domain::{Candle, ContractSpec, RiskHardLimits};
 use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use statistics::{block_bootstrap_mean, mean, std_dev, BootstrapSummary};
 use statrs::distribution::{ContinuousCDF, Normal};
+use strategy::QuantStrategy;
 use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -23,6 +24,10 @@ pub struct WalkForwardValidationReport {
     pub folds: Vec<WalkForwardFold>,
     pub total_oos_trades: usize,
     pub aggregate_oos_expectancy_r: f64,
+    /// Real realized aggregate OOS profit factor (`sum(winning_net_pnl) / sum(|losing_net_pnl|)`),
+    /// eliminating any linear approximation in `research-worker`.
+    #[serde(default)]
+    pub aggregate_oos_profit_factor: Option<f64>,
     pub observed_sharpe_per_trade: f64,
     /// Bailey & Lopez de Prado Probabilistic Sharpe Ratio P(SR > 0) adjusting for skewness & kurtosis.
     pub probabilistic_sharpe_pvalue: f64,
@@ -104,6 +109,28 @@ pub fn run_walk_forward_validation(
     num_folds: usize,
     variants_tested_for_overfit_penalty: usize,
 ) -> WalkForwardValidationReport {
+    run_walk_forward_validation_with_strategies(
+        candles,
+        cfg,
+        limits,
+        num_folds,
+        variants_tested_for_overfit_penalty,
+        None,
+        None,
+    )
+}
+
+/// Evaluates a specific candidate `custom_strategies` suite (with optional real `ContractSpec`)
+/// across purged/embargoed out-of-sample walk-forward folds and computes exact aggregate Profit Factor.
+pub fn run_walk_forward_validation_with_strategies(
+    candles: &[Candle],
+    cfg: &BacktestConfig,
+    limits: &RiskHardLimits,
+    num_folds: usize,
+    variants_tested_for_overfit_penalty: usize,
+    spec_override: Option<&ContractSpec>,
+    custom_strategies: Option<&[Box<dyn QuantStrategy>]>,
+) -> WalkForwardValidationReport {
     let k = num_folds.clamp(2, 8);
     // Embargo gap between train and test to remove serial correlation / label overlap leakage
     // (12-48 bars on 5m candles per walk-forward-validation skill)
@@ -113,6 +140,8 @@ pub fn run_walk_forward_validation(
 
     let mut folds = Vec::new();
     let mut all_oos_r: Vec<f64> = Vec::new();
+    let mut agg_gross_profit = 0.0_f64;
+    let mut agg_gross_loss = 0.0_f64;
     let mut any_too_good = false;
 
     if fold_size >= 40 {
@@ -124,12 +153,18 @@ pub fn run_walk_forward_validation(
                 break;
             }
             let test_slice = &candles[test_start..test_end];
-            let rep = run_backtest(test_slice, cfg, limits, None);
+            let rep = run_backtest_with_spec(test_slice, cfg, limits, spec_override, custom_strategies);
             if rep.too_good_red_flag {
                 any_too_good = true;
             }
             for t in &rep.trades {
                 all_oos_r.push(t.r_multiple.to_f64().unwrap_or(0.0));
+                let pnl = t.net_pnl.to_f64().unwrap_or(0.0);
+                if pnl > 0.0 {
+                    agg_gross_profit += pnl;
+                } else if pnl < 0.0 {
+                    agg_gross_loss += pnl.abs();
+                }
             }
             folds.push(WalkForwardFold {
                 fold_index: f + 1,
@@ -149,6 +184,11 @@ pub fn run_walk_forward_validation(
         all_oos_r.iter().sum::<f64>() / (total_oos_trades as f64)
     } else {
         0.0
+    };
+    let aggregate_oos_profit_factor = if agg_gross_loss > 1e-9 {
+        Some(agg_gross_profit / agg_gross_loss)
+    } else {
+        None
     };
 
     let psr_p = probabilistic_sharpe_ratio(&all_oos_r, 0.0);
@@ -184,6 +224,7 @@ pub fn run_walk_forward_validation(
         folds,
         total_oos_trades,
         aggregate_oos_expectancy_r: raw_exp,
+        aggregate_oos_profit_factor,
         observed_sharpe_per_trade: observed_sr,
         probabilistic_sharpe_pvalue: psr_p,
         deflated_sharpe_pvalue: dsr_p,

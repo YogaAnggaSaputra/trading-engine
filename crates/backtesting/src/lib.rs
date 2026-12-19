@@ -1,6 +1,6 @@
 use adaptive_learning::AdaptiveLearningEngine;
 use capital_management::KellyVolContext;
-use chrono::Duration;
+use chrono::{DateTime, Duration, TimeZone, Utc};
 use decision::{evaluate_entry_decision, TradeAction};
 use derivatives::{analyze_derivatives, estimate_funding_cost_usdt};
 use domain::{
@@ -114,6 +114,13 @@ fn crossed_8h_funding_boundary(prev: &Candle, curr: &Candle) -> bool {
     curr_bucket > prev_bucket
 }
 
+/// Computes the exact upcoming Binance Futures 8-hour UTC funding settlement (00:00, 08:00, or 16:00 UTC).
+fn next_8h_funding_time(ts: DateTime<Utc>) -> DateTime<Utc> {
+    let bucket_secs: i64 = 8 * 3600;
+    let next_secs = ((ts.timestamp() / bucket_secs) + 1) * bucket_secs;
+    Utc.timestamp_opt(next_secs, 0).single().unwrap_or(ts + Duration::hours(4))
+}
+
 /// Deterministic Event-Driven Backtesting Engine (zero lookahead, intrabar Hard SL & active trailing
 /// stop checks, exact 8h UTC funding settlement, HTF aggregation, fees, spread, slippage & partial fills).
 pub fn run_backtest(
@@ -122,13 +129,27 @@ pub fn run_backtest(
     limits: &RiskHardLimits,
     custom_strategies: Option<&[Box<dyn QuantStrategy>]>,
 ) -> BacktestReport {
+    run_backtest_with_spec(candles, cfg, limits, None, custom_strategies)
+}
+
+/// Same deterministic backtest engine accepting an optional real exchange `ContractSpec`
+/// (accurate tickSize, lotSize, minNotional) instead of `default_usdt_perp`.
+pub fn run_backtest_with_spec(
+    candles: &[Candle],
+    cfg: &BacktestConfig,
+    limits: &RiskHardLimits,
+    spec_override: Option<&ContractSpec>,
+    custom_strategies: Option<&[Box<dyn QuantStrategy>]>,
+) -> BacktestReport {
     let default_strats = default_strategy_suite();
     let strategies: &[Box<dyn QuantStrategy>] = custom_strategies.unwrap_or(&default_strats);
 
     let mut book = PortfolioBook::new(cfg.initial_equity_usdt);
     let mut risk = RiskGateway::new(limits.clone());
     let mut learning = AdaptiveLearningEngine::new();
-    let spec = ContractSpec::default_usdt_perp(cfg.symbol.as_str());
+    let spec = spec_override
+        .cloned()
+        .unwrap_or_else(|| ContractSpec::default_usdt_perp(cfg.symbol.as_str()));
 
     let mut active_pos: Option<Position> = None;
     let mut pullback_watchlist = PullbackWatchlist::default();
@@ -155,17 +176,19 @@ pub fn run_backtest(
         } else {
             0.0
         };
+        // Honest bar-only derivatives context: do NOT fabricate OI deltas (`price_chg * 1.2`)
+        // or constant basisbps when historical OI/basis series are absent in OHLCV replay!
         let deriv_metrics = DerivativesMetrics {
             symbol: cfg.symbol.clone(),
             mark_price: bar.close,
             index_price: bar.close,
             last_price: bar.close,
-            open_interest: Decimal::new(50_000, 0),
-            open_interest_delta_pct: price_chg * 1.2,
+            open_interest: Decimal::ZERO,
+            open_interest_delta_pct: 0.0,
             funding_rate: cfg.cost_model.funding_rate_per_8h,
-            next_funding_time: now + Duration::hours(4),
+            next_funding_time: next_8h_funding_time(now),
             long_short_ratio: 1.0,
-            basis_bps: 2.0,
+            basis_bps: 0.0,
             timestamp: now,
         };
         let derivs = analyze_derivatives(price_chg, &deriv_metrics, &[]);

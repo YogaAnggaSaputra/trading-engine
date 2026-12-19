@@ -178,7 +178,11 @@ async fn main() -> anyhow::Result<()> {
     for h in bg_handles {
         h.abort();
     }
-    info!("Engine shut down cleanly after saving SQLite WAL checkpoints");
+    rt.persist_risk_state();
+    if let Err(e) = rt.store.wal_checkpoint_truncate() {
+        tracing::warn!(error = %e, "SQLite WAL checkpoint on shutdown returned error");
+    }
+    info!("Engine shut down cleanly after saving risk state and SQLite WAL checkpoints");
     Ok(())
 }
 

@@ -8,7 +8,7 @@ use adaptive_learning::{AdaptiveLearningEngine, AdaptiveLearningSummary, Trading
 use backtesting::{run_backtest, BacktestConfig, BacktestReport};
 use capital_management::{resolve_capital_profile, AdaptiveCapitalProfile, CapitalTier, KellyVolContext};
 use chrono::{Datelike, DateTime, Utc};
-use counterfactual::evaluate_counterfactual;
+use counterfactual::{actual_fee_r_cost, evaluate_counterfactual, post_entry_candles};
 use decision::{evaluate_entry_decision_full, TradeAction};
 use derivatives::{analyze_derivatives_with_history, DerivativesAnalysis};
 use domain::{
@@ -63,8 +63,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use strategy::{
-    default_strategy_suite, evaluate_strategy_suite_with_consensus, is_range_or_reversal_strategy,
-    QuantStrategy, StrategyContext,
+    build_strategy_suite_with_overrides, evaluate_strategy_suite_adaptive,
+    is_range_or_reversal_strategy, QuantStrategy, StrategyContext,
 };
 use strategy_evolution::{StrategyCandidateRecord, StrategyEvolutionManager};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -142,7 +142,7 @@ pub struct EngineRuntime {
     pub resource_guardian: RwLock<ResourceGuardian>,
     pub self_healing: RwLock<SelfHealingCoordinator>,
     pub scanner: HierarchicalScanner,
-    pub strategies: Vec<Box<dyn QuantStrategy>>,
+    pub strategies: RwLock<Vec<Box<dyn QuantStrategy>>>,
     pub specs: RwLock<HashMap<Symbol, ContractSpec>>,
     pub last_reconciliation: RwLock<Option<ReconciliationReport>>,
     pub pullback_watchlist: RwLock<PullbackWatchlist>,
@@ -257,7 +257,7 @@ impl EngineRuntime {
             for cf in past_cfs.iter().rev() {
                 learning.record_counterfactual(
                     cf.actual_net_r,
-                    0.0,
+                    cf.mfe_r,
                     &cf.best_alternative,
                     cf.regret_r,
                 );
@@ -269,10 +269,31 @@ impl EngineRuntime {
                 evolution.restore_records(persisted);
             }
         }
+        let active_champ_overrides = evolution.active_champion_params();
+        let initial_strategies = build_strategy_suite_with_overrides(&active_champ_overrides);
+
         let mut accountability = PredictionAccountabilityEngine::new();
         if let Ok(Some(raw_acc)) = store.get_system_state("accountability_resolved") {
             if let Ok(items) = serde_json::from_str::<Vec<(f64, bool)>>(&raw_acc) {
                 accountability.restore_resolved(items);
+            }
+        }
+        if let Ok(Some(raw_acc_ctx)) = store.get_system_state("accountability_context_resolved") {
+            if let Ok(ctx_items) =
+                serde_json::from_str::<Vec<accountability::ContextResolvedBucket>>(&raw_acc_ctx)
+            {
+                accountability.restore_context_resolved(ctx_items);
+            }
+        }
+        if let Ok(Some(raw_total)) = store.get_system_state("accountability_total_logged") {
+            if let Ok(total_n) = raw_total.parse::<usize>() {
+                accountability.restore_total_logged(total_n);
+            }
+        }
+        let mut pullback_watchlist = PullbackWatchlist::default();
+        if let Ok(Some(raw_wl)) = store.get_system_state("pullback_watchlist") {
+            if let Ok(items) = serde_json::from_str::<Vec<entry_intelligence::PendingPullbackSetup>>(&raw_wl) {
+                pullback_watchlist.restore(items, now);
             }
         }
         let mut restored_cooldowns: HashMap<Symbol, (DateTime<Utc>, String)> = HashMap::new();
@@ -305,10 +326,10 @@ impl EngineRuntime {
             resource_guardian: RwLock::new(resource_guardian),
             self_healing: RwLock::new(SelfHealingCoordinator::new()),
             scanner,
-            strategies: default_strategy_suite(),
+            strategies: RwLock::new(initial_strategies),
             specs: RwLock::new(specs_map),
             last_reconciliation: RwLock::new(None),
-            pullback_watchlist: RwLock::new(PullbackWatchlist::default()),
+            pullback_watchlist: RwLock::new(pullback_watchlist),
             last_breadth: RwLock::new(MarketBreadthContext::default()),
             latest_funnel: RwLock::new(ScannerFunnelSummary::default()),
             latest_cycle: RwLock::new(None),
@@ -336,17 +357,45 @@ impl EngineRuntime {
         }))
     }
 
-    /// Persists portfolio drawdown anchors, trade counts, losing streak, accountability samples,
-    /// and per-symbol cooldowns into SQLite `system_state` so restarts NEVER wipe risk memory!
+    /// Persists portfolio drawdown anchors, trade counts, losing streak, accountability samples
+    /// (global + regime/side context), pullback watchlist, evolution records, and per-symbol cooldowns
+    /// into SQLite `system_state` so restarts NEVER wipe risk/learning memory!
     pub fn persist_risk_state(&self) {
         let risk_state = self.portfolio.read().unwrap().to_persisted_state();
         if let Ok(json) = serde_json::to_string(&risk_state) {
-            let _ = self.store.set_system_state("portfolio_risk_state", &json);
+            if let Err(e) = self.store.set_system_state("portfolio_risk_state", &json) {
+                error!(error = %e, "Failed persisting portfolio_risk_state to SQLite");
+            }
         }
-        let acc_samples = self.accountability.read().unwrap().export_resolved();
-        if !acc_samples.is_empty() {
-            if let Ok(json) = serde_json::to_string(&acc_samples) {
-                let _ = self.store.set_system_state("accountability_resolved", &json);
+        {
+            let acc = self.accountability.read().unwrap();
+            let acc_samples = acc.export_resolved();
+            if !acc_samples.is_empty() {
+                if let Ok(json) = serde_json::to_string(&acc_samples) {
+                    if let Err(e) = self.store.set_system_state("accountability_resolved", &json) {
+                        error!(error = %e, "Failed persisting accountability_resolved to SQLite");
+                    }
+                }
+            }
+            let acc_ctx = acc.export_context_resolved();
+            if !acc_ctx.is_empty() {
+                if let Ok(json) = serde_json::to_string(&acc_ctx) {
+                    if let Err(e) = self
+                        .store
+                        .set_system_state("accountability_context_resolved", &json)
+                    {
+                        error!(error = %e, "Failed persisting accountability_context_resolved to SQLite");
+                    }
+                }
+            }
+            let total_logged = acc.export_total_logged();
+            if total_logged > 0 {
+                if let Err(e) = self
+                    .store
+                    .set_system_state("accountability_total_logged", &total_logged.to_string())
+                {
+                    error!(error = %e, "Failed persisting accountability_total_logged to SQLite");
+                }
             }
         }
         let now = Utc::now();
@@ -359,26 +408,46 @@ impl EngineRuntime {
             .map(|(s, (exp, r))| (s.as_str().to_string(), *exp, r.clone()))
             .collect();
         if let Ok(json) = serde_json::to_string(&cd_list) {
-            let _ = self.store.set_system_state("symbol_cooldowns", &json);
+            if let Err(e) = self.store.set_system_state("symbol_cooldowns", &json) {
+                error!(error = %e, "Failed persisting symbol_cooldowns to SQLite");
+            }
+        }
+        let wl_list = self.pullback_watchlist.read().unwrap().list();
+        if let Ok(json) = serde_json::to_string(&wl_list) {
+            if let Err(e) = self.store.set_system_state("pullback_watchlist", &json) {
+                error!(error = %e, "Failed persisting pullback_watchlist to SQLite");
+            }
         }
         let evo_records = self.evolution.read().unwrap().export_records();
         if !evo_records.is_empty() {
             if let Ok(json) = serde_json::to_string(&evo_records) {
-                let _ = self.store.set_system_state("strategy_evolution_records", &json);
+                if let Err(e) = self
+                    .store
+                    .set_system_state("strategy_evolution_records", &json)
+                {
+                    error!(error = %e, "Failed persisting strategy_evolution_records to SQLite");
+                }
             }
         }
         let mode = self.risk.read().unwrap().mode();
-        let _ = self.store.save_operational_mode(mode);
+        if let Err(e) = self.store.save_operational_mode(mode) {
+            error!(error = %e, "Failed persisting operational_mode to SQLite");
+        }
     }
 
-    /// Synchronizes DSR-validated Challengers persisted by the scheduled `research-worker` into live memory.
+    /// Synchronizes DSR-validated Challengers persisted by the scheduled `research-worker` into
+    /// live memory AND rebuilds active strategy suite parameters from promoted Champions.
     pub fn sync_evolution_from_db(&self) {
         if let Ok(Some(raw_evo)) = self.store.get_system_state("strategy_evolution_records") {
             if let Ok(persisted) = serde_json::from_str::<Vec<StrategyCandidateRecord>>(&raw_evo) {
-                let mut evo = self.evolution.write().unwrap();
-                for rec in persisted {
-                    evo.upsert_record(rec);
-                }
+                let overrides = {
+                    let mut evo = self.evolution.write().unwrap();
+                    for rec in persisted {
+                        evo.upsert_record(rec);
+                    }
+                    evo.active_champion_params()
+                };
+                *self.strategies.write().unwrap() = build_strategy_suite_with_overrides(&overrides);
             }
         }
     }
@@ -395,7 +464,14 @@ impl EngineRuntime {
                             .as_str()
                             .unwrap_or("Local operator CLI kill switch")
                             .to_string();
-                        risk.trigger_emergency(reason);
+                        risk.trigger_emergency(reason.clone());
+                        drop(risk);
+                        self.notifications.emit(
+                            "SYSTEM_ALERT",
+                            Symbol::new("PORTFOLIO"),
+                            None,
+                            format!("KILL SWITCH ACTIVATED: {reason}. All new entries halted."),
+                        );
                     }
                     Some(false) if risk.is_kill_switch_active() => {
                         risk.operator_reset_to_recovery();
@@ -941,12 +1017,22 @@ impl EngineRuntime {
                     "Private User Data Stream connected",
                     "Real-time <100ms ORDER_TRADE_UPDATE & ACCOUNT_UPDATE active",
                 );
+                // Reconcile immediately after (re)connect so no fills/SL/TP during any disconnect gap are missed!
+                if let Err(e) = self.run_reconciliation().await {
+                    warn!(error = %e, "Post-reconnect reconciliation after User Data Stream connect failed");
+                }
             }
             BinanceUserDataEvent::ListenKeyExpired => {
                 warn!("Binance listenKey expired; re-establishing Private User Data Stream");
             }
             BinanceUserDataEvent::Disconnected { reason } => {
                 warn!(reason = %reason, "Binance Private User Data Stream disconnected");
+                self.notifications.emit(
+                    "SYSTEM_ALERT",
+                    Symbol::new("PORTFOLIO"),
+                    None,
+                    format!("ALERT: Private User Data Stream disconnected ({reason}). Reconnecting with jittered backoff."),
+                );
             }
         }
     }
@@ -2420,8 +2506,12 @@ impl EngineRuntime {
                                 regime_at_entry,
                                 serde_json::json!({ "exit_note": note, "shadow_virtual": is_shadow }),
                             );
-                            let _ = self.store.upsert_position(&pos);
-                            let _ = self.store.insert_trade(&record);
+                            if let Err(e) = self.store.upsert_position(&pos) {
+                                error!(symbol = %sym, error = %e, "Failed persisting partial-TP closed position to SQLite");
+                            }
+                            if let Err(e) = self.store.insert_trade(&record) {
+                                error!(symbol = %sym, error = %e, "Failed persisting partial-TP closed trade to SQLite");
+                            }
                             self.portfolio.write().unwrap().record_closed_trade(&record);
                             let tier = resolve_capital_profile(
                                 self.portfolio.read().unwrap().equity_usdt,
@@ -2448,6 +2538,21 @@ impl EngineRuntime {
                                         .check_auto_rollback(&record.strategy_id, exp_r);
                                 }
                             }
+                            if is_shadow {
+                                let r_f = record.r_multiple.to_f64().unwrap_or(0.0);
+                                let mut evo = self.evolution.write().unwrap();
+                                if let Some((ver, sh_cnt, sh_exp)) =
+                                    evo.record_shadow_outcome(&record.strategy_id, r_f)
+                                {
+                                    let base_id = record
+                                        .strategy_id
+                                        .strip_suffix("_pullback")
+                                        .unwrap_or(&record.strategy_id);
+                                    let _ = evo.evaluate_champion_vs_challenger(
+                                        base_id, ver, sh_cnt, sh_exp,
+                                    );
+                                }
+                            }
                             if let Some(candles) = self
                                 .market_data
                                 .read()
@@ -2456,21 +2561,41 @@ impl EngineRuntime {
                                 .and_then(|s| s.candles_by_tf.get(&Timeframe::M5))
                                 .map(|b| b.as_vec())
                             {
-                                let cf = evaluate_counterfactual(&record, hard_sl, &tp_plan, &candles, 0.05);
-                                let _ = self.store.insert_counterfactual(&StoredCounterfactual {
-                                    cf_id: cf.cf_id,
-                                    trade_id: cf.trade_id,
-                                    symbol: cf.symbol.clone(),
-                                    actual_net_r: cf.actual_net_r,
-                                    tp1_full_r: cf.tp1_full_r,
-                                    tp2_full_r: cf.tp2_full_r,
-                                    trailing_only_r: cf.trailing_only_r,
-                                    hold_tp3_r: cf.hold_tp3_r,
-                                    no_trade_r: cf.no_trade_r,
-                                    best_alternative: cf.best_alternative.clone(),
-                                    regret_r: cf.regret_r,
-                                    created_at: cf.created_at,
-                                });
+                                let post_candles = post_entry_candles(&candles, record.opened_at);
+                                let fee_r = actual_fee_r_cost(&record, hard_sl);
+                                let cf = evaluate_counterfactual(
+                                    &record,
+                                    hard_sl,
+                                    &tp_plan,
+                                    &post_candles,
+                                    fee_r,
+                                );
+                                let mfe_f = record.mfe_r.to_f64().unwrap_or(0.0);
+                                self.learning.write().unwrap().record_counterfactual(
+                                    cf.actual_net_r,
+                                    mfe_f,
+                                    &cf.best_alternative,
+                                    cf.regret_r,
+                                );
+                                if let Err(e) =
+                                    self.store.insert_counterfactual(&StoredCounterfactual {
+                                        cf_id: cf.cf_id,
+                                        trade_id: cf.trade_id,
+                                        symbol: cf.symbol.clone(),
+                                        actual_net_r: cf.actual_net_r,
+                                        mfe_r: mfe_f,
+                                        tp1_full_r: cf.tp1_full_r,
+                                        tp2_full_r: cf.tp2_full_r,
+                                        trailing_only_r: cf.trailing_only_r,
+                                        hold_tp3_r: cf.hold_tp3_r,
+                                        no_trade_r: cf.no_trade_r,
+                                        best_alternative: cf.best_alternative.clone(),
+                                        regret_r: cf.regret_r,
+                                        created_at: cf.created_at,
+                                    })
+                                {
+                                    error!(symbol = %sym, error = %e, "Failed persisting partial-TP counterfactual to SQLite");
+                                }
                             }
                             let close_body = NotificationService::format_close_report(&record, &note);
                             self.notifications
@@ -2589,8 +2714,12 @@ impl EngineRuntime {
                             regime_at_entry,
                             serde_json::json!({ "exit_note": note, "shadow_virtual": is_shadow }),
                         );
-                        let _ = self.store.upsert_position(&pos);
-                        let _ = self.store.insert_trade(&record);
+                        if let Err(e) = self.store.upsert_position(&pos) {
+                            error!(symbol = %sym, error = %e, "Failed persisting closed position to SQLite");
+                        }
+                        if let Err(e) = self.store.insert_trade(&record) {
+                            error!(symbol = %sym, error = %e, "Failed persisting closed trade to SQLite");
+                        }
                         self.portfolio.write().unwrap().record_closed_trade(&record);
                         let tier = resolve_capital_profile(
                             self.portfolio.read().unwrap().equity_usdt,
@@ -2617,6 +2746,21 @@ impl EngineRuntime {
                                     .check_auto_rollback(&record.strategy_id, exp_r);
                             }
                         }
+                        if is_shadow {
+                            let r_f = record.r_multiple.to_f64().unwrap_or(0.0);
+                            let mut evo = self.evolution.write().unwrap();
+                            if let Some((ver, sh_cnt, sh_exp)) =
+                                evo.record_shadow_outcome(&record.strategy_id, r_f)
+                            {
+                                let base_id = record
+                                    .strategy_id
+                                    .strip_suffix("_pullback")
+                                    .unwrap_or(&record.strategy_id);
+                                let _ = evo.evaluate_champion_vs_challenger(
+                                    base_id, ver, sh_cnt, sh_exp,
+                                );
+                            }
+                        }
                         let pred_prob = (analysis.prediction.directional_confidence_0_100 / 100.0).clamp(0.05, 0.95);
                         self.accountability
                             .write()
@@ -2628,8 +2772,8 @@ impl EngineRuntime {
                                 record.net_pnl > Decimal::ZERO,
                             );
 
-                        // Counterfactual Intelligence post-trade evaluation -> persisted to SQLite WAL
-                        // AND fed directly back into the Closed-Loop Counterfactual Auto-Tuner!
+                        // Counterfactual Intelligence post-trade evaluation -> strictly post-entry candles,
+                        // real fee/funding/slippage R-cost, persisted with MFE & fed into Closed-Loop Auto-Tuner!
                         if let Some(candles) = self
                             .market_data
                             .read()
@@ -2638,7 +2782,15 @@ impl EngineRuntime {
                             .and_then(|s| s.candles_by_tf.get(&Timeframe::M5))
                             .map(|b| b.as_vec())
                         {
-                            let cf = evaluate_counterfactual(&record, hard_sl, &tp_plan, &candles, 0.05);
+                            let post_candles = post_entry_candles(&candles, record.opened_at);
+                            let fee_r = actual_fee_r_cost(&record, hard_sl);
+                            let cf = evaluate_counterfactual(
+                                &record,
+                                hard_sl,
+                                &tp_plan,
+                                &post_candles,
+                                fee_r,
+                            );
                             let mfe_f = record.mfe_r.to_f64().unwrap_or(0.0);
                             self.learning.write().unwrap().record_counterfactual(
                                 cf.actual_net_r,
@@ -2646,23 +2798,31 @@ impl EngineRuntime {
                                 &cf.best_alternative,
                                 cf.regret_r,
                             );
-                            let _ = self.store.insert_counterfactual(&StoredCounterfactual {
-                                cf_id: cf.cf_id,
-                                trade_id: cf.trade_id,
-                                symbol: cf.symbol.clone(),
-                                actual_net_r: cf.actual_net_r,
-                                tp1_full_r: cf.tp1_full_r,
-                                tp2_full_r: cf.tp2_full_r,
-                                trailing_only_r: cf.trailing_only_r,
-                                hold_tp3_r: cf.hold_tp3_r,
-                                no_trade_r: cf.no_trade_r,
-                                best_alternative: cf.best_alternative.clone(),
-                                regret_r: cf.regret_r,
-                                created_at: cf.created_at,
-                            });
+                            if let Err(e) =
+                                self.store.insert_counterfactual(&StoredCounterfactual {
+                                    cf_id: cf.cf_id,
+                                    trade_id: cf.trade_id,
+                                    symbol: cf.symbol.clone(),
+                                    actual_net_r: cf.actual_net_r,
+                                    mfe_r: mfe_f,
+                                    tp1_full_r: cf.tp1_full_r,
+                                    tp2_full_r: cf.tp2_full_r,
+                                    trailing_only_r: cf.trailing_only_r,
+                                    hold_tp3_r: cf.hold_tp3_r,
+                                    no_trade_r: cf.no_trade_r,
+                                    best_alternative: cf.best_alternative.clone(),
+                                    regret_r: cf.regret_r,
+                                    created_at: cf.created_at,
+                                })
+                            {
+                                error!(symbol = %sym, error = %e, "Failed persisting counterfactual to SQLite");
+                            }
                             info!(
                                 symbol = %sym,
                                 actual_r = cf.actual_net_r,
+                                mfe_r = mfe_f,
+                                fee_r = fee_r,
+                                post_bars = post_candles.len(),
                                 best_alt = %cf.best_alternative,
                                 regret_r = cf.regret_r,
                                 "Counterfactual evaluation completed, persisted & fed into Closed-Loop Auto-Tuner"
@@ -3036,8 +3196,20 @@ impl EngineRuntime {
                 prediction: &analysis.prediction,
                 signal_half_life_secs: self.config.risk.signal_half_life_secs,
             };
-            let signal = triggered_pullback
-                .or_else(|| evaluate_strategy_suite_with_consensus(&self.strategies, &ctx));
+            let signal = triggered_pullback.or_else(|| {
+                let learning_guard = self.learning.read().unwrap();
+                let evo_guard = self.evolution.read().unwrap();
+                let strat_guard = self.strategies.read().unwrap();
+                evaluate_strategy_suite_adaptive(
+                    &strat_guard,
+                    &ctx,
+                    |sid| {
+                        learning_guard.is_strategy_suspended(sid)
+                            || evo_guard.is_strategy_inactive(sid)
+                    },
+                    |sid, reg| learning_guard.performance_weight(sid, reg),
+                )
+            });
             if let Some(ref sig) = signal {
                 trace.matched_strategy = Some(sig.strategy_id.clone());
                 trace.strategy_rationale = Some(sig.rationale.clone());
@@ -3284,7 +3456,14 @@ impl EngineRuntime {
                 let rej = approval.rejection_reason.unwrap_or_default();
                 trace.terminal_stage = "risk".into();
                 trace.risk_rejection_reason = Some(rej.clone());
-                let _ = self.store.insert_decision_log(&DecisionLogRecord {
+                if sig.confidence_0_100 >= 55.0 {
+                    let hyp_r = plan.expected_rr.to_f64().unwrap_or(1.5) * 0.35;
+                    self.learning
+                        .write()
+                        .unwrap()
+                        .record_missed_opportunity(sym.clone(), rej.clone(), hyp_r);
+                }
+                if let Err(e) = self.store.insert_decision_log(&DecisionLogRecord {
                     decision_id: Uuid::new_v4(),
                     symbol: sym.clone(),
                     action: "Wait".into(),
@@ -3292,7 +3471,9 @@ impl EngineRuntime {
                     explanation: rej,
                     evidence_json: serde_json::json!({ "mode": approval.mode }),
                     created_at: Utc::now(),
-                });
+                }) {
+                    error!(symbol = %sym, error = %e, "Failed persisting risk rejection decision log");
+                }
                 evaluations.push(trace);
                 continue;
             }
@@ -4706,7 +4887,7 @@ impl EngineRuntime {
                 }
             }
             BinanceWsMessage::Disconnected { reason } => {
-                self.ws_connected.store(false, Ordering::Relaxed);
+                let was_connected = self.ws_connected.swap(false, Ordering::Relaxed);
                 let marked_stale = {
                     let mut healing = self.self_healing.write().unwrap();
                     let mut risk = self.risk.write().unwrap();
@@ -4732,6 +4913,16 @@ impl EngineRuntime {
                     marked_stale,
                     "Binance WS disconnected -> marked all cached symbols stale; blocking new entries until reconnect"
                 );
+                if was_connected {
+                    self.notifications.emit(
+                        "SYSTEM_ALERT",
+                        Symbol::new("PORTFOLIO"),
+                        None,
+                        format!(
+                            "ALERT: Binance WS disconnected ({marked_stale} symbols marked stale). New entries blocked until reconnect. Reason: {reason}"
+                        ),
+                    );
+                }
                 self.push_live_event(
                     "stream",
                     "warn",
@@ -4821,7 +5012,8 @@ impl EngineRuntime {
                 let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(4096);
                 let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(256);
                 *self.ws_cmd_tx.write().unwrap() = Some(cmd_tx);
-                self.ws_connected.store(true, Ordering::Relaxed);
+                // Keep `ws_connected = false` honestly until the first live WS frame or Reconnected event arrives!
+                self.ws_connected.store(false, Ordering::Relaxed);
                 handles.push(BinanceFuturesAdapter::spawn_combined_stream_dynamic(
                     self.config.exchange.active_ws_url().to_string(),
                     streams,

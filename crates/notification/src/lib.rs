@@ -2,7 +2,7 @@ use chrono::Utc;
 use domain::{MarketRegime, Position, RiskHardLimits, TradeRecord};
 use persistence::{SqliteStore, StoredNotification};
 use rust_decimal::Decimal;
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 /// Structured automatic trading report formatter implementing exact PRD Doc 01 Sec 7 templates
@@ -230,14 +230,35 @@ Post-Trade Intelligence:\n\
             body: body.clone(),
             created_at: Utc::now(),
         };
-        let _ = self.store.insert_notification(&rec);
+        if let Err(e) = self.store.insert_notification(&rec) {
+            warn!(kind = kind, symbol = %rec.symbol, error = %e, "Failed persisting notification to SQLite outbox");
+        }
 
         if !self.webhook_url.trim().is_empty() {
             let client = self.client.clone();
             let url = self.webhook_url.clone();
             let payload = Self::build_webhook_payload(&url, &body);
+            let kind_owned = kind.to_string();
+            let sym_owned = rec.symbol.clone();
             tokio::spawn(async move {
-                let _ = client.post(&url).json(&payload).send().await;
+                for attempt in 0..2u8 {
+                    match client.post(&url).json(&payload).send().await {
+                        Ok(resp) if resp.status().is_success() => return,
+                        Ok(resp) => {
+                            let status = resp.status();
+                            warn!(kind = %kind_owned, symbol = %sym_owned, attempt, %status, "Webhook delivery returned non-success status");
+                            if !status.is_server_error() && status.as_u16() != 429 {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(kind = %kind_owned, symbol = %sym_owned, attempt, error = %e, "Webhook delivery failed");
+                        }
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    }
+                }
             });
         }
 
@@ -249,16 +270,32 @@ Post-Trade Intelligence:\n\
             );
             let chat_id = self.telegram_chat_id.trim().to_string();
             let safe_text: String = body.chars().take(4000).collect();
+            let kind_owned = kind.to_string();
+            let sym_owned = rec.symbol.clone();
             tokio::spawn(async move {
-                let _ = client
-                    .post(&url)
-                    .json(&serde_json::json!({
-                        "chat_id": chat_id,
-                        "text": safe_text,
-                        "disable_web_page_preview": true
-                    }))
-                    .send()
-                    .await;
+                let payload = serde_json::json!({
+                    "chat_id": chat_id,
+                    "text": safe_text,
+                    "disable_web_page_preview": true
+                });
+                for attempt in 0..2u8 {
+                    match client.post(&url).json(&payload).send().await {
+                        Ok(resp) if resp.status().is_success() => return,
+                        Ok(resp) => {
+                            let status = resp.status();
+                            warn!(kind = %kind_owned, symbol = %sym_owned, attempt, %status, "Telegram delivery returned non-success status");
+                            if !status.is_server_error() && status.as_u16() != 429 {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(kind = %kind_owned, symbol = %sym_owned, attempt, error = %e, "Telegram delivery failed");
+                        }
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                    }
+                }
             });
         }
     }

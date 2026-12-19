@@ -22,6 +22,29 @@ pub struct CounterfactualEvaluation {
     pub created_at: DateTime<Utc>,
 }
 
+/// Filters strictly to candles overlapping or following trade entry (`c.close_time >= opened_at`),
+/// guaranteeing pre-entry price action never contaminates counterfactual replay.
+pub fn post_entry_candles(candles: &[Candle], opened_at: DateTime<Utc>) -> Vec<Candle> {
+    candles
+        .iter()
+        .filter(|c| c.close_time >= opened_at)
+        .cloned()
+        .collect()
+}
+
+/// Computes actual realized fee+funding+slippage cost expressed in R-multiples relative to initial risk.
+pub fn actual_fee_r_cost(trade: &TradeRecord, hard_sl: Decimal) -> f64 {
+    let risk_unit = (trade.entry_price - hard_sl).abs();
+    let initial_risk_usdt = (risk_unit * trade.quantity).to_f64().unwrap_or(0.0);
+    if initial_risk_usdt <= 1e-8 {
+        return 0.05;
+    }
+    let total_cost = (trade.fees.abs() + trade.funding.abs() + trade.slippage_cost.abs())
+        .to_f64()
+        .unwrap_or(0.0);
+    (total_cost / initial_risk_usdt).clamp(0.0, 1.5)
+}
+
 /// Counterfactual Intelligence Engine (PRD Doc 04 Sec 7.2):
 /// Replays post-entry candles against 5 predefined non-hindsight alternative exit policies
 /// to calibrate partial exit / trailing thresholds objectively.
@@ -75,6 +98,9 @@ pub fn evaluate_counterfactual(
         ((end_px - entry_f) * dir / risk_unit) - fee_r_cost
     };
 
+    // Conservative intrabar trailing simulation:
+    // Check stop computed from PRIOR bars' extreme BEFORE updating `best_favorable` with this bar's high/low
+    // (eliminates optimistic intrabar look-ahead), and mark-to-market at end close if stop never hit.
     let sim_trailing = || -> f64 {
         let mut best_favorable = entry_f;
         let trail_dist = risk_unit * 0.9;
@@ -83,26 +109,31 @@ pub fn evaluate_counterfactual(
             let lo = c.low.to_f64().unwrap_or(entry_f);
             match trade.side {
                 Side::Long => {
-                    if hi > best_favorable {
-                        best_favorable = hi;
-                    }
                     let stop = sl_f.max(best_favorable - trail_dist);
                     if lo <= stop {
                         return ((stop - entry_f) / risk_unit) - fee_r_cost;
                     }
+                    if hi > best_favorable {
+                        best_favorable = hi;
+                    }
                 }
                 Side::Short => {
-                    if lo < best_favorable {
-                        best_favorable = lo;
-                    }
                     let stop = sl_f.min(best_favorable + trail_dist);
                     if hi >= stop {
                         return ((entry_f - stop) / risk_unit) - fee_r_cost;
                     }
+                    if lo < best_favorable {
+                        best_favorable = lo;
+                    }
                 }
             }
         }
-        actual_net_r
+        let end_px = subsequent_candles
+            .last()
+            .and_then(|c| c.close.to_f64())
+            .unwrap_or(entry_f);
+        let dir = if trade.side == Side::Long { 1.0 } else { -1.0 };
+        ((end_px - entry_f) * dir / risk_unit) - fee_r_cost
     };
 
     let tp1_full_r = sim_fixed_target(tp1_f);

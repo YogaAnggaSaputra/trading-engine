@@ -231,7 +231,9 @@ impl ExecutionEngine {
 
         let mut fill = match self.exchange.place_order(&entry_req, PriorityLevel::P1).await {
             Ok(f) => {
-                let _ = self.store.record_order_fill(&f);
+                if let Err(e) = self.store.record_order_fill(&f) {
+                    error!(symbol = %f.symbol, cid = %f.client_order_id, error = %e, "SQLite record_order_fill failed");
+                }
                 f
             }
             Err(e) => {
@@ -278,7 +280,9 @@ impl ExecutionEngine {
                         } else {
                             OrderStatus::PartiallyFilled
                         };
-                        let _ = self.store.record_order_fill(&fill);
+                        if let Err(e) = self.store.record_order_fill(&fill) {
+            error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                     }
                 }
             }
@@ -318,7 +322,9 @@ impl ExecutionEngine {
                     if self.store.reserve_order_idempotent(&rq_req).is_ok() {
                         self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
                         if let Ok(rq_fill) = self.exchange.place_order(&rq_req, PriorityLevel::P1).await {
-                            let _ = self.store.record_order_fill(&rq_fill);
+                            if let Err(e) = self.store.record_order_fill(&rq_fill) {
+            error!(symbol = %rq_fill.symbol, cid = %rq_fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                             fill = rq_fill;
                             actual_filled = spec.round_quantity(fill.filled_qty);
                             if actual_filled <= Decimal::ZERO && fill.status == OrderStatus::New {
@@ -354,7 +360,9 @@ impl ExecutionEngine {
                                         } else {
                                             OrderStatus::PartiallyFilled
                                         };
-                                        let _ = self.store.record_order_fill(&fill);
+                                        if let Err(e) = self.store.record_order_fill(&fill) {
+            error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                                     }
                                 }
                             }
@@ -386,7 +394,9 @@ impl ExecutionEngine {
                     self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
                     match self.exchange.place_order(&fb_req, PriorityLevel::P1).await {
                         Ok(fb_fill) => {
-                            let _ = self.store.record_order_fill(&fb_fill);
+                            if let Err(e) = self.store.record_order_fill(&fb_fill) {
+            error!(symbol = %fb_fill.symbol, cid = %fb_fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                             fill = fb_fill;
                             actual_filled = spec.round_quantity(fill.filled_qty);
                         }
@@ -524,7 +534,9 @@ impl ExecutionEngine {
             self.store.reserve_order_idempotent(&sl_req)?;
             match self.exchange.place_order(&sl_req, PriorityLevel::P0).await {
                 Ok(fill) => {
-                    let _ = self.store.record_order_fill(&fill);
+                    if let Err(e) = self.store.record_order_fill(&fill) {
+            error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                     info!(
                         symbol = %symbol,
                         sl = %adjusted_sl,
@@ -591,7 +603,9 @@ impl ExecutionEngine {
         self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
 
         let fill = self.exchange.place_order(&req, priority).await?;
-        let _ = self.store.record_order_fill(&fill);
+        if let Err(e) = self.store.record_order_fill(&fill) {
+            error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
         Ok(fill)
     }
 
@@ -642,7 +656,9 @@ impl ExecutionEngine {
         if self.store.reserve_order_idempotent(&req).is_ok() {
             self.metrics.orders_submitted.fetch_add(1, Ordering::Relaxed);
             if let Ok(mut fill) = self.exchange.place_order(&req, PriorityLevel::P1).await {
-                let _ = self.store.record_order_fill(&fill);
+                if let Err(e) = self.store.record_order_fill(&fill) {
+            error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                 if fill.filled_qty >= qty {
                     return Ok(fill);
                 }
@@ -666,7 +682,9 @@ impl ExecutionEngine {
                         if matched_qty >= qty {
                             fill.filled_qty = qty;
                             fill.status = OrderStatus::Filled;
-                            let _ = self.store.record_order_fill(&fill);
+                            if let Err(e) = self.store.record_order_fill(&fill) {
+            error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                             return Ok(fill);
                         }
                     }
@@ -745,7 +763,9 @@ impl ExecutionEngine {
         }
         pos.exchange_sl_order_id = Some(new_sl_id);
         pos.active_sl = new_sl_price;
-        let _ = self.store.upsert_position(pos);
+        if let Err(e) = self.store.upsert_position(pos) {
+            error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed");
+        }
         Ok(())
     }
 
@@ -794,7 +814,9 @@ impl ExecutionEngine {
 
         match self.exchange.place_order(&req, PriorityLevel::P1).await {
             Ok(fill) => {
-                let _ = self.store.record_order_fill(&fill);
+                if let Err(e) = self.store.record_order_fill(&fill) {
+            error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed");
+        }
                 if let Some(old_id) = old_wtp_id {
                     let _ = self
                         .exchange
@@ -802,7 +824,9 @@ impl ExecutionEngine {
                         .await;
                 }
                 pos.exchange_tp_ceiling_order_id = Some(fill.client_order_id.clone());
-                let _ = self.store.upsert_position(pos);
+                if let Err(e) = self.store.upsert_position(pos) {
+            error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed");
+        }
                 info!(
                     symbol = %pos.symbol,
                     ceiling = %ceiling_px,

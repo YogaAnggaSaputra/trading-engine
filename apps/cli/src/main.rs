@@ -73,6 +73,18 @@ enum Commands {
         #[arg(short, long)]
         out: PathBuf,
     },
+    /// Backfill real historical Binance Futures klines into daily Zstd Parquet files (eliminates synthetic_fallback)
+    BackfillKlines {
+        /// Comma-separated symbols, e.g. `BTCUSDT,ETHUSDT,SOLUSDT`
+        #[arg(short, long, default_value = "BTCUSDT")]
+        symbols: String,
+        /// Number of historical days to fetch (1..=90)
+        #[arg(short, long, default_value_t = 30)]
+        days: u32,
+        /// Candle timeframe (`5m` or `1h`)
+        #[arg(short, long, default_value = "5m")]
+        timeframe: String,
+    },
 }
 
 #[tokio::main]
@@ -303,13 +315,82 @@ async fn main() -> anyhow::Result<()> {
                 "reason": "emergency_close_all_cli",
                 "updated_at": chrono::Utc::now().to_rfc3339(),
             });
-            let _ = store.set_system_state("kill_switch_override", &payload.to_string());
+            if let Err(e) = store.set_system_state("kill_switch_override", &payload.to_string()) {
+                eprintln!("WARN: failed persisting kill_switch_override after emergency close: {e}");
+            }
             println!("Emergency close complete; Kill Switch engaged to prevent immediate re-entry.");
         }
         Commands::BackupDb { out } => {
             let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
             store.backup_to_file(&out)?;
-            println!("Backed up SQLite WAL database cleanly to {}", out.display());
+            let check_store = SqliteStore::open(&out)?;
+            check_store.health_check()?;
+            println!("Backed up & verified SQLite WAL database cleanly to {}", out.display());
+        }
+        Commands::BackfillKlines {
+            symbols,
+            days,
+            timeframe,
+        } => {
+            let tf = match timeframe.to_lowercase().as_str() {
+                "1h" | "h1" => Timeframe::H1,
+                "5m" | "m5" => Timeframe::M5,
+                other => anyhow::bail!("Unsupported timeframe '{other}'; use '5m' or '1h'"),
+            };
+            let days_clamped = days.clamp(1, 90);
+            let target_bars = match tf {
+                Timeframe::M5 => (days_clamped as usize) * 288,
+                Timeframe::H1 => (days_clamped as usize) * 24,
+                _ => (days_clamped as usize) * 288,
+            };
+            let parquet =
+                ParquetHistoricalStore::new(&cfg.storage.parquet_dir, cfg.storage.retention_days)?;
+            let adapter = BinanceFuturesAdapter::new(&cfg.exchange, None, None)?;
+            let cutoff_ms = chrono::Utc::now().timestamp_millis() - (days_clamped as i64) * 86_400_000;
+
+            for raw_sym in symbols.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                let sym = Symbol::new(raw_sym.to_uppercase());
+                let mut end_ms: Option<i64> = None;
+                let mut collected: Vec<domain::Candle> = Vec::with_capacity(target_bars);
+                let mut pages = 0usize;
+                while collected.len() < target_bars && pages < 40 {
+                    let batch = adapter
+                        .fetch_candles_before(&sym, tf, end_ms, 1000)
+                        .await
+                        .with_context(|| format!("fetching {sym} {timeframe} page {pages}"))?;
+                    if batch.is_empty() {
+                        break;
+                    }
+                    let oldest_open_ms = batch[0].open_time.timestamp_millis();
+                    let closed_only: Vec<_> = batch.into_iter().filter(|c| c.is_closed).collect();
+                    collected.extend(closed_only);
+                    if oldest_open_ms <= cutoff_ms {
+                        break;
+                    }
+                    end_ms = Some(oldest_open_ms.saturating_sub(1));
+                    pages += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+                collected.sort_by_key(|c| c.open_time);
+                collected.dedup_by_key(|c| c.open_time);
+
+                let mut by_day: std::collections::BTreeMap<String, Vec<domain::Candle>> =
+                    std::collections::BTreeMap::new();
+                for c in collected {
+                    let tag = c.close_time.format("%Y%m%d").to_string();
+                    by_day.entry(tag).or_default().push(c);
+                }
+                let mut total_written = 0usize;
+                let day_count = by_day.len();
+                for (tag, day_candles) in by_day {
+                    total_written += day_candles.len();
+                    parquet.write_candles(&sym, tf, &tag, &day_candles)?;
+                }
+                println!(
+                    "BACKFILLED {sym} {timeframe}: {total_written} closed candles across {day_count} UTC day partitions into {}",
+                    cfg.storage.parquet_dir
+                );
+            }
         }
     }
     Ok(())

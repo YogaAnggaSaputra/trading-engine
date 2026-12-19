@@ -17,6 +17,7 @@ persistence.workspace = true
 rayon.workspace = true
 serde_json.workspace = true
 simulation.workspace = true
+strategy.workspace = true
 strategy-evolution.workspace = true
 uuid.workspace = true
 validation.workspace = true

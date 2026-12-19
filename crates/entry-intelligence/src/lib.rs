@@ -92,6 +92,19 @@ impl PullbackWatchlist {
         self.pending.values().cloned().collect()
     }
 
+    /// Restores persisted non-expired pullback setups after daemon restart (bounded by `max_entries`).
+    pub fn restore(&mut self, items: Vec<PendingPullbackSetup>, now: DateTime<Utc>) {
+        self.pending.clear();
+        let mut valid: Vec<PendingPullbackSetup> = items
+            .into_iter()
+            .filter(|s| now <= s.expires_at)
+            .collect();
+        valid.sort_by_key(|s| std::cmp::Reverse(s.created_at));
+        for s in valid.into_iter().take(self.max_entries) {
+            self.pending.insert(s.symbol.clone(), s);
+        }
+    }
+
     pub fn prune_expired(&mut self, now: DateTime<Utc>) {
         self.pending.retain(|_, s| now <= s.expires_at);
     }

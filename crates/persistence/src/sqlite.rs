@@ -71,6 +71,8 @@ pub struct StoredCounterfactual {
     pub trade_id: Uuid,
     pub symbol: Symbol,
     pub actual_net_r: f64,
+    #[serde(default)]
+    pub mfe_r: f64,
     pub tp1_full_r: f64,
     pub tp2_full_r: f64,
     pub trailing_only_r: f64,
@@ -148,6 +150,7 @@ impl SqliteStore {
             .map_err(|e| DomainError::Persistence(format!("open sqlite: {e}")))?;
         conn.execute_batch(INITIAL_SCHEMA_SQL)
             .map_err(|e| DomainError::Persistence(format!("migrate sqlite: {e}")))?;
+        ensure_schema_migrations(&conn)?;
         Ok(Self {
             path: path_buf,
             conn: Arc::new(Mutex::new(conn)),
@@ -159,10 +162,22 @@ impl SqliteStore {
             .map_err(|e| DomainError::Persistence(format!("open in-memory sqlite: {e}")))?;
         conn.execute_batch(INITIAL_SCHEMA_SQL)
             .map_err(|e| DomainError::Persistence(format!("migrate sqlite: {e}")))?;
+        ensure_schema_migrations(&conn)?;
         Ok(Self {
             path: PathBuf::from(":memory:"),
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Flushes SQLite WAL frames into the main database file and truncates WAL on clean shutdown.
+    pub fn wal_checkpoint_truncate(&self) -> Result<(), DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .map_err(|e| DomainError::Persistence(format!("wal_checkpoint: {e}")))?;
+        Ok(())
     }
 
     pub fn db_path(&self) -> &Path {
@@ -893,14 +908,15 @@ impl SqliteStore {
             .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
         conn.execute(
             "INSERT INTO counterfactuals (
-                cf_id, trade_id, symbol, actual_net_r, tp1_full_r, tp2_full_r,
+                cf_id, trade_id, symbol, actual_net_r, mfe_r, tp1_full_r, tp2_full_r,
                 trailing_only_r, hold_tp3_r, no_trade_r, best_alternative, regret_r, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 cf.cf_id.to_string(),
                 cf.trade_id.to_string(),
                 cf.symbol.as_str(),
                 cf.actual_net_r,
+                cf.mfe_r,
                 cf.tp1_full_r,
                 cf.tp2_full_r,
                 cf.trailing_only_r,
@@ -925,7 +941,7 @@ impl SqliteStore {
             .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
         let mut stmt = conn
             .prepare(
-                "SELECT cf_id, trade_id, symbol, actual_net_r, tp1_full_r, tp2_full_r,
+                "SELECT cf_id, trade_id, symbol, actual_net_r, mfe_r, tp1_full_r, tp2_full_r,
                         trailing_only_r, hold_tp3_r, no_trade_r, best_alternative, regret_r, created_at
                  FROM counterfactuals ORDER BY created_at DESC LIMIT ?1",
             )
@@ -935,19 +951,20 @@ impl SqliteStore {
                 let cf_id: String = r.get(0)?;
                 let trade_id: String = r.get(1)?;
                 let symbol: String = r.get(2)?;
-                let created: String = r.get(11)?;
+                let created: String = r.get(12)?;
                 Ok(StoredCounterfactual {
                     cf_id: Uuid::parse_str(&cf_id).unwrap_or_else(|_| Uuid::new_v4()),
                     trade_id: Uuid::parse_str(&trade_id).unwrap_or_else(|_| Uuid::new_v4()),
                     symbol: Symbol::new(symbol),
                     actual_net_r: r.get(3)?,
-                    tp1_full_r: r.get(4)?,
-                    tp2_full_r: r.get(5)?,
-                    trailing_only_r: r.get(6)?,
-                    hold_tp3_r: r.get(7)?,
-                    no_trade_r: r.get(8)?,
-                    best_alternative: r.get(9)?,
-                    regret_r: r.get(10)?,
+                    mfe_r: r.get(4)?,
+                    tp1_full_r: r.get(5)?,
+                    tp2_full_r: r.get(6)?,
+                    trailing_only_r: r.get(7)?,
+                    hold_tp3_r: r.get(8)?,
+                    no_trade_r: r.get(9)?,
+                    best_alternative: r.get(10)?,
+                    regret_r: r.get(11)?,
                     created_at: DateTime::parse_from_rfc3339(&created)
                         .map(|d| d.with_timezone(&Utc))
                         .unwrap_or_else(|_| Utc::now()),
@@ -1232,6 +1249,26 @@ impl SqliteStore {
             .map_err(|e| DomainError::Persistence(format!("backup VACUUM INTO failed: {e}")))?;
         Ok(())
     }
+}
+
+fn ensure_schema_migrations(conn: &Connection) -> Result<(), DomainError> {
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(counterfactuals)")
+        .map_err(|e| DomainError::Persistence(format!("pragma table_info: {e}")))?;
+    let mut names = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| DomainError::Persistence(format!("pragma query: {e}")))?;
+    let has_mfe_r = names.any(|r| r.map(|name| name == "mfe_r").unwrap_or(false));
+    drop(names);
+    drop(stmt);
+    if !has_mfe_r {
+        conn.execute(
+            "ALTER TABLE counterfactuals ADD COLUMN mfe_r REAL NOT NULL DEFAULT 0.0",
+            [],
+        )
+        .map_err(|e| DomainError::Persistence(format!("alter counterfactuals add mfe_r: {e}")))?;
+    }
+    Ok(())
 }
 
 fn map_decision_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DecisionLogRecord> {

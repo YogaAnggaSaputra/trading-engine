@@ -30,6 +30,9 @@ pub struct StrategyCandidateRecord {
     pub shadow_trades: usize,
     pub shadow_expectancy_r: f64,
     pub live_expectancy_r: f64,
+    /// True for initial built-in seed champions (prior to live/real-Parquet OOS re-verification).
+    #[serde(default)]
+    pub is_seed_baseline: bool,
     pub rejection_reason: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
@@ -60,6 +63,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 30,
                     shadow_expectancy_r: 0.24,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -82,6 +86,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 25,
                     shadow_expectancy_r: 0.19,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -104,6 +109,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 20,
                     shadow_expectancy_r: 0.20,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -126,6 +132,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 20,
                     shadow_expectancy_r: 0.17,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -152,6 +159,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 24,
                     shadow_expectancy_r: 0.27,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -174,6 +182,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 26,
                     shadow_expectancy_r: 0.25,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -196,6 +205,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 32,
                     shadow_expectancy_r: 0.23,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -222,6 +232,7 @@ impl StrategyEvolutionManager {
                     shadow_trades: 22,
                     shadow_expectancy_r: 0.26,
                     live_expectancy_r: 0.0,
+                    is_seed_baseline: true,
                     rejection_reason: None,
                     updated_at: now,
                 },
@@ -336,6 +347,7 @@ impl StrategyEvolutionManager {
                 shadow_trades: 0,
                 shadow_expectancy_r: 0.0,
                 live_expectancy_r: 0.0,
+                is_seed_baseline: false,
                 rejection_reason: None,
                 updated_at: now,
             };
@@ -410,7 +422,13 @@ impl StrategyEvolutionManager {
             .filter(|r| {
                 r.stage == StrategyStage::Champion && r.allowed_regimes.contains(&target_regime)
             })
-            .map(|r| r.shadow_expectancy_r.max(r.live_expectancy_r))
+            .map(|r| {
+                if r.is_seed_baseline && r.live_expectancy_r.abs() > 1e-6 {
+                    r.live_expectancy_r
+                } else {
+                    r.shadow_expectancy_r.max(r.live_expectancy_r)
+                }
+            })
             .fold(f64::NEG_INFINITY, f64::max);
 
         let beat_champion = shadow_expectancy_r > 0.08
@@ -484,5 +502,63 @@ impl StrategyEvolutionManager {
 
     pub fn list_records(&self) -> &[StrategyCandidateRecord] {
         &self.records
+    }
+
+    /// Returns `(strategy_id, StrategyParams)` for all active `Champion` records so the live
+    /// runtime genuinely applies evolved Champion parameters instead of remaining frozen at defaults.
+    pub fn active_champion_params(&self) -> Vec<(String, StrategyParams)> {
+        self.records
+            .iter()
+            .filter(|r| r.stage == StrategyStage::Champion)
+            .map(|r| (r.strategy_id.clone(), r.params.clone()))
+            .collect()
+    }
+
+    /// Returns `true` if `strategy_id` has been explicitly `RolledBack` or `Suspended` with no
+    /// active `Champion` version for that exact ID.
+    pub fn is_strategy_inactive(&self, strategy_id: &str) -> bool {
+        let base = strategy_id.strip_suffix("_pullback").unwrap_or(strategy_id);
+        let matching: Vec<_> = self
+            .records
+            .iter()
+            .filter(|r| r.strategy_id == base)
+            .collect();
+        if matching.is_empty() {
+            return false;
+        }
+        let has_active = matching.iter().any(|r| {
+            matches!(
+                r.stage,
+                StrategyStage::Champion | StrategyStage::Challenger | StrategyStage::ShadowTrading
+            )
+        });
+        !has_active
+            && matching
+                .iter()
+                .any(|r| matches!(r.stage, StrategyStage::RolledBack | StrategyStage::Suspended))
+    }
+
+    /// Updates rolling shadow trade counts/expectancy on `ShadowTrading` / `Challenger` records.
+    pub fn record_shadow_outcome(&mut self, strategy_id: &str, net_r: f64) -> Option<(u32, usize, f64)> {
+        let base = strategy_id.strip_suffix("_pullback").unwrap_or(strategy_id);
+        let rec = self.records.iter_mut().find(|r| {
+            r.strategy_id == base
+                && matches!(r.stage, StrategyStage::ShadowTrading | StrategyStage::Challenger)
+        })?;
+        let n = rec.shadow_trades as f64;
+        let new_exp = (rec.shadow_expectancy_r * n + net_r) / (n + 1.0);
+        rec.shadow_trades += 1;
+        rec.shadow_expectancy_r = new_exp;
+        rec.updated_at = Utc::now();
+        Some((rec.version, rec.shadow_trades, new_exp))
+    }
+
+    /// Returns total evaluated non-seed candidate count for honest cumulative DSR multiple-testing penalty.
+    pub fn total_evaluated_trials(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|r| !r.is_seed_baseline)
+            .count()
+            .max(1)
     }
 }
