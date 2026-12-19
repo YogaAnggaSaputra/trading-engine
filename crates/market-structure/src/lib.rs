@@ -83,6 +83,21 @@ pub struct StructureAnalysis {
     /// Objective confirmed-pivot bearish hidden RSI divergence (Price LH + RSI HH).
     #[serde(default)]
     pub bearish_hidden_divergence: bool,
+    /// Closed-candle bullish breakout within last 1..=3 bars followed by a retest holding above broken swing high.
+    #[serde(default)]
+    pub recent_breakout_retest_long: bool,
+    /// Closed-candle bearish breakdown within last 1..=3 bars followed by a retest holding below broken swing low.
+    #[serde(default)]
+    pub recent_breakout_retest_short: bool,
+    /// Direction of the latest closed 5m candle (`close > open`).
+    #[serde(default)]
+    pub last_candle_bullish: bool,
+    /// Body-to-range ratio `[0, 1]` of the latest closed 5m candle (conviction vs indecision wick).
+    #[serde(default)]
+    pub last_candle_body_ratio: f64,
+    /// Count of trailing counter-trend/pullback bars (0..=5) immediately preceding the latest closed bar.
+    #[serde(default)]
+    pub pullback_bars_against_trend: u8,
 }
 
 fn default_rsi() -> f64 {
@@ -291,6 +306,11 @@ pub fn analyze_market_structure(ltf: &[Candle], htf: &[Candle]) -> StructureAnal
             bearish_regular_divergence: false,
             bullish_hidden_divergence: false,
             bearish_hidden_divergence: false,
+            recent_breakout_retest_long: false,
+            recent_breakout_retest_short: false,
+            last_candle_bullish: false,
+            last_candle_body_ratio: 0.0,
+            pullback_bars_against_trend: 0,
         };
     }
 
@@ -387,12 +407,65 @@ pub fn analyze_market_structure(ltf: &[Candle], htf: &[Candle]) -> StructureAnal
     // Exhaustion: large wick rejection or shrinking body after extended run
     let body = (last.close - last.open).abs().to_f64().unwrap_or(0.0);
     let total_range = (last.high - last.low).to_f64().unwrap_or(1e-9).max(1e-9);
-    let wick_ratio = (1.0 - (body / total_range)).clamp(0.0, 1.0);
+    let last_candle_bullish = last.close > last.open;
+    let last_candle_body_ratio = (body / total_range).clamp(0.0, 1.0);
+    let wick_ratio = (1.0 - last_candle_body_ratio).clamp(0.0, 1.0);
     let momentum_exhaustion = if wick_ratio > 0.65 && last_vol > avg_vol * 1.3 {
         (wick_ratio * 100.0).clamp(0.0, 100.0)
     } else {
         (wick_ratio * 45.0).clamp(0.0, 100.0)
     };
+
+    // Recent 1..=3 bar breakout + retest holding broken resistance/support (closed-bar discipline)
+    let mut recent_breakout_retest_long = false;
+    let mut recent_breakout_retest_short = false;
+    let retest_tol = atr_dec * Decimal::new(40, 2);
+    let inv_tol = atr_dec * Decimal::new(15, 2);
+    if closed_ltf.len() >= 15 {
+        let last_i = closed_ltf.len() - 1;
+        for bars_ago in 1..=3 {
+            let brk_i = last_i - bars_ago;
+            if brk_i < 12 {
+                continue;
+            }
+            let prior = &closed_ltf[brk_i - 12..brk_i];
+            let prior_hi = prior
+                .iter()
+                .map(|c| c.high)
+                .max()
+                .unwrap_or(closed_ltf[brk_i].high);
+            let prior_lo = prior
+                .iter()
+                .map(|c| c.low)
+                .min()
+                .unwrap_or(closed_ltf[brk_i].low);
+
+            if !recent_breakout_retest_long
+                && closed_ltf[brk_i].close > prior_hi
+                && !bull_trap_detected
+            {
+                let held = closed_ltf[brk_i + 1..=last_i]
+                    .iter()
+                    .all(|c| c.close >= prior_hi - inv_tol);
+                let tapped = last.low <= prior_hi + retest_tol && last.close > prior_hi;
+                if held && tapped {
+                    recent_breakout_retest_long = true;
+                }
+            }
+            if !recent_breakout_retest_short
+                && closed_ltf[brk_i].close < prior_lo
+                && !bear_trap_detected
+            {
+                let held = closed_ltf[brk_i + 1..=last_i]
+                    .iter()
+                    .all(|c| c.close <= prior_lo + inv_tol);
+                let tapped = last.high >= prior_lo - retest_tol && last.close < prior_lo;
+                if held && tapped {
+                    recent_breakout_retest_short = true;
+                }
+            }
+        }
+    }
 
     let bias = if bos_bullish || (prev_bias == StructureBias::Bullish && !choch_bearish) {
         StructureBias::Bullish
@@ -401,6 +474,29 @@ pub fn analyze_market_structure(ltf: &[Candle], htf: &[Candle]) -> StructureAnal
     } else {
         StructureBias::Neutral
     };
+
+    // Trailing pullback bars against primary bias immediately preceding latest closed bar (0..=5)
+    let mut pullback_bars_against_trend: u8 = 0;
+    if closed_ltf.len() >= 3 && bias != StructureBias::Neutral {
+        let mut idx = closed_ltf.len() - 2;
+        for _ in 0..5 {
+            let c = &closed_ltf[idx];
+            let is_pullback_bar = match bias {
+                StructureBias::Bullish => c.close <= c.open,
+                StructureBias::Bearish => c.close >= c.open,
+                StructureBias::Neutral => false,
+            };
+            if is_pullback_bar {
+                pullback_bars_against_trend = pullback_bars_against_trend.saturating_add(1);
+                if idx == 0 {
+                    break;
+                }
+                idx -= 1;
+            } else {
+                break;
+            }
+        }
+    }
 
     // --- Deep Quant v3 #1: Confirmed 2-Left / 2-Right Fractal Pivots (strictly excluding right edge!) ---
     let mut pivot_highs: Vec<(usize, Decimal)> = Vec::new();
@@ -610,6 +706,11 @@ pub fn analyze_market_structure(ltf: &[Candle], htf: &[Candle]) -> StructureAnal
         bearish_regular_divergence,
         bullish_hidden_divergence,
         bearish_hidden_divergence,
+        recent_breakout_retest_long,
+        recent_breakout_retest_short,
+        last_candle_bullish,
+        last_candle_body_ratio,
+        pullback_bars_against_trend,
     }
 }
 

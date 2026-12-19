@@ -194,13 +194,27 @@ impl BinanceFuturesAdapter {
         }
 
         let status = resp.status();
+        let retry_after_hdr = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let text = resp
             .text()
             .await
             .map_err(|e| DomainError::Exchange(format!("read body: {e}")))?;
         if status.as_u16() == 429 || status.as_u16() == 418 {
+            let fallback_secs = if status.as_u16() == 418 { 60 } else { 15 };
+            let retry_secs = retry_after_hdr.unwrap_or(fallback_secs).clamp(5, 120);
+            self.rate_limiter.record_rate_limit_backoff(retry_secs);
+            warn!(
+                status = status.as_u16(),
+                path,
+                retry_after_secs = retry_secs,
+                "Binance HTTP 429/418 rate limit received; pausing non-P0 REST calls"
+            );
             return Err(DomainError::RateLimited {
-                retry_after_ms: 5000,
+                retry_after_ms: retry_secs * 1000,
             });
         }
         if !status.is_success() {
@@ -264,13 +278,27 @@ impl BinanceFuturesAdapter {
         }
 
         let status = resp.status();
+        let retry_after_hdr = resp
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
         let text = resp
             .text()
             .await
             .map_err(|e| DomainError::Exchange(format!("read signed body: {e}")))?;
         if status.as_u16() == 429 || status.as_u16() == 418 {
+            let fallback_secs = if status.as_u16() == 418 { 60 } else { 15 };
+            let retry_secs = retry_after_hdr.unwrap_or(fallback_secs).clamp(5, 120);
+            self.rate_limiter.record_rate_limit_backoff(retry_secs);
+            warn!(
+                status = status.as_u16(),
+                path,
+                retry_after_secs = retry_secs,
+                "Binance signed HTTP 429/418 rate limit received; pausing non-P0 REST calls"
+            );
             return Err(DomainError::RateLimited {
-                retry_after_ms: 5000,
+                retry_after_ms: retry_secs * 1000,
             });
         }
         if !status.is_success() {
@@ -659,15 +687,25 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         timeframe: Timeframe,
         limit: usize,
     ) -> Result<Vec<Candle>, DomainError> {
+        let lim = limit.clamp(1, 1000);
+        // Official Binance USDT-M Futures `/fapi/v1/klines` weight table:
+        // [1, 100) => 1, [100, 500) => 2, [500, 1000] => 5
+        let weight = if lim < 100 {
+            1
+        } else if lim < 500 {
+            2
+        } else {
+            5
+        };
         let v = self
             .get_public(
                 "/fapi/v1/klines",
                 &[
                     ("symbol", symbol.as_str().to_string()),
                     ("interval", timeframe.as_binance_str().to_string()),
-                    ("limit", limit.min(1000).to_string()),
+                    ("limit", lim.to_string()),
                 ],
-                5,
+                weight,
                 PriorityLevel::P3,
             )
             .await?;
@@ -713,6 +751,9 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
             21..=50 => 50,
             _ => 100,
         };
+        // Official Binance USDT-M Futures `/fapi/v1/depth` weight table:
+        // limit 5/10/20/50 => 2, limit 100 => 5
+        let weight = if lim <= 50 { 2 } else { 5 };
         let v = self
             .get_public(
                 "/fapi/v1/depth",
@@ -720,7 +761,7 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                     ("symbol", symbol.as_str().to_string()),
                     ("limit", lim.to_string()),
                 ],
-                5,
+                weight,
                 PriorityLevel::P2,
             )
             .await?;
@@ -1195,6 +1236,10 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
 
     fn rate_limit_used_weight(&self) -> u32 {
         self.rate_limiter.used_weight()
+    }
+
+    fn rate_limit_cooldown_ms(&self) -> Option<u64> {
+        self.rate_limiter.cooldown_remaining_ms()
     }
 
     async fn fetch_recent_symbol_fills(

@@ -28,7 +28,10 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use simulation::ExecutionCostModel;
 use std::collections::HashMap;
-use strategy::{default_strategy_suite, QuantStrategy, StrategyContext};
+use strategy::{
+    default_strategy_suite, evaluate_strategy_suite_with_consensus, is_range_or_reversal_strategy,
+    QuantStrategy, StrategyContext,
+};
 use utoipa::ToSchema;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -385,7 +388,7 @@ pub fn run_backtest(
             signal_half_life_secs: limits.signal_half_life_secs,
         };
         let mut signal = triggered_pullback
-            .or_else(|| strategies.iter().find_map(|s| s.evaluate(&ctx)));
+            .or_else(|| evaluate_strategy_suite_with_consensus(strategies, &ctx));
         if let Some(ref mut s) = signal {
             // Anchor signal TTL to historical bar time (never wall-clock time) in backtesting!
             if s.signal_expires_at > now + Duration::seconds(limits.signal_half_life_secs * 2) {
@@ -434,9 +437,23 @@ pub fn run_backtest(
             continue;
         }
 
-        let win_prob = match sig.side {
+        let raw_win_prob = match sig.side {
             Side::Long => pred.scenarios.bullish_continuation,
             Side::Short => pred.scenarios.bearish_reversal,
+        };
+        let win_prob = if is_range_or_reversal_strategy(&sig.strategy_id)
+            && matches!(
+                sig.regime,
+                domain::MarketRegime::Sideways | domain::MarketRegime::Transition
+            )
+        {
+            let struct_p = raw_win_prob + pred.scenarios.sideways_consolidation * 0.30;
+            let conf_p = (sig.confluence_score_0_100 / 135.0).clamp(0.40, 0.72);
+            (struct_p * 0.55 + conf_p * 0.45)
+                .max(raw_win_prob)
+                .clamp(0.20, 0.82)
+        } else {
+            raw_win_prob
         };
         let forecast_vol = features
             .garch_volatility
@@ -446,7 +463,8 @@ pub fn run_backtest(
             win_prob,
             tp_plan.expected_rr.to_f64().unwrap_or(1.8),
             forecast_vol,
-        );
+        )
+        .with_setup_grade_scale(sig.setup_grade.risk_scale());
         let approval = risk.approve_entry_with_kelly(
             &cfg.symbol,
             sig.side,

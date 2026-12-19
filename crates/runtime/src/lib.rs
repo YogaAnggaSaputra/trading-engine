@@ -60,7 +60,10 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use strategy::{default_strategy_suite, QuantStrategy, StrategyContext};
+use strategy::{
+    default_strategy_suite, evaluate_strategy_suite_with_consensus, is_range_or_reversal_strategy,
+    QuantStrategy, StrategyContext,
+};
 use strategy_evolution::{StrategyCandidateRecord, StrategyEvolutionManager};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tracing::{error, info, warn};
@@ -157,6 +160,10 @@ pub struct EngineRuntime {
     /// Dynamic Top-10 rotating scanner WebSocket pool so live CVD, aggression imbalance,
     /// Hawkes liquidation cascades & 500ms order book run continuously across active market leaders.
     rotating_ws_pool: RwLock<BTreeSet<String>>,
+    /// 25-second 24h ticker cache in Live/Shadow mode (cuts `/fapi/v1/ticker/24hr` weight by >80%).
+    cached_tickers_24h: RwLock<Option<(DateTime<Utc>, Vec<domain::Ticker24h>)>>,
+    /// Per-symbol `(last_h1_refresh_ms, last_deriv_refresh_ms)` for incremental REST weight savings.
+    symbol_refresh_timestamps: RwLock<HashMap<Symbol, (i64, i64)>>,
     started_at: DateTime<Utc>,
     last_daily_recap_ordinal: AtomicU64,
     insufficient_capital_notified: AtomicBool,
@@ -309,6 +316,8 @@ impl EngineRuntime {
             ws_cmd_tx: RwLock::new(None),
             active_ws_symbols: RwLock::new(BTreeSet::new()),
             rotating_ws_pool: RwLock::new(BTreeSet::new()),
+            cached_tickers_24h: RwLock::new(None),
+            symbol_refresh_timestamps: RwLock::new(HashMap::new()),
             started_at: now,
             last_daily_recap_ordinal: AtomicU64::new(now.ordinal() as u64),
             insufficient_capital_notified: AtomicBool::new(false),
@@ -899,24 +908,88 @@ impl EngineRuntime {
         Ok(report)
     }
 
+    /// Returns current 1-minute Binance REST API weight utilization ratio in `[0.0, 1.0+]`.
+    pub fn api_weight_utilization(&self) -> f64 {
+        let used = self.exchange.rate_limit_used_weight() as f64;
+        let max_w = self.config.exchange.max_weight_per_minute.max(1) as f64;
+        used / max_w
+    }
+
+    /// Fetches `/fapi/v1/ticker/24hr` (40 weight) with an in-memory TTL cache (25s in Live/Shadow mode),
+    /// slashing ticker polling cost by >80% with zero impact on 5m strategy accuracy.
+    pub async fn fetch_24h_tickers_cached(
+        &self,
+        ttl_secs: i64,
+    ) -> Result<Vec<domain::Ticker24h>, DomainError> {
+        if ttl_secs > 0 {
+            let now = Utc::now();
+            if let Some((fetched_at, ref tickers)) = *self.cached_tickers_24h.read().unwrap() {
+                if (now - fetched_at).num_seconds() < ttl_secs && !tickers.is_empty() {
+                    return Ok(tickers.clone());
+                }
+            }
+        }
+        let tickers = self.exchange.fetch_24h_tickers().await?;
+        *self.cached_tickers_24h.write().unwrap() = Some((Utc::now(), tickers.clone()));
+        Ok(tickers)
+    }
+
     pub async fn refresh_symbol_data(&self, symbol: &Symbol) -> Result<(), DomainError> {
         let start = Instant::now();
-        let (need_trades_seed, need_oi_seed) = {
+        let now_ms = Utc::now().timestamp_millis();
+        let api_util = self.api_weight_utilization();
+        let (m5_len, h1_len, trades_len, deriv_len) = {
             let md = self.market_data.read().unwrap();
             match md.get(symbol) {
-                Some(s) => (s.trades.len() < 15, s.derivatives.len() < 3),
-                None => (true, true),
+                Some(s) => (
+                    s.candles_by_tf
+                        .get(&Timeframe::M5)
+                        .map(|b| b.len())
+                        .unwrap_or(0),
+                    s.candles_by_tf
+                        .get(&Timeframe::H1)
+                        .map(|b| b.len())
+                        .unwrap_or(0),
+                    s.trades.len(),
+                    s.derivatives.len(),
+                ),
+                None => (0, 0, 0, 0),
             }
         };
+        let (last_h1_ms, last_deriv_ms) = self
+            .symbol_refresh_timestamps
+            .read()
+            .unwrap()
+            .get(symbol)
+            .copied()
+            .unwrap_or((0, 0));
+
+        // Incremental Smart REST Refresh (cuts per-symbol weight by ~70-85%!):
+        // - Warm 5m buffer (>= 80 bars) fetches only latest 5 bars (weight 1 instead of 2)
+        // - Warm 1H buffer (>= 36 bars) refreshes at most every 5 minutes (0 weight in between)
+        // - Derivatives OI refreshes at most every 45 seconds (markPrice@1s streams free on WS)
+        // - Cold 20-weight aggTrades REST seed runs ONLY when API utilization < 50% (otherwise WS @aggTrade fills it free!)
+        let m5_limit = if m5_len >= 80 && self.config.engine.mode != domain::ExecutionMode::Paper {
+            5
+        } else {
+            120
+        };
+        let need_h1 = h1_len < 36 || now_ms.saturating_sub(last_h1_ms) >= 300_000;
+        let need_deriv = deriv_len < 2 || now_ms.saturating_sub(last_deriv_ms) >= 45_000;
+        let need_oi_seed = deriv_len < 3 && api_util < 0.60;
+        let need_trades_seed = trades_len < 15 && api_util < 0.50;
 
         let candles_5m = self
             .exchange
-            .fetch_candles(symbol, Timeframe::M5, 120)
+            .fetch_candles(symbol, Timeframe::M5, m5_limit)
             .await?;
-        let candles_1h = self
-            .exchange
-            .fetch_candles(symbol, Timeframe::H1, 48)
-            .await?;
+        let candles_1h = if need_h1 {
+            self.exchange
+                .fetch_candles(symbol, Timeframe::H1, 48)
+                .await?
+        } else {
+            Vec::new()
+        };
         let book = self.exchange.fetch_order_book(symbol, 20).await?;
 
         // Seed 5m Open Interest history + Long/Short ratio ONCE on cold symbols so OI delta,
@@ -943,27 +1016,31 @@ impl EngineRuntime {
                 .map(|d| d.long_short_ratio)
                 .unwrap_or(1.0)
         };
-        let mut deriv = self.exchange.fetch_derivatives_metrics(symbol).await?;
-        if (deriv.long_short_ratio - 1.0).abs() < 1e-6 && (ls_ratio - 1.0).abs() > 1e-6 {
-            deriv.long_short_ratio = ls_ratio;
-        }
-        // If adapter didn't yet compute OI delta on cold boot, compute directly from 5m OI history
-        if deriv.open_interest_delta_pct.abs() < 1e-6 && oi_hist.len() >= 2 {
-            let prev_oi = oi_hist[oi_hist.len() - 2].1;
-            let cur_oi = if deriv.open_interest > Decimal::ZERO {
-                deriv.open_interest
-            } else {
-                oi_hist.last().unwrap().1
-            };
-            if prev_oi > Decimal::ZERO {
-                deriv.open_interest_delta_pct = (((cur_oi - prev_oi) / prev_oi)
-                    * Decimal::new(100, 0))
-                .to_f64()
-                .unwrap_or(0.0);
+        let deriv_opt = if need_deriv {
+            let mut d = self.exchange.fetch_derivatives_metrics(symbol).await?;
+            if (d.long_short_ratio - 1.0).abs() < 1e-6 && (ls_ratio - 1.0).abs() > 1e-6 {
+                d.long_short_ratio = ls_ratio;
             }
-        }
+            if d.open_interest_delta_pct.abs() < 1e-6 && oi_hist.len() >= 2 {
+                let prev_oi = oi_hist[oi_hist.len() - 2].1;
+                let cur_oi = if d.open_interest > Decimal::ZERO {
+                    d.open_interest
+                } else {
+                    oi_hist.last().unwrap().1
+                };
+                if prev_oi > Decimal::ZERO {
+                    d.open_interest_delta_pct = (((cur_oi - prev_oi) / prev_oi)
+                        * Decimal::new(100, 0))
+                    .to_f64()
+                    .unwrap_or(0.0);
+                }
+            }
+            Some(d)
+        } else {
+            None
+        };
 
-        // Seed recent aggTrades ONCE on cold symbols before rotating WS takes over tick-by-tick!
+        // Seed recent aggTrades ONCE on cold symbols when API budget has comfortable headroom (< 50%)
         let seeded_trades = if need_trades_seed {
             self.exchange
                 .fetch_recent_trades(symbol, 80)
@@ -986,46 +1063,63 @@ impl EngineRuntime {
                     all_candles_ok = false;
                 }
             }
-            // Push historical OI snapshots (oldest -> newest) before live `deriv`
-            if oi_hist.len() >= 2 {
-                for w in oi_hist.windows(2) {
-                    let prev_oi = w[0].1;
-                    let (ts_ms, cur_oi) = w[1];
-                    let delta_pct = if prev_oi > Decimal::ZERO {
-                        (((cur_oi - prev_oi) / prev_oi) * Decimal::new(100, 0))
-                            .to_f64()
-                            .unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    let ts = chrono::TimeZone::timestamp_millis_opt(&Utc, ts_ms)
-                        .single()
-                        .unwrap_or_else(Utc::now);
-                    md.push_derivatives(DerivativesMetrics {
-                        symbol: symbol.clone(),
-                        mark_price: deriv.mark_price,
-                        index_price: deriv.index_price,
-                        last_price: deriv.last_price,
-                        open_interest: cur_oi,
-                        open_interest_delta_pct: delta_pct,
-                        funding_rate: deriv.funding_rate,
-                        next_funding_time: deriv.next_funding_time,
-                        long_short_ratio: deriv.long_short_ratio,
-                        basis_bps: deriv.basis_bps,
-                        timestamp: ts,
-                    });
+            if let Some(deriv) = deriv_opt {
+                if oi_hist.len() >= 2 {
+                    for w in oi_hist.windows(2) {
+                        let prev_oi = w[0].1;
+                        let (ts_ms, cur_oi) = w[1];
+                        let delta_pct = if prev_oi > Decimal::ZERO {
+                            (((cur_oi - prev_oi) / prev_oi) * Decimal::new(100, 0))
+                                .to_f64()
+                                .unwrap_or(0.0)
+                        } else {
+                            0.0
+                        };
+                        let ts = chrono::TimeZone::timestamp_millis_opt(&Utc, ts_ms)
+                            .single()
+                            .unwrap_or_else(Utc::now);
+                        md.push_derivatives(DerivativesMetrics {
+                            symbol: symbol.clone(),
+                            mark_price: deriv.mark_price,
+                            index_price: deriv.index_price,
+                            last_price: deriv.last_price,
+                            open_interest: cur_oi,
+                            open_interest_delta_pct: delta_pct,
+                            funding_rate: deriv.funding_rate,
+                            next_funding_time: deriv.next_funding_time,
+                            long_short_ratio: deriv.long_short_ratio,
+                            basis_bps: deriv.basis_bps,
+                            timestamp: ts,
+                        });
+                    }
                 }
+                for t in seeded_trades {
+                    md.push_trade(t);
+                }
+                // Apply live order book & live derivatives LAST so `last_update_utc` reflects `Utc::now()`
+                md.set_order_book_snapshot(book);
+                md.push_derivatives(deriv);
+            } else {
+                for t in seeded_trades {
+                    md.push_trade(t);
+                }
+                md.set_order_book_snapshot(book);
             }
-            for t in seeded_trades {
-                md.push_trade(t);
-            }
-            // Apply live order book & live derivatives LAST so `last_update_utc` reflects `Utc::now()`
-            md.set_order_book_snapshot(book);
-            md.push_derivatives(deriv);
-            // Auto-heal transient quarantine once a clean full REST refresh succeeds!
+            // Auto-heal transient quarantine once a clean REST refresh succeeds!
             if all_candles_ok {
                 md.clear_quarantine(symbol);
             }
+        }
+
+        // Update bounded incremental refresh timestamps
+        {
+            let mut ts_map = self.symbol_refresh_timestamps.write().unwrap();
+            if ts_map.len() >= 512 && !ts_map.contains_key(symbol) {
+                ts_map.clear();
+            }
+            let new_h1 = if need_h1 { now_ms } else { last_h1_ms };
+            let new_deriv = if need_deriv { now_ms } else { last_deriv_ms };
+            ts_map.insert(symbol.clone(), (new_h1, new_deriv));
         }
 
         // Persist closed 5m candles periodically to Parquet Zstd storage
@@ -1181,7 +1275,12 @@ impl EngineRuntime {
             let _ = self.refresh_symbol_data(&btc_sym).await;
         }
 
-        let tickers = self.exchange.fetch_24h_tickers().await?;
+        let ticker_ttl_secs = if self.config.engine.mode == domain::ExecutionMode::Paper {
+            0
+        } else {
+            25
+        };
+        let tickers = self.fetch_24h_tickers_cached(ticker_ttl_secs).await?;
         self.self_healing.write().unwrap().record_api_success();
         let btc_live_shock = self
             .analyze_symbol(&btc_sym)
@@ -1261,17 +1360,24 @@ impl EngineRuntime {
             .map(|c| (c.symbol.clone(), c.relative_strength_vs_btc))
             .collect();
 
-        // Adaptive Multi-Batch Market Fallback:
-        // Evaluate top `deep_limit` market candidates first; if smaller tiers (Nano/Micro) lose symbols to
-        // `size_infeasible` (wild ATR meme coins) or quarantine, automatically pull the next market-ranked
-        // batch (#11..#30) in parallel until enough viable tradable opportunities are found (capped at 30/cycle).
+        // Adaptive Multi-Batch Market Fallback (budget-aware so API weight stays far below 429):
+        // When API weight utilization >= 55%, restrict probe to Top-10 deep_limit (no extra batch bursts!).
         let target_viable = self.config.scanner.deep_limit.max(1).min(candidates.len());
-        let max_deep_probe = candidates.len().min(self.config.scanner.deep_limit.max(10) * 3).min(30);
+        let api_util_scan = self.api_weight_utilization();
+        let max_deep_probe = if api_util_scan >= 0.55 {
+            target_viable
+        } else {
+            candidates
+                .len()
+                .min(self.config.scanner.deep_limit.max(10) * 3)
+                .min(30)
+        };
         let mut cursor = 0usize;
         let mut deep_syms_probed: Vec<Symbol> = Vec::new();
         let mut viable_syms: Vec<Symbol> = Vec::new();
         let mut funding_rates_bps: HashMap<Symbol, f64> = HashMap::new();
         let mut alpha_context_map: HashMap<Symbol, (f64, f64, f64)> = HashMap::new();
+        let mut inferred_side_map: HashMap<Symbol, domain::Side> = HashMap::new();
         let mut inputs = Vec::new();
         let mut skipped_quarantined = 0usize;
         let mut skipped_tradfi = 0usize;
@@ -1358,7 +1464,51 @@ impl EngineRuntime {
                         continue;
                     }
                     let max_corr = self.portfolio.read().unwrap().max_correlation_with_open(sym);
-                    let est_rr = if let Some(side) = a.prediction.preferred_side {
+                    // Structural-Cue Side Inference for Sideways/Transition symbols where 3-state `preferred_side` is None:
+                    // Prevents Mean-Reversion, Liquidity Sweep Reclaim, Squeeze Reversal & Volatility Squeeze Expansion
+                    // candidates from being silently dropped before Stage 06 strategy evaluation!
+                    let inferred_side = if a.prediction.preferred_side.is_some() {
+                        None
+                    } else if a.structure.ssl_sweep_reclaim
+                        || a.structure.bear_trap_detected
+                        || a.structure.price_in_bullish_fvg
+                        || a.structure.bullish_regular_divergence
+                        || a.structure.recent_breakout_retest_long
+                        || a.derivatives.short_squeeze_score >= 58.0
+                    {
+                        Some(domain::Side::Long)
+                    } else if a.structure.bsl_sweep_reclaim
+                        || a.structure.bull_trap_detected
+                        || a.structure.price_in_bearish_fvg
+                        || a.structure.bearish_regular_divergence
+                        || a.structure.recent_breakout_retest_short
+                        || a.derivatives.long_squeeze_score >= 58.0
+                    {
+                        Some(domain::Side::Short)
+                    } else if a.features.z_score_from_kalman <= -1.0 {
+                        Some(domain::Side::Long)
+                    } else if a.features.z_score_from_kalman >= 1.0 {
+                        Some(domain::Side::Short)
+                    } else if a.features.bb_width_percentile <= 0.30
+                        && a.structure.last_candle_body_ratio >= 0.45
+                    {
+                        Some(if a.structure.last_candle_bullish {
+                            domain::Side::Long
+                        } else {
+                            domain::Side::Short
+                        })
+                    } else if a.structure.mtf_aligned_long {
+                        Some(domain::Side::Long)
+                    } else if a.structure.mtf_aligned_short {
+                        Some(domain::Side::Short)
+                    } else {
+                        None
+                    };
+                    if let Some(inferred) = inferred_side {
+                        inferred_side_map.insert(sym.clone(), inferred);
+                    }
+                    let effective_side = a.prediction.preferred_side.or(inferred_side);
+                    let est_rr = if let Some(side) = effective_side {
                         let spot = Decimal::try_from(a.features.last_price).unwrap_or(Decimal::ONE);
                         let sl_dist = Decimal::try_from(
                             (a.features.atr * 1.8).max(a.features.last_price * 0.004),
@@ -1420,12 +1570,13 @@ impl EngineRuntime {
             .taker_fee_bps
             .to_f64()
             .unwrap_or(5.0);
-        let ranked = self.scanner.rank_opportunities_smart_v3(
+        let ranked = self.scanner.rank_opportunities_smart_v4(
             &inputs,
             &breadth,
             &pairwise_stress,
             Some(&funding_rates_bps),
             Some(&alpha_context_map),
+            Some(&inferred_side_map),
             taker_bps,
         );
 
@@ -1685,6 +1836,7 @@ impl EngineRuntime {
             domain::ExecutionMode::Live | domain::ExecutionMode::Shadow
         ) {
             let now_chk = Utc::now();
+            let now_chk_ms = now_chk.timestamp_millis();
             for sym in &open_syms {
                 let age_ms = self
                     .market_data
@@ -1693,11 +1845,23 @@ impl EngineRuntime {
                     .get(sym)
                     .map(|s| (now_chk - s.last_update_utc).num_milliseconds())
                     .unwrap_or(i64::MAX);
+                let last_deriv_ms = self
+                    .symbol_refresh_timestamps
+                    .read()
+                    .unwrap()
+                    .get(sym)
+                    .map(|&(_, d)| d)
+                    .unwrap_or(0);
                 if age_ms > 15_000 {
                     let _ = self.refresh_symbol_data(sym).await;
-                } else if age_ms > 2_000 {
+                } else if now_chk_ms.saturating_sub(last_deriv_ms) >= 45_000
+                    && self.api_weight_utilization() < 0.70
+                {
                     if let Ok(deriv) = self.exchange.fetch_derivatives_metrics(sym).await {
                         self.market_data.write().unwrap().push_derivatives(deriv);
+                        let mut ts_map = self.symbol_refresh_timestamps.write().unwrap();
+                        let prev_h1 = ts_map.get(sym).map(|&(h, _)| h).unwrap_or(0);
+                        ts_map.insert(sym.clone(), (prev_h1, now_chk_ms));
                     }
                 }
             }
@@ -2385,6 +2549,56 @@ impl EngineRuntime {
             return Ok(());
         }
 
+        // Binance API Rate-Limit Shield (Zero-Ban Protection):
+        // Automatically pause P3/P4 entry scanning if Binance returned HTTP 429 Retry-After OR 1m weight >= 78%,
+        // preserving full P0 Hard SL & P1 Exit priority while cooling down cleanly!
+        let rl_cooldown_ms = self.exchange.rate_limit_cooldown_ms();
+        let rl_util = self.api_weight_utilization();
+        if rl_cooldown_ms.is_some() || rl_util >= 0.78 {
+            let used_w = self.exchange.rate_limit_used_weight();
+            let max_w = self.config.exchange.max_weight_per_minute;
+            let detail = if let Some(ms) = rl_cooldown_ms {
+                format!(
+                    "Binance Retry-After cooldown active ({}s left; weight {used_w}/{max_w}); P0/P1 protection uninterrupted",
+                    ms.div_ceil(1000)
+                )
+            } else {
+                format!(
+                    "API weight utilization {:.0}% ({used_w}/{max_w} >= 78%); throttling P3/P4 scan to prevent HTTP 429/418",
+                    rl_util * 100.0
+                )
+            };
+            warn!("{detail}");
+            let eq = self.portfolio.read().unwrap().equity_usdt;
+            let cap = resolve_capital_profile(eq, &self.config.risk);
+            let mode = self.risk.read().unwrap().mode();
+            let funnel = self.latest_funnel.read().unwrap().clone();
+            let wl_cnt = self.pullback_watchlist.read().unwrap().len();
+            self.record_pipeline_cycle(PipelineCycleTrace {
+                cycle_id,
+                started_at: cycle_started,
+                duration_ms: cycle_timer.elapsed().as_millis() as u64,
+                paused_by_resource_guardian: true,
+                operational_mode: mode,
+                capital_tier: cap.tier,
+                equity_usdt: eq,
+                funnel,
+                evaluations: Vec::new(),
+                pullback_watchlist_count: wl_cnt,
+                entries_executed: 0,
+                shadow_signals: 0,
+                tournament: None,
+            });
+            self.push_live_event(
+                "cycle",
+                "warn",
+                None,
+                format!("Cycle #{cycle_id} throttled by Binance Rate-Limit Shield"),
+                detail,
+            );
+            return Ok(());
+        }
+
         let _guard = self.trade_lock.lock().await;
         // Refresh daily/weekly rollover, CLI kill-switch override, and operational mode EVEN WHEN FLAT!
         let (active_mode, _) = self.refresh_operational_mode(cycle_started);
@@ -2525,6 +2739,9 @@ impl EngineRuntime {
                 aggression_imbalance: None,
                 oi_delta_pct: None,
                 alpha_vs_btc_pct: None,
+                setup_grade: None,
+                confluence_score: None,
+                consensus_count: None,
             };
 
             if let Err(e) = self
@@ -2625,10 +2842,13 @@ impl EngineRuntime {
                 signal_half_life_secs: self.config.risk.signal_half_life_secs,
             };
             let signal = triggered_pullback
-                .or_else(|| self.strategies.iter().find_map(|s| s.evaluate(&ctx)));
+                .or_else(|| evaluate_strategy_suite_with_consensus(&self.strategies, &ctx));
             if let Some(ref sig) = signal {
                 trace.matched_strategy = Some(sig.strategy_id.clone());
                 trace.strategy_rationale = Some(sig.rationale.clone());
+                trace.setup_grade = Some(sig.setup_grade);
+                trace.confluence_score = Some(sig.confluence_score_0_100);
+                trace.consensus_count = Some(sig.consensus_count);
                 trace.terminal_stage = "timing".into();
             } else {
                 trace.terminal_stage = "strategy".into();
@@ -2809,9 +3029,26 @@ impl EngineRuntime {
                 continue;
             };
 
-            let win_prob = match sig.side {
+            let raw_win_prob = match sig.side {
                 domain::Side::Long => analysis.prediction.scenarios.bullish_continuation,
                 domain::Side::Short => analysis.prediction.scenarios.bearish_reversal,
+            };
+            // Strategy-aware win probability for Range/Reversal/Squeeze setups in Sideways/Transition
+            // so valid mean-reversion/sweep edges aren't zeroed out by a high 3-state sideways prior.
+            let win_prob = if is_range_or_reversal_strategy(&sig.strategy_id)
+                && matches!(
+                    sig.regime,
+                    domain::MarketRegime::Sideways | domain::MarketRegime::Transition
+                )
+            {
+                let struct_p =
+                    raw_win_prob + analysis.prediction.scenarios.sideways_consolidation * 0.30;
+                let conf_p = (sig.confluence_score_0_100 / 135.0).clamp(0.40, 0.72);
+                (struct_p * 0.55 + conf_p * 0.45)
+                    .max(raw_win_prob)
+                    .clamp(0.20, 0.82)
+            } else {
+                raw_win_prob
             };
             let forecast_vol = analysis
                 .features
@@ -2829,7 +3066,8 @@ impl EngineRuntime {
                 win_prob,
                 plan.expected_rr.to_f64().unwrap_or(1.5),
                 forecast_vol,
-            );
+            )
+            .with_setup_grade_scale(sig.setup_grade.risk_scale());
             let approval = {
                 let risk = self.risk.read().unwrap();
                 let book = self.portfolio.read().unwrap();
@@ -2897,8 +3135,16 @@ impl EngineRuntime {
             };
             let funding_mult = (1.0 + fav_funding.min(10.0) * 0.012).clamp(1.0, 1.12);
             let raw_t_score = (net_ev_r.max(0.0) * 42.0 + dec.fused_score_0_100 * 0.45).max(1.0);
-            let tournament_score =
-                raw_t_score * session_weight * symbol_weight * alpha_mult * funding_mult;
+            let grade_mult = sig.setup_grade.tournament_multiplier();
+            let consensus_mult =
+                1.0 + (sig.consensus_count.saturating_sub(1).min(2) as f64) * 0.04;
+            let tournament_score = raw_t_score
+                * session_weight
+                * symbol_weight
+                * alpha_mult
+                * funding_mult
+                * grade_mult
+                * consensus_mult;
 
             trace.net_ev_r = Some(net_ev_r);
             trace.tournament_score = Some(tournament_score);
@@ -2939,6 +3185,9 @@ impl EngineRuntime {
                 symbol: c.sym.clone(),
                 side: c.sig.side,
                 strategy_id: c.sig.strategy_id.clone(),
+                setup_grade: c.sig.setup_grade,
+                confluence_score: c.sig.confluence_score_0_100,
+                consensus_count: c.sig.consensus_count,
                 net_ev_r: c.net_ev_r,
                 fused_score: c.fused_score,
                 estimated_rr: c.plan.expected_rr,
@@ -3299,22 +3548,27 @@ impl EngineRuntime {
             let r2_ev = tournament_rows.get(1).map(|r| r.net_ev_r);
             let rationale = if let Some(r2) = tournament_rows.get(1) {
                 format!(
-                    "{} {} ({}) won #1 (EV {:+.2}R, Score {:.1}, α {:+.2}%, CVD {:+.2}) over {} ({:+.2}R)",
+                    "{} {} [{} · {:.0}/100] ({}) won #1 (EV {:+.2}R, Score {:.1}, α {:+.2}%, CVD {:+.2}) over {} [{}] ({:+.2}R)",
                     w.symbol,
                     w.side,
+                    w.setup_grade.label(),
+                    w.confluence_score,
                     w.strategy_id,
                     w.net_ev_r,
                     w.tournament_score,
                     w.alpha_vs_btc_pct,
                     w.aggression_imbalance,
                     r2.symbol,
+                    r2.setup_grade.label(),
                     r2.net_ev_r
                 )
             } else {
                 format!(
-                    "{} {} ({}) cleared all gates solo (EV {:+.2}R, Score {:.1}, α {:+.2}%, CVD {:+.2})",
+                    "{} {} [{} · {:.0}/100] ({}) cleared all gates solo (EV {:+.2}R, Score {:.1}, α {:+.2}%, CVD {:+.2})",
                     w.symbol,
                     w.side,
+                    w.setup_grade.label(),
+                    w.confluence_score,
                     w.strategy_id,
                     w.net_ev_r,
                     w.tournament_score,

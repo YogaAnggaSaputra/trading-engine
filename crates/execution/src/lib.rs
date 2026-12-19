@@ -36,10 +36,12 @@ pub fn decide_entry_order_routing(
     atr_pct: f64,
     shock_detected: bool,
 ) -> ExecutionRoutingDecision {
-    let is_urgent_breakout = strategy_id.contains("breakout");
+    let is_urgent_breakout =
+        strategy_id.contains("breakout") || strategy_id.contains("expansion");
     let is_passive_friendly = strategy_id.contains("mean_reversion")
         || strategy_id.contains("pullback")
         || strategy_id.contains("trend")
+        || strategy_id.contains("sweep")
         || strategy_id.contains("squeeze");
     if !is_urgent_breakout && is_passive_friendly && !shock_detected && spread_bps <= 6.0 && atr_pct <= 0.015 {
         ExecutionRoutingDecision {

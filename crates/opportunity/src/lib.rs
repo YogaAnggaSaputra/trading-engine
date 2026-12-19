@@ -422,12 +422,7 @@ impl HierarchicalScanner {
         )
     }
 
-    /// Deep Quant v3 Opportunity Ranking adding:
-    /// - Rolling OLS Beta & Intraday Idiosyncratic Residual Alpha (`r_alt - beta * r_btc`)
-    /// - BTC 15m Lead-Lag Momentum Alignment (deprioritizes counter-trend alt entries into live BTC impulse)
-    /// - Funding Carry Tailwind Bonus + Pairwise Tail-Dependence Cluster Deduplication.
-    ///
-    /// `alpha_context_map`: `symbol -> (beta_to_btc, residual_alpha_5m_pct, btc_momentum_15m_pct)`.
+    /// Deep Quant v3 Opportunity Ranking (backward-compatible wrapper around v4).
     pub fn rank_opportunities_smart_v3(
         &self,
         inputs: &[OpportunityInput],
@@ -437,16 +432,54 @@ impl HierarchicalScanner {
         alpha_context_map: Option<&HashMap<Symbol, (f64, f64, f64)>>,
         taker_fee_bps: f64,
     ) -> Vec<RankedOpportunity> {
+        self.rank_opportunities_smart_v4(
+            inputs,
+            breadth,
+            pairwise_stress_corr,
+            funding_rates_bps,
+            alpha_context_map,
+            None,
+            taker_fee_bps,
+        )
+    }
+
+    /// Deep Quant v4 Opportunity Ranking adding:
+    /// - Structural-Cue Side Inference (`inferred_side_map`) so `Sideways` & `Transition` setups
+    ///   (Mean-Reversion, Liquidity Sweep Reclaim, Squeeze Reversal, Volatility Squeeze Expansion)
+    ///   are NO LONGER dropped silently when 3-state `preferred_side == None`!
+    /// - Rolling OLS Beta & Intraday Idiosyncratic Residual Alpha (`r_alt - beta * r_btc`)
+    /// - BTC 15m Lead-Lag Momentum Alignment + Funding Carry Tailwind + Cluster Deduplication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rank_opportunities_smart_v4(
+        &self,
+        inputs: &[OpportunityInput],
+        breadth: &MarketBreadthContext,
+        pairwise_stress_corr: &HashMap<(Symbol, Symbol), f64>,
+        funding_rates_bps: Option<&HashMap<Symbol, f64>>,
+        alpha_context_map: Option<&HashMap<Symbol, (f64, f64, f64)>>,
+        inferred_side_map: Option<&HashMap<Symbol, Side>>,
+        taker_fee_bps: f64,
+    ) -> Vec<RankedOpportunity> {
         let mut ranked = Vec::new();
         for item in inputs {
             let pred = &item.prediction;
             let liq = &item.liquidity;
-            let Some(side) = pred.preferred_side else {
-                continue;
+            let (side, inferred_from_structure) = match pred.preferred_side {
+                Some(s) => (s, false),
+                None => match inferred_side_map.and_then(|m| m.get(&pred.symbol).copied()) {
+                    Some(s) => (s, true),
+                    None => continue,
+                },
             };
-            let p_win = match side {
+            let raw_p = match side {
                 Side::Long => pred.scenarios.bullish_continuation,
                 Side::Short => pred.scenarios.bearish_reversal,
+            };
+            let p_win = if inferred_from_structure {
+                // Range/sweep/squeeze setups naturally arise while `p_sideways` is high; avoid crushing E[R]
+                (raw_p + pred.scenarios.sideways_consolidation * 0.35).clamp(0.35, 0.72)
+            } else {
+                raw_p
             };
             let slip_bps = liq.effective_slippage_bps();
             let est_cost_bps = taker_fee_bps * 2.0 + liq.spread_bps + slip_bps;
@@ -543,7 +576,7 @@ impl HierarchicalScanner {
                 cluster_deduplicated: false,
                 opportunity_cost_score: score,
                 rationale: format!(
-                    "E[R]={:+.2} (p={:.0}%, RR={:.2}, cost={:.1}bps, RS={:+.1}%, α_BTC={:+.2}%, β={:.2}, breadth={:?})",
+                    "E[R]={:+.2} (p={:.0}%, RR={:.2}, cost={:.1}bps, RS={:+.1}%, α_BTC={:+.2}%, β={:.2}, breadth={:?}){}",
                     expected_net_r,
                     p_win * 100.0,
                     item.est_rr,
@@ -552,6 +585,7 @@ impl HierarchicalScanner {
                     idio_alpha,
                     beta_btc,
                     breadth.breadth_regime,
+                    if inferred_from_structure { " [struct-cue]" } else { "" },
                 ),
             });
         }

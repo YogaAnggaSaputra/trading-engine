@@ -9,6 +9,7 @@ export type OperationalMode =
   | 'recovery'
   | 'observation';
 export type MarketRegime = 'trending' | 'sideways' | 'volatile' | 'transition';
+export type SetupGrade = 'grade_a' | 'grade_b';
 export type TradingSession = 'asia' | 'london' | 'new_york' | 'low_liq';
 export type BreadthRegime =
   | 'risk_on_broad'
@@ -481,6 +482,9 @@ export interface CandidatePipelineTrace {
   aggression_imbalance?: number | null;
   oi_delta_pct?: number | null;
   alpha_vs_btc_pct?: number | null;
+  setup_grade?: SetupGrade | null;
+  confluence_score?: number | null;
+  consensus_count?: number | null;
 }
 
 export interface TournamentContenderSummary {
@@ -488,6 +492,9 @@ export interface TournamentContenderSummary {
   symbol: string;
   side: Side;
   strategy_id: string;
+  setup_grade?: SetupGrade;
+  confluence_score?: number;
+  consensus_count?: number;
   net_ev_r: number;
   fused_score: number;
   estimated_rr: string;

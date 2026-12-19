@@ -337,8 +337,25 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket, l
                           {ev.confidence.toFixed(0)} / {(ev.uncertainty * 100).toFixed(0)}%
                         </td>
                         <td style={{ fontSize: '0.76rem', color: '#b4c6dc' }}>
-                          {ev.matched_strategy ?? 'No match'}
-                          {ev.timing_verdict ? ` · ${humanizeCode(ev.timing_verdict)}` : ''}
+                          <div>
+                            {ev.matched_strategy ?? 'No match'}
+                            {ev.timing_verdict ? ` · ${humanizeCode(ev.timing_verdict)}` : ''}
+                          </div>
+                          {(ev.setup_grade || (ev.consensus_count ?? 1) >= 2) && (
+                            <div style={{ display: 'flex', gap: 4, marginTop: 3, flexWrap: 'wrap' }}>
+                              {ev.setup_grade && (
+                                <span className={`tag ${ev.setup_grade === 'grade_a' ? 'emerald' : 'amber'}`}>
+                                  {ev.setup_grade === 'grade_a' ? 'GRADE A' : 'GRADE B 0.65×'}
+                                  {ev.confluence_score !== null && ev.confluence_score !== undefined
+                                    ? ` · ${ev.confluence_score.toFixed(0)}`
+                                    : ''}
+                                </span>
+                              )}
+                              {(ev.consensus_count ?? 1) >= 2 && (
+                                <span className="tag cobalt">{ev.consensus_count}× Consensus</span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td>
                           <span className={`tag ${stageTone(ev.terminal_stage)} mono`}>
@@ -620,7 +637,27 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket, l
                   <div className="step-detail">
                     {selectedCandidate.matched_strategy ? (
                       <>
-                        <span className="mono">{selectedCandidate.matched_strategy}</span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="mono">{selectedCandidate.matched_strategy}</span>
+                          {selectedCandidate.setup_grade && (
+                            <span
+                              className={`tag ${selectedCandidate.setup_grade === 'grade_a' ? 'emerald' : 'amber'}`}
+                            >
+                              {selectedCandidate.setup_grade === 'grade_a' ? 'GRADE A (1.0×)' : 'GRADE B (0.65×)'}
+                            </span>
+                          )}
+                          {selectedCandidate.confluence_score !== null &&
+                            selectedCandidate.confluence_score !== undefined && (
+                              <span className="tag cobalt mono">
+                                Confluence {selectedCandidate.confluence_score.toFixed(0)}/100
+                              </span>
+                            )}
+                          {(selectedCandidate.consensus_count ?? 1) >= 2 && (
+                            <span className="tag emerald mono">
+                              {selectedCandidate.consensus_count}× Multi-Strategy Consensus
+                            </span>
+                          )}
+                        </div>
                         {selectedCandidate.strategy_rationale && (
                           <div className="ink-muted" style={{ fontSize: '0.75rem', marginTop: 2 }}>
                             {selectedCandidate.strategy_rationale}

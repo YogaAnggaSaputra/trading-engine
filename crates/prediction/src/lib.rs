@@ -182,8 +182,8 @@ pub fn generate_prediction(
 
     // Signal conflict & Top-2 dominance ambiguity -> Uncertainty Intelligence
     // Using 1 - (p1 - p2) instead of concave 3-state Shannon entropy gives clean dynamic range
-    // across [0, 1] instead of compressing realistic crypto probabilities into [0.50, 0.60].
-    let mut uncertainty = scenarios.top2_ambiguity() * 0.55 + features.shannon_entropy * 0.25;
+    // across [0, 1] so clean trends (~0.60 dominance) pass <= 0.50 while noisy chop & shocks stay blocked.
+    let mut uncertainty = scenarios.top2_ambiguity() * 0.52 + features.shannon_entropy * 0.20;
     if flow.anomaly_hypothesis_flag || liq.liquidity_trap_warning {
         uncertainty += 0.15;
         notes.push("Elevated microstructure/liquidity uncertainty".into());
@@ -219,7 +219,8 @@ pub fn generate_prediction(
         None
     };
 
-    let raw_conf = scenarios.dominant_probability() * (1.0 - 0.35 * uncertainty_score) * 100.0;
+    // Avoid double-taxing confidence (dominant_probability already drops under high ambiguity)
+    let raw_conf = scenarios.dominant_probability() * (1.0 - 0.20 * uncertainty_score) * 100.0;
     let directional_confidence_0_100 = raw_conf.clamp(0.0, 100.0);
 
     let (continuation_score, reversal_score) = match preferred_side {

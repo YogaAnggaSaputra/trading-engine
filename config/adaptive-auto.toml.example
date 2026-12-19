@@ -15,10 +15,10 @@
 name = "autonomous-quant-futures-engine-adaptive"
 mode = "paper" # Test on Binance Testnet first; flip to "live" only after confirming fills & SL/TP
 initial_equity_usdt = "6" # Auto-overwritten by real Binance wallet balance on startup & live deposits
-scan_interval_ms = 5000
+scan_interval_ms = 10000
 position_guardian_interval_ms = 500
 reconciliation_interval_secs = 20
-stale_data_max_age_ms = 8000
+stale_data_max_age_ms = 15000
 max_clock_drift_ms = 800
 max_network_latency_ms = 1200
 rayon_threads = 1

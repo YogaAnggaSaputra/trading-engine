@@ -25,6 +25,7 @@ export function translateReasonCode(code: string | null | undefined, lang: Lang)
     SIGNAL_EXPIRED: ['Sinyal kedaluwarsa melewati batas waktu (TTL)', 'Signal expired past half-life TTL'],
     FUSED_SCORE_BELOW_THRESHOLD: ['Skor gabungan bukti belum memenuhi ambang minimum', 'Fused evidence score below threshold'],
     STRATEGY_SUSPENDED_DECAY: ['Strategi dihentikan sementara karena performa menurun', 'Strategy suspended due to decay'],
+    GRADE_B_BLOCKED_IN_CAUTIOUS_MODE: ['Setup Grade B ditahan saat mode Selektif/Defensif (khusus Grade A)', 'Grade B probe deferred in Selective/Defensive mode (Grade A only)'],
     APPROVED_FOR_RISK_GATEWAY: ['Lolos keputusan — diteruskan ke Gerbang Risiko', 'Approved — forwarded to Risk Gateway'],
     SHADOW_VIRTUAL_OPENED: ['Posisi virtual Shadow dibuka pada harga live', 'Shadow virtual position opened on live feed'],
     SHADOW_SIGNAL_SIMULATED: ['Sinyal Shadow disimulasikan', 'Shadow signal simulated'],

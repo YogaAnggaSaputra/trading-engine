@@ -5,10 +5,10 @@
 name = "autonomous-quant-futures-engine-prod"
 mode = "paper" # Flip to "live" ONLY after Gate 1-5 validation passes
 initial_equity_usdt = "1000"
-scan_interval_ms = 5000
+scan_interval_ms = 10000
 position_guardian_interval_ms = 250
 reconciliation_interval_secs = 15
-stale_data_max_age_ms = 5000
+stale_data_max_age_ms = 15000
 max_clock_drift_ms = 500
 max_network_latency_ms = 1000
 rayon_threads = 1

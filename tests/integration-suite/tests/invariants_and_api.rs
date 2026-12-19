@@ -683,6 +683,10 @@ fn regression_directional_funding_cost_for_shorts() {
         max_hold_secs: 3600,
         max_z_overextension: 2.2,
         rationale: "Short test".into(),
+        setup_grade: strategy::SetupGrade::GradeA,
+        confluence_score_0_100: 78.0,
+        confluence_factors: vec![],
+        consensus_count: 1,
     };
     let timing = entry_intelligence::EntryTimingAssessment {
         verdict: EntryTimingVerdict::ExecuteNow,
@@ -752,6 +756,10 @@ fn regression_entry_timing_short_antifomo_invalidation_and_flow_sign() {
         max_hold_secs: 3600,
         max_z_overextension: 2.2,
         rationale: "Short FOMO check".into(),
+        setup_grade: strategy::SetupGrade::GradeA,
+        confluence_score_0_100: 76.0,
+        confluence_factors: vec![],
+        consensus_count: 1,
     };
     let t_short = evaluate_entry_timing(&short_sig, &features, &structure, &flow, &regime, Utc::now(), 2.2);
     assert_eq!(t_short.verdict, EntryTimingVerdict::RejectFomoOverextended);
@@ -772,6 +780,10 @@ fn regression_entry_timing_short_antifomo_invalidation_and_flow_sign() {
         max_hold_secs: 3600,
         max_z_overextension: 2.2,
         rationale: "Long flow sign check".into(),
+        setup_grade: strategy::SetupGrade::GradeA,
+        confluence_score_0_100: 76.0,
+        confluence_factors: vec![],
+        consensus_count: 1,
     };
     let t_pull = evaluate_entry_timing(&long_sig, &features, &structure, &flow, &regime, Utc::now(), 2.2);
     assert_eq!(t_pull.verdict, EntryTimingVerdict::WaitForPullback);
@@ -1370,6 +1382,10 @@ fn upgrade_3_stateful_pullback_watchlist_vwap_rvol_and_maker_gtx_routing() {
         max_hold_secs: 3600,
         max_z_overextension: 2.2,
         rationale: "Trend pullback test".into(),
+        setup_grade: strategy::SetupGrade::GradeA,
+        confluence_score_0_100: 78.0,
+        confluence_factors: vec![],
+        consensus_count: 1,
     };
     let timing = evaluate_entry_timing(&sig, &features, &structure, &flow, &regime, now, sig.max_z_overextension);
     assert_eq!(timing.verdict, EntryTimingVerdict::WaitForPullback);
@@ -3693,6 +3709,10 @@ fn fee_to_risk_ratio_and_pre_funding_window_guards() {
         max_hold_secs: 3600,
         signal_expires_at: now + Duration::minutes(30),
         max_z_overextension: 2.0,
+        setup_grade: strategy::SetupGrade::GradeA,
+        confluence_score_0_100: 80.0,
+        confluence_factors: vec![],
+        consensus_count: 1,
     };
     let timing = entry_intelligence::EntryTimingAssessment {
         verdict: EntryTimingVerdict::ExecuteNow,
@@ -5151,9 +5171,9 @@ async fn deep_quant_v3_intelligence_suite_ws_pool_mtf_fvg_sweep_alpha_tournament
     assert!(st_fvg.active_bullish_fvg.is_some(), "Must detect unfilled 3-candle bullish FVG");
     assert!(st_fvg.price_in_bullish_fvg, "Retest holding bullish FVG boundary must set price_in_bullish_fvg");
 
-    // Verify all 6 strategies are registered & liquidity_sweep_reclaim_v1 fires with structure-anchored SL
+    // Verify all 8 strategies are registered & liquidity_sweep_reclaim_v1 fires with structure-anchored SL
     let suite = default_strategy_suite();
-    assert_eq!(suite.len(), 6, "Strategy suite must include all 6 quant strategies");
+    assert_eq!(suite.len(), 8, "Strategy suite must include all 8 mature quant strategies");
     let feats_sweep = quantitative::compute_shared_features(&c_sweep);
     let flow_sweep = order_flow::analyze_order_flow(&[], None, 50_000.0);
     let deriv_sweep = derivatives::analyze_derivatives(
@@ -5355,17 +5375,611 @@ async fn deep_quant_v3_intelligence_suite_ws_pool_mtf_fvg_sweep_alpha_tournament
         "Sideways Short overconfidence ({cal_sideways_short}) must NOT dampen well-calibrated Trending Longs ({cal_trending_long})!"
     );
 
-    // Strategy Evolution exports & restores all 6 baseline champions cleanly
+    // Strategy Evolution exports & restores all 8 baseline champions cleanly
     let mut evo = StrategyEvolutionManager::with_initial_champions();
-    assert_eq!(evo.list_records().len(), 6);
+    assert_eq!(evo.list_records().len(), 8);
     let exported = evo.export_records();
     evo.restore_records(exported);
-    assert_eq!(evo.list_records().len(), 6);
+    assert_eq!(evo.list_records().len(), 8);
 
     // Observatory Snapshot surfaces active_session & self_tuning cleanly
     let snap = rt.observatory_snapshot();
     assert_eq!(snap.learning.session_stats.len(), 4);
     assert_eq!(snap.learning.self_tuning.counterfactuals_analyzed, 0);
 }
+
+#[tokio::test]
+async fn binance_rate_limit_shield_two_way_sync_retry_after_ticker_cache_and_incremental_refresh() {
+    use domain::{PriorityLevel, Symbol};
+    use exchange_adapter::AdaptiveRateLimiter;
+    use uuid::Uuid;
+
+    // 1. Two-way X-MBX-USED-WEIGHT-1M sync: climbs with server header AND resets on :00 UTC minute rollover!
+    let rl = AdaptiveRateLimiter::new(2400, 500);
+    rl.sync_from_header(1850);
+    assert_eq!(rl.used_weight(), 1850);
+    assert!(
+        rl.try_acquire(100, PriorityLevel::P3).is_err(),
+        "P3 scan must be blocked once local+server weight enters reserved P0 band"
+    );
+    assert!(
+        rl.try_acquire(50, PriorityLevel::P0).is_ok(),
+        "P0 Hard SL must still succeed using reserved P0 budget!"
+    );
+    // Binance crosses :00 UTC boundary and header drops from 1900 -> 40
+    rl.sync_from_header(40);
+    assert_eq!(
+        rl.used_weight(),
+        40,
+        "Two-way header sync must immediately reset local counter when Binance starts a new minute!"
+    );
+    assert!(rl.try_acquire(40, PriorityLevel::P3).is_ok());
+
+    // 2. HTTP 429 Retry-After backoff blocks P1-P7 cleanly while preserving P0 Hard SL bypass!
+    rl.record_rate_limit_backoff(15);
+    assert!(
+        rl.cooldown_remaining_ms().unwrap_or(0) > 10_000,
+        "Active Retry-After cooldown must be reported"
+    );
+    assert!(
+        rl.try_acquire(1, PriorityLevel::P3).is_err(),
+        "P3 scanning MUST pause during Retry-After backoff to prevent HTTP 418 IP ban"
+    );
+    assert!(
+        rl.try_acquire(1, PriorityLevel::P1).is_err(),
+        "Non-P0 calls must respect Retry-After backoff"
+    );
+    assert!(
+        rl.try_acquire(1, PriorityLevel::P0).is_ok(),
+        "P0 Hard Stop Loss emergency bypass MUST remain unblocked even during 429 cooldown!"
+    );
+
+    // 3. 25-second 24h Ticker Cache + Incremental Symbol Refresh
+    let mut cfg = EngineConfig::default_paper();
+    let tmp = std::env::temp_dir().join(format!("rl_shield_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    cfg.storage.sqlite_path = tmp.join("engine.db").to_string_lossy().to_string();
+    cfg.storage.parquet_dir = tmp.join("parquet").to_string_lossy().to_string();
+    let store = persistence::SqliteStore::open(&cfg.storage.sqlite_path).unwrap();
+    let parquet = persistence::ParquetHistoricalStore::new(&cfg.storage.parquet_dir, 7).unwrap();
+    let paper = std::sync::Arc::new(exchange_adapter::PaperExchangeAdapter::new(
+        cfg.engine.initial_equity_usdt,
+        &["BTCUSDT".into(), "SOLUSDT".into()],
+    ));
+    let rt = runtime::EngineRuntime::new(cfg, paper.clone(), store, parquet).unwrap();
+
+    let t1 = rt.fetch_24h_tickers_cached(25).await.unwrap();
+    let orig_btc_px = t1
+        .iter()
+        .find(|t| t.symbol.as_str() == "BTCUSDT")
+        .unwrap()
+        .last_price;
+    // Mutate underlying exchange price; cached call within 25s TTL MUST serve cache (0 REST calls!)
+    paper.set_price(&Symbol::new("BTCUSDT"), orig_btc_px + Decimal::new(500, 0));
+    let t2 = rt.fetch_24h_tickers_cached(25).await.unwrap();
+    let cached_btc_px = t2
+        .iter()
+        .find(|t| t.symbol.as_str() == "BTCUSDT")
+        .unwrap()
+        .last_price;
+    assert_eq!(
+        cached_btc_px, orig_btc_px,
+        "25s TTL ticker cache must return cached snapshot without burning 40 REST weight!"
+    );
+    // TTL=0 bypasses cache immediately
+    let t3 = rt.fetch_24h_tickers_cached(0).await.unwrap();
+    let live_btc_px = t3
+        .iter()
+        .find(|t| t.symbol.as_str() == "BTCUSDT")
+        .unwrap()
+        .last_price;
+    assert_eq!(live_btc_px, orig_btc_px + Decimal::new(500, 0));
+
+    // Incremental refresh succeeds cleanly both cold (first call) and warm (second call skips H1 & derivs)
+    let sol = Symbol::new("SOLUSDT");
+    rt.refresh_symbol_data(&sol).await.unwrap();
+    rt.refresh_symbol_data(&sol).await.unwrap();
+    let analysis = rt.analyze_symbol(&sol).unwrap();
+    assert!(analysis.features.last_price > 0.0);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn strategy_maturity_grade_a_b_confluence_consensus_sideways_unblock_and_8_strategies() {
+    use capital_management::{compute_position_sizing_with_kelly, KellyVolContext};
+    use decision::{evaluate_entry_decision_full, TradeAction};
+    use domain::{
+        Candle, ContractSpec, DerivativesMetrics, EngineConfig, MarketRegime, OperationalMode,
+        ScenarioDistribution, Side, Symbol, Timeframe,
+    };
+    use entry_intelligence::{EntryTimingAssessment, EntryTimingVerdict};
+    use execution::decide_entry_order_routing;
+    use opportunity::{HierarchicalScanner, MarketBreadthContext, OpportunityInput};
+    use regime::RegimeAssessment;
+    use strategy::{
+        default_strategy_suite, evaluate_strategy_suite_with_consensus, QuantStrategy, SetupGrade,
+        StrategyContext, StrategyParams, StrategySignal,
+    };
+    use strategy_evolution::StrategyEvolutionManager;
+
+    let now = Utc::now();
+    let sym = Symbol::new("SOLUSDT");
+    let mut cfg = EngineConfig::default_paper();
+    cfg.risk.max_uncertainty_for_entry = 0.50; // matches live adaptive-auto.toml.example
+
+    // 1. All 8 mature strategies + 8 initial Champions in StrategyEvolutionManager
+    let suite = default_strategy_suite();
+    assert_eq!(suite.len(), 8);
+    let ids: Vec<&str> = suite.iter().map(|s| s.id()).collect();
+    assert!(ids.contains(&"momentum_pullback_v1"));
+    assert!(ids.contains(&"volatility_squeeze_expansion_v1"));
+    let evo = StrategyEvolutionManager::with_initial_champions();
+    assert_eq!(evo.list_records().len(), 8);
+
+    // 2. Sideways candidate with preferred_side == None MUST NOT be dropped when inferred_side_map gives a structural cue!
+    let candles_side = simulation::generate_synthetic_candles("SOLUSDT", Timeframe::M5, 60, 100.0, 0.0, 0.003);
+    let liq_side = liquidity::analyze_liquidity(&candles_side, None, 15.0);
+    let pred_sideways_none = prediction::MultiScenarioPrediction {
+        prediction_id: Uuid::new_v4(),
+        symbol: sym.clone(),
+        regime: MarketRegime::Sideways,
+        scenarios: ScenarioDistribution::normalized(0.28, 0.52, 0.20),
+        preferred_side: None,
+        directional_confidence_0_100: 46.0,
+        continuation_score_0_100: 35.0,
+        reversal_score_0_100: 55.0,
+        uncertainty_score: 0.56,
+        price_q10: Decimal::new(98, 0),
+        price_q50: Decimal::new(100, 0),
+        price_q90: Decimal::new(102, 0),
+        estimated_horizon_secs: 1800,
+        valid_until_utc: now + Duration::minutes(15),
+        calibration_multiplier: 1.0,
+        evidence_notes: vec![],
+    };
+    let scanner = HierarchicalScanner::new(cfg.scanner.clone());
+    let mut inferred = HashMap::new();
+    inferred.insert(sym.clone(), Side::Long);
+    let ranked_without_cue = scanner.rank_opportunities_smart_v3(
+        &[OpportunityInput {
+            prediction: pred_sideways_none.clone(),
+            liquidity: liq_side.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.1,
+            relative_strength_vs_btc: 0.5,
+        }],
+        &MarketBreadthContext::default(),
+        &HashMap::new(),
+        None,
+        None,
+        5.0,
+    );
+    assert!(
+        ranked_without_cue.is_empty(),
+        "Legacy v3 without inferred_side_map drops Sideways preferred_side==None"
+    );
+    let ranked_with_cue = scanner.rank_opportunities_smart_v4(
+        &[OpportunityInput {
+            prediction: pred_sideways_none.clone(),
+            liquidity: liq_side.clone(),
+            max_corr_with_open: 0.0,
+            est_rr: 2.1,
+            relative_strength_vs_btc: 0.5,
+        }],
+        &MarketBreadthContext::default(),
+        &HashMap::new(),
+        None,
+        None,
+        Some(&inferred),
+        5.0,
+    );
+    assert_eq!(
+        ranked_with_cue.len(),
+        1,
+        "v4 with inferred_side_map MUST unblock Sideways/Transition pairs so Mean-Reversion/Sweep/Squeeze strategies get evaluated!"
+    );
+    assert_eq!(ranked_with_cue[0].side, Side::Long);
+    assert!(ranked_with_cue[0].rationale.contains("[struct-cue]"));
+
+    // 3. Momentum Pullback (#7) + Multi-Strategy Consensus promotion (with trend_continuation_v1)
+    let candles_up = simulation::generate_synthetic_candles("SOLUSDT", Timeframe::M5, 72, 100.0, 0.0018, 0.0025);
+    let mut feats_up = quantitative::compute_shared_features(&candles_up);
+    feats_up.z_score_from_kalman = 0.25;
+    feats_up.vwap_distance_atr = 0.15;
+    feats_up.relative_volume_rvol = 1.12;
+    let mut st_up = market_structure::analyze_market_structure(&candles_up, &candles_up);
+    st_up.mtf_aligned_long = true;
+    st_up.mtf_15m_bias = market_structure::StructureBias::Bullish;
+    st_up.htf_1h_bias = market_structure::StructureBias::Bullish;
+    st_up.bias = market_structure::StructureBias::Bullish;
+    st_up.bull_trap_detected = false;
+    st_up.momentum_score = 32.0; // would have failed old brittle >= 38 cliff!
+    st_up.rsi_14 = 52.0;
+    st_up.last_candle_bullish = true;
+    st_up.last_candle_body_ratio = 0.62;
+    st_up.pullback_bars_against_trend = 2;
+    let flow_up = order_flow::OrderFlowAnalysis {
+        cvd: 12_000.0,
+        buy_volume: 62_000.0,
+        sell_volume: 50_000.0,
+        ofi: 0.25,
+        aggression_imbalance: 0.22,
+        microprice: feats_up.last_price,
+        absorption_detected: false,
+        whale_trade_count: 1,
+        smart_money_proxy_score: 55.0,
+        anomaly_hypothesis_flag: false,
+        anomaly_note: None,
+    };
+    let deriv_up = derivatives::analyze_derivatives(
+        0.5,
+        &DerivativesMetrics {
+            symbol: sym.clone(),
+            mark_price: Decimal::new(110, 0),
+            index_price: Decimal::new(110, 0),
+            last_price: Decimal::new(110, 0),
+            open_interest: Decimal::new(200_000, 0),
+            open_interest_delta_pct: 2.5,
+            funding_rate: Decimal::new(-2, 4), // favorable carry for Long
+            next_funding_time: now + Duration::hours(4),
+            long_short_ratio: 1.0,
+            basis_bps: 1.0,
+            timestamp: now,
+        },
+        &[],
+    );
+    let liq_up = liquidity::analyze_liquidity(&candles_up, None, 15.0);
+    let reg_trend = RegimeAssessment {
+        regime: MarketRegime::Trending,
+        confidence: 0.80,
+        shock_detected: false,
+        flash_crash_detected: false,
+        extreme_pump_detected: false,
+        shock_magnitude_sigma: 0.7,
+        hmm_probs: feats_up.hmm_probs.clone(),
+        rationale: "Healthy uptrend".into(),
+    };
+    let pred_up = prediction::generate_prediction(
+        &sym,
+        &feats_up,
+        &st_up,
+        &flow_up,
+        &deriv_up,
+        &liq_up,
+        &reg_trend,
+        1.0,
+        900,
+    );
+    let ctx_up = StrategyContext {
+        symbol: &sym,
+        features: &feats_up,
+        structure: &st_up,
+        flow: &flow_up,
+        derivs: &deriv_up,
+        liquidity: &liq_up,
+        regime: &reg_trend,
+        prediction: &pred_up,
+        signal_half_life_secs: 900,
+    };
+    let pb_sig = suite
+        .iter()
+        .find(|s| s.id() == "momentum_pullback_v1")
+        .unwrap()
+        .evaluate(&ctx_up)
+        .expect("momentum_pullback_v1 MUST fire on healthy 1H/15m uptrend pullback resumption");
+    assert_eq!(pb_sig.side, Side::Long);
+    assert_eq!(pb_sig.setup_grade, SetupGrade::GradeA);
+
+    let consensus_sig = evaluate_strategy_suite_with_consensus(&suite, &ctx_up)
+        .expect("Multi-strategy consensus suite MUST select winning Long signal");
+    assert!(
+        consensus_sig.consensus_count >= 2,
+        "Expected >= 2 strategies agreeing (trend_continuation + momentum_pullback + vwap_fvg), got {}",
+        consensus_sig.consensus_count
+    );
+    assert!(consensus_sig.rationale.contains("Consensus"));
+
+    // 4. Volatility Squeeze Expansion (#8) catches bar-1 breakout even while regime is still Sideways!
+    let mut feats_sq = feats_up.clone();
+    feats_sq.bb_width_percentile = 0.14;
+    feats_sq.atr_percentile = 0.30;
+    feats_sq.relative_volume_rvol = 1.45;
+    feats_sq.kalman_velocity = 0.002;
+    let reg_sq = RegimeAssessment {
+        regime: MarketRegime::Sideways,
+        confidence: 0.75,
+        shock_detected: false,
+        flash_crash_detected: false,
+        extreme_pump_detected: false,
+        shock_magnitude_sigma: 0.6,
+        hmm_probs: feats_sq.hmm_probs.clone(),
+        rationale: "Tight range before release".into(),
+    };
+    let ctx_sq = StrategyContext {
+        symbol: &sym,
+        features: &feats_sq,
+        structure: &st_up,
+        flow: &flow_up,
+        derivs: &deriv_up,
+        liquidity: &liq_up,
+        regime: &reg_sq,
+        prediction: &pred_sideways_none,
+        signal_half_life_secs: 900,
+    };
+    let sq_sig = suite
+        .iter()
+        .find(|s| s.id() == "volatility_squeeze_expansion_v1")
+        .unwrap()
+        .evaluate(&ctx_sq)
+        .expect("volatility_squeeze_expansion_v1 MUST trigger on tight BB/ATR compression expansion bar");
+    assert_eq!(sq_sig.side, Side::Long);
+
+    // 5. Post-breakout 1..=3 bar retest detection in market-structure!
+    let mut retest_candles: Vec<Candle> = (0..22)
+        .map(|i| {
+            let t = now - Duration::minutes((25 - i) as i64 * 5);
+            Candle {
+                symbol: sym.clone(),
+                timeframe: Timeframe::M5,
+                open_time: t,
+                close_time: t + Duration::minutes(5),
+                open: Decimal::new(1000, 1),
+                high: Decimal::new(1010, 1),
+                low: Decimal::new(992, 1),
+                close: Decimal::new(1002, 1),
+                volume: Decimal::new(1000, 0),
+                quote_volume: Decimal::new(100_000, 0),
+                trades: 80,
+                is_closed: true,
+            }
+        })
+        .collect();
+    // Bar 22: closed-bar breakout above 101.0 -> 103.0
+    let t22 = now - Duration::minutes(10);
+    retest_candles.push(Candle {
+        open_time: t22,
+        close_time: t22 + Duration::minutes(5),
+        open: Decimal::new(1005, 1),
+        high: Decimal::new(1035, 1),
+        low: Decimal::new(1004, 1),
+        close: Decimal::new(1030, 1),
+        volume: Decimal::new(2200, 0),
+        ..retest_candles[0].clone()
+    });
+    // Bar 23: clean retest dipping to 101.2 (within 0.40 ATR of 101.0) and closing above at 102.4!
+    let t23 = now - Duration::minutes(5);
+    retest_candles.push(Candle {
+        open_time: t23,
+        close_time: t23 + Duration::minutes(5),
+        open: Decimal::new(1028, 1),
+        high: Decimal::new(1030, 1),
+        low: Decimal::new(1012, 1),
+        close: Decimal::new(1024, 1),
+        volume: Decimal::new(1400, 0),
+        ..retest_candles[0].clone()
+    });
+    let st_retest = market_structure::analyze_market_structure(&retest_candles, &retest_candles);
+    assert!(
+        st_retest.recent_breakout_retest_long,
+        "Closed-bar breakout followed by hold retest MUST set recent_breakout_retest_long!"
+    );
+
+    // 6. Cross-Strategy Conflict Arbiter rejects ambiguous opposing tug-of-war!
+    struct MockStrat {
+        id: &'static str,
+        side: Side,
+        conf: f64,
+    }
+    impl QuantStrategy for MockStrat {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn allowed_regimes(&self) -> &[MarketRegime] {
+            &[MarketRegime::Trending]
+        }
+        fn params(&self) -> &StrategyParams {
+            static P: std::sync::OnceLock<StrategyParams> = std::sync::OnceLock::new();
+            P.get_or_init(StrategyParams::default)
+        }
+        fn evaluate(&self, ctx: &StrategyContext<'_>) -> Option<StrategySignal> {
+            Some(StrategySignal {
+                strategy_id: self.id.into(),
+                symbol: ctx.symbol.clone(),
+                side: self.side,
+                regime: MarketRegime::Trending,
+                entry_price: Decimal::new(100, 0),
+                suggested_hard_sl: if self.side == Side::Long {
+                    Decimal::new(98, 0)
+                } else {
+                    Decimal::new(102, 0)
+                },
+                confidence_0_100: 65.0,
+                signal_expires_at: Utc::now() + Duration::minutes(15),
+                max_hold_secs: 3600,
+                max_z_overextension: 2.2,
+                rationale: "mock".into(),
+                setup_grade: SetupGrade::GradeB,
+                confluence_score_0_100: self.conf,
+                confluence_factors: vec![],
+                consensus_count: 1,
+            })
+        }
+    }
+    let conflicting_suite: Vec<Box<dyn QuantStrategy>> = vec![
+        Box::new(MockStrat { id: "m_long", side: Side::Long, conf: 68.0 }),
+        Box::new(MockStrat { id: "m_short", side: Side::Short, conf: 65.0 }),
+    ];
+    assert!(
+        evaluate_strategy_suite_with_consensus(&conflicting_suite, &ctx_up).is_none(),
+        "Ambiguous opposing-side strategy conflict (margin 3 < 12) MUST return None!"
+    );
+    // Two GradeB strategies on SAME side (66 + 8 = 74 >= 72) promote GradeB -> GradeA!
+    let agreeing_suite: Vec<Box<dyn QuantStrategy>> = vec![
+        Box::new(MockStrat { id: "m_long_1", side: Side::Long, conf: 66.0 }),
+        Box::new(MockStrat { id: "m_long_2", side: Side::Long, conf: 64.0 }),
+    ];
+    let promoted = evaluate_strategy_suite_with_consensus(&agreeing_suite, &ctx_up)
+        .expect("Agreeing GradeB strategies must combine cleanly");
+    assert_eq!(promoted.consensus_count, 2);
+    assert_eq!(
+        promoted.setup_grade,
+        SetupGrade::GradeA,
+        "Multi-strategy consensus (+8) must promote 66 -> 74 (GradeA)!"
+    );
+
+    // 7. Decision Gate: GradeB passes Opportunity (with Sideways relief for MR/Sweep),
+    //    is BLOCKED in Selective mode (`GRADE_B_BLOCKED_IN_CAUTIOUS_MODE`), and shock still blocks unconditionally!
+    let learning = AdaptiveLearningEngine::new();
+    let timing_ok = EntryTimingAssessment {
+        verdict: EntryTimingVerdict::ExecuteNow,
+        ideal_entry_price: Decimal::new(100, 0),
+        overextension_z: 0.3,
+        reason: "ok".into(),
+        thesis: Some(domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "mean_reversion_range_v1".into(),
+            regime_at_entry: MarketRegime::Sideways,
+            rationale: "ok".into(),
+            structural_invalidation_price: Decimal::new(98, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: -0.25,
+            max_hold_secs: 3600,
+            created_at: now,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: vec![],
+        }),
+    };
+    let mut mr_grade_b = pb_sig.clone();
+    mr_grade_b.strategy_id = "mean_reversion_range_v1".into();
+    mr_grade_b.regime = MarketRegime::Sideways;
+    mr_grade_b.setup_grade = SetupGrade::GradeB;
+    mr_grade_b.confluence_score_0_100 = 66.0;
+
+    let dec_opp = evaluate_entry_decision_full(
+        &sym,
+        OperationalMode::Opportunity,
+        &cfg.risk,
+        Some(&mr_grade_b),
+        Some(&timing_ok),
+        &pred_sideways_none, // raw unc=0.56 (>0.50), but Sideways range relief lowers eff unc <= 0.48!
+        &liq_side,
+        &learning,
+        Decimal::new(20, 1),
+        1.0,
+        2.0,
+        5.0,
+        Some(180.0),
+        Some(3600),
+    );
+    assert_eq!(
+        dec_opp.action,
+        TradeAction::EnterLong,
+        "Valid Sideways MR GradeB with clean confluence must pass Opportunity mode (got {}: {})",
+        dec_opp.reason_code,
+        dec_opp.explanation
+    );
+
+    let dec_sel = evaluate_entry_decision_full(
+        &sym,
+        OperationalMode::Selective,
+        &cfg.risk,
+        Some(&mr_grade_b),
+        Some(&timing_ok),
+        &pred_up,
+        &liq_side,
+        &learning,
+        Decimal::new(20, 1),
+        1.0,
+        2.0,
+        5.0,
+        Some(180.0),
+        Some(3600),
+    );
+    assert_eq!(dec_sel.action, TradeAction::Wait);
+    assert_eq!(
+        dec_sel.reason_code, "GRADE_B_BLOCKED_IN_CAUTIOUS_MODE",
+        "Grade B probes MUST be blocked during Selective/Defensive cautious modes!"
+    );
+
+    // Shocked prediction MUST STILL be blocked by HIGH_UNCERTAINTY_WAIT even for Sideways MR!
+    let mut pred_shocked = pred_sideways_none.clone();
+    pred_shocked.uncertainty_score = 0.72;
+    pred_shocked
+        .evidence_notes
+        .push("Market shock elevates prediction uncertainty".into());
+    let dec_shock = evaluate_entry_decision_full(
+        &sym,
+        OperationalMode::Opportunity,
+        &cfg.risk,
+        Some(&mr_grade_b),
+        Some(&timing_ok),
+        &pred_shocked,
+        &liq_side,
+        &learning,
+        Decimal::new(20, 1),
+        1.0,
+        2.0,
+        5.0,
+        Some(180.0),
+        Some(3600),
+    );
+    assert_eq!(dec_shock.action, TradeAction::Wait);
+    assert_eq!(dec_shock.reason_code, "HIGH_UNCERTAINTY_WAIT");
+
+    // 8. GradeA (1.0x) vs GradeB (0.65x) Position Sizing strictly compresses risk on GradeB!
+    let spec = ContractSpec::default_usdt_perp("SOLUSDT");
+    let k_a = KellyVolContext::quarter_kelly(0.58, 2.2, 0.008)
+        .with_setup_grade_scale(SetupGrade::GradeA.risk_scale());
+    let k_b = KellyVolContext::quarter_kelly(0.58, 2.2, 0.008)
+        .with_setup_grade_scale(SetupGrade::GradeB.risk_scale());
+    let sz_a = compute_position_sizing_with_kelly(
+        Decimal::new(1_000, 0),
+        Decimal::new(1_000, 0),
+        Decimal::new(100, 0),
+        Decimal::new(98, 0),
+        0.01,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+        Some(k_a),
+    )
+    .unwrap();
+    let sz_b = compute_position_sizing_with_kelly(
+        Decimal::new(1_000, 0),
+        Decimal::new(1_000, 0),
+        Decimal::new(100, 0),
+        Decimal::new(98, 0),
+        0.01,
+        OperationalMode::Opportunity,
+        0,
+        &cfg.risk,
+        &spec,
+        Some(k_b),
+    )
+    .unwrap();
+    assert!(
+        sz_b.notional_usdt < sz_a.notional_usdt && sz_b.risk_usdt < sz_a.risk_usdt,
+        "Grade B (0.65x) notional {} / risk {} MUST be strictly smaller than Grade A notional {} / risk {}",
+        sz_b.notional_usdt,
+        sz_b.risk_usdt,
+        sz_a.notional_usdt,
+        sz_a.risk_usdt
+    );
+
+    // 9. Smart Execution Routing for new strategies
+    assert!(
+        decide_entry_order_routing("liquidity_sweep_reclaim_v1", 2.0, 0.008, false)
+            .prefer_maker_limit,
+        "Calm liquidity sweep reclaim must route via Post-Only Maker GTX"
+    );
+    assert!(
+        !decide_entry_order_routing("volatility_squeeze_expansion_v1", 2.0, 0.008, false)
+            .prefer_maker_limit,
+        "Urgent volatility squeeze expansion breakout must route immediately via Taker Market"
+    );
+}
+
+
 
 

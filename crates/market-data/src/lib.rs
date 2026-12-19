@@ -53,6 +53,10 @@ impl<T> RingBuffer<T> {
         self.buf.iter()
     }
 
+    pub fn iter_mut(&mut self) -> std::collections::vec_deque::IterMut<'_, T> {
+        self.buf.iter_mut()
+    }
+
     pub fn as_vec(&self) -> Vec<T>
     where
         T: Clone,
@@ -336,15 +340,24 @@ impl MarketDataStore {
             .candles_by_tf
             .entry(candle.timeframe)
             .or_insert_with(|| RingBuffer::new(candle_cap));
-        // Replace in-place when updating the SAME forming candle (`open_time` matches),
-        // preventing 250ms Binance WS kline ticks from flooding the RingBuffer with duplicates!
-        // Clamp freshness timestamp to `now` so forming candles whose `close_time` is up to +5m/+1h
-        // in the future NEVER blind stale-data detection if the feed freezes!
+        // Strict monotonic `open_time` deduplication:
+        // - If `open_time` matches the latest bar -> update in-place (handles 250ms WS forming ticks)
+        // - If `open_time < last.open_time` -> update matching historical bar in-place if present,
+        //   and NEVER append older candles out-of-order after newer ones (critical for incremental REST refreshes!)
         let clamped_ts = candle.close_time.min(Utc::now());
         if let Some(last) = buf.latest_mut() {
             if last.open_time == candle.open_time {
                 *last = candle.clone();
                 state.last_update_utc = clamped_ts;
+                return Ok(());
+            }
+            if candle.open_time < last.open_time {
+                for existing in buf.iter_mut().rev().take(16) {
+                    if existing.open_time == candle.open_time {
+                        *existing = candle.clone();
+                        break;
+                    }
+                }
                 return Ok(());
             }
         }

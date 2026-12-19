@@ -183,6 +183,13 @@ pub struct KellyVolContext {
     pub target_bar_vol: f64,
     /// Current conditional forecast volatility (e.g. max(GARCH(1,1), EWMA, Yang-Zhang)).
     pub current_forecast_vol: f64,
+    /// Setup quality scale (`1.0` for Grade A, `0.65` for Grade B reduced-risk probe; strictly `<= 1.0`).
+    #[serde(default = "default_grade_risk_scale")]
+    pub setup_grade_risk_scale: f64,
+}
+
+fn default_grade_risk_scale() -> f64 {
+    1.0
 }
 
 impl KellyVolContext {
@@ -193,7 +200,14 @@ impl KellyVolContext {
             kelly_fraction_mult: 0.25,
             target_bar_vol: 0.008,
             current_forecast_vol: forecast_vol,
+            setup_grade_risk_scale: 1.0,
         }
+    }
+
+    /// Applies Setup Grade scaling (`GradeA = 1.0`, `GradeB = 0.65`) strictly `<= 1.0` (can ONLY reduce risk!).
+    pub fn with_setup_grade_scale(mut self, scale: f64) -> Self {
+        self.setup_grade_risk_scale = scale.clamp(0.25, 1.0);
+        self
     }
 
     /// Tier-aware Kelly & Volatility Targeting:
@@ -219,6 +233,7 @@ impl KellyVolContext {
             kelly_fraction_mult: if use_half_kelly { 0.50 } else { 0.25 },
             target_bar_vol: if use_half_kelly { 0.011 } else { 0.008 },
             current_forecast_vol: forecast_vol,
+            setup_grade_risk_scale: 1.0,
         }
     }
 }
@@ -330,12 +345,18 @@ pub fn compute_position_sizing_with_kelly(
         _ => Decimal::new(25, 2),
     };
 
-    // Continuous Volatility Targeting (when KellyVolContext supplies GARCH/EWMA vol) or tiered fallback
+    // Continuous Volatility Targeting & Setup Grade Scaling (`GradeA = 1.0`, `GradeB = 0.65`)
+    let grade_scale_f64 = kelly_ctx
+        .map(|k| k.setup_grade_risk_scale.clamp(0.25, 1.0))
+        .unwrap_or(1.0);
+    let grade_mult = Decimal::from_f64(grade_scale_f64)
+        .unwrap_or(Decimal::ONE)
+        .round_dp(3);
     let (vol_mult, kelly_risk_suggested) = if let Some(kctx) = kelly_ctx {
         let f_kelly = fractional_kelly_risk_fraction(
             kctx.calibrated_win_prob,
             kctx.expected_rr,
-            kctx.kelly_fraction_mult,
+            kctx.kelly_fraction_mult * grade_scale_f64,
         );
         if f_kelly <= 0.0 {
             return Err(DomainError::RiskViolation(format!(
@@ -365,7 +386,7 @@ pub fn compute_position_sizing_with_kelly(
     };
 
     let base_effective_risk_pct =
-        (profile.effective_max_risk_per_trade_pct * mode_mult * streak_mult * vol_mult)
+        (profile.effective_max_risk_per_trade_pct * mode_mult * streak_mult * vol_mult * grade_mult)
             .min(profile.effective_max_risk_per_trade_pct)
             .min(limits.max_risk_per_trade_pct);
     // Modulate by Fractional Kelly strictly INSIDE the tier & immutable Hard Risk cap!
@@ -439,9 +460,9 @@ pub fn compute_position_sizing_with_kelly(
         let bumped_notional = bumped_qty * entry_price;
         let bumped_risk_pct =
             (bumped_qty * effective_sl_dist / equity_usdt) * Decimal::new(100, 0);
-        let tier_bump_cap = (profile.effective_max_risk_per_trade_pct * streak_mult)
+        let tier_bump_cap = (profile.effective_max_risk_per_trade_pct * streak_mult * grade_mult)
             .min(limits.max_risk_per_trade_pct)
-            .max(Decimal::ONE);
+            .max(Decimal::ONE * grade_mult);
         if bumped_notional <= max_notional && bumped_risk_pct <= tier_bump_cap {
             rounded_qty = bumped_qty;
             bumped_to_min_notional = true;
@@ -503,12 +524,13 @@ pub fn compute_position_sizing_with_kelly(
         capital_tier: profile.tier,
         partial_exit_mode,
         notes: format!(
-            "Tier={:?} Mode={:?} streak={} lev={}x vol_mult={} partial={:?} (SL dist {:.2}%, liq buffer {:.1}%)",
+            "Tier={:?} Mode={:?} streak={} lev={}x vol_mult={} grade_scale={} partial={:?} (SL dist {:.2}%, liq buffer {:.1}%)",
             profile.tier,
             mode,
             losing_streak,
             leverage,
             vol_mult,
+            grade_mult,
             partial_exit_mode,
             sl_dist_pct * Decimal::new(100, 0),
             est_liq_dist_pct

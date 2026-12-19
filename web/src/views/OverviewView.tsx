@@ -344,7 +344,22 @@ export const OverviewView: React.FC<Props> = ({
                             </button>{' '}
                             <span className={`tag ${c.side === 'LONG' ? 'emerald' : 'scarlet'}`}>{c.side}</span>
                           </td>
-                          <td className="mono" style={{ fontSize: '0.73rem' }}>{c.strategy_id}</td>
+                          <td className="mono" style={{ fontSize: '0.73rem' }}>
+                            <div>{c.strategy_id}</div>
+                            <div style={{ display: 'flex', gap: 4, marginTop: 2, flexWrap: 'wrap' }}>
+                              {c.setup_grade && (
+                                <span className={`tag ${c.setup_grade === 'grade_a' ? 'emerald' : 'amber'}`}>
+                                  {c.setup_grade === 'grade_a' ? 'GRADE A' : 'GRADE B 0.65×'}
+                                </span>
+                              )}
+                              {c.confluence_score !== undefined && c.confluence_score > 0 && (
+                                <span className="tag cobalt">{c.confluence_score.toFixed(0)}/100</span>
+                              )}
+                              {(c.consensus_count ?? 1) >= 2 && (
+                                <span className="tag emerald">{c.consensus_count}× Consensus</span>
+                              )}
+                            </div>
+                          </td>
                           <td className={`mono text-right ${c.net_ev_r >= 0 ? 'ink-emerald' : 'ink-scarlet'}`}>
                             {fmtSigned(c.net_ev_r, 2, 'R')}
                           </td>
@@ -640,6 +655,19 @@ export const OverviewView: React.FC<Props> = ({
                           <span className={`tag ${ev.preferred_side === 'LONG' ? 'emerald' : 'scarlet'}`}>
                             {ev.preferred_side}
                           </span>
+                        )}
+                        {ev.setup_grade && (
+                          <span className={`tag ${ev.setup_grade === 'grade_a' ? 'emerald' : 'amber'}`}>
+                            {ev.setup_grade === 'grade_a' ? 'GRADE A' : 'GRADE B 0.65×'}
+                          </span>
+                        )}
+                        {ev.confluence_score !== null && ev.confluence_score !== undefined && (
+                          <span className="mono ink-cobalt" style={{ fontSize: '0.74rem' }}>
+                            Conf {ev.confluence_score.toFixed(0)}/100
+                          </span>
+                        )}
+                        {(ev.consensus_count ?? 1) >= 2 && (
+                          <span className="tag emerald">{ev.consensus_count}× Consensus</span>
                         )}
                         <span className="mono ink-secondary" style={{ fontSize: '0.76rem' }}>
                           {tr(lang, 'Keyakinan', 'Conf')} {ev.confidence.toFixed(0)}%

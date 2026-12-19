@@ -86,6 +86,11 @@ pub trait ExchangeAdapter: Send + Sync {
         0
     }
 
+    /// Returns remaining HTTP 429 `Retry-After` cooldown in ms when the adapter is backing off.
+    fn rate_limit_cooldown_ms(&self) -> Option<u64> {
+        None
+    }
+
     /// Fetches recent realized fills (`userTrades`) for `symbol` since `since_ms` (for exact
     /// reconciliation of exchange-side Hard SL, Trailing SL, and Windfall TP Ceiling closes).
     async fn fetch_recent_symbol_fills(

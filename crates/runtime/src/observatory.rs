@@ -18,6 +18,7 @@ use reconciliation::ReconciliationReport;
 use rust_decimal::Decimal;
 use self_healing::HealingActionRecord;
 use serde::{Deserialize, Serialize};
+use strategy::SetupGrade;
 use strategy_evolution::StrategyCandidateRecord;
 use utoipa::ToSchema;
 
@@ -104,15 +105,30 @@ pub struct CandidatePipelineTrace {
     pub oi_delta_pct: Option<f64>,
     #[serde(default)]
     pub alpha_vs_btc_pct: Option<f64>,
+    /// Setup quality grade (`grade_a` = 100% size, `grade_b` = 65% probe).
+    #[serde(default)]
+    pub setup_grade: Option<SetupGrade>,
+    /// Objective multi-factor confluence score `[0, 100]`.
+    #[serde(default)]
+    pub confluence_score: Option<f64>,
+    /// Number of distinct strategies agreeing on this side (`>= 2` = Multi-Strategy Consensus).
+    #[serde(default)]
+    pub consensus_count: Option<u8>,
 }
 
-/// One approved setup competing inside Full-Cycle Tournament Selection (Deep Quant v3).
+/// One approved setup competing inside Full-Cycle Tournament Selection (Deep Quant v3/v4).
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct TournamentContenderSummary {
     pub rank: usize,
     pub symbol: Symbol,
     pub side: Side,
     pub strategy_id: String,
+    #[serde(default)]
+    pub setup_grade: SetupGrade,
+    #[serde(default)]
+    pub confluence_score: f64,
+    #[serde(default = "default_contender_consensus")]
+    pub consensus_count: u8,
     pub net_ev_r: f64,
     pub fused_score: f64,
     pub estimated_rr: Decimal,
@@ -125,6 +141,10 @@ pub struct TournamentContenderSummary {
     pub tournament_score: f64,
     pub selected: bool,
     pub outcome: String,
+}
+
+fn default_contender_consensus() -> u8 {
+    1
 }
 
 /// Summary of Full-Cycle Tournament Selection explaining WHY the #1 setup beat runner-ups.

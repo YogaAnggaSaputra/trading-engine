@@ -86,6 +86,10 @@ fn crisis_02_altcoin_extreme_pump_blocked_by_antifomo() {
         max_hold_secs: 3600,
         max_z_overextension: 2.2,
         rationale: "Synthetic pump test".into(),
+        setup_grade: strategy::SetupGrade::GradeA,
+        confluence_score_0_100: 78.0,
+        confluence_factors: vec![],
+        consensus_count: 1,
     };
 
     let timing = evaluate_entry_timing(&sig, &features, &structure, &flow, &regime, Utc::now(), 2.2);

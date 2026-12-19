@@ -7,7 +7,7 @@ use prediction::MultiScenarioPrediction;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
-use strategy::StrategySignal;
+use strategy::{is_range_or_reversal_strategy, SetupGrade, StrategySignal, GRADE_B_CONFLUENCE_MIN};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -117,21 +117,51 @@ pub fn evaluate_entry_decision_full(
         );
     }
 
-    // 2. Uncertainty Intelligence Gate
+    // 2. Uncertainty Intelligence Gate (with Strategy-Aware Sideways/Transition Adjustment)
+    // Preserves ALL shock, liquidity-trap, Hawkes cascade, and trend-flow conflict penalties unconditionally,
+    // while preventing Sideways/Transition range/sweep/squeeze strategies from being falsely blocked solely
+    // because the 3-state directional prior assigns high weight to `sideways_consolidation`.
     let max_uncert = if mode == OperationalMode::Selective {
         limits.max_uncertainty_for_entry * 0.85
     } else {
         limits.max_uncertainty_for_entry
     };
-    if prediction.uncertainty_score > max_uncert {
+    let has_hard_uncertainty_penalty = prediction.evidence_notes.iter().any(|n| {
+        n.contains("Market shock")
+            || n.contains("microstructure/liquidity uncertainty")
+            || n.contains("liquidation cascade")
+            || n.contains("Signal conflict")
+    });
+    let eff_uncertainty = if let Some(sig) = signal {
+        if is_range_or_reversal_strategy(&sig.strategy_id)
+            && matches!(
+                sig.regime,
+                domain::MarketRegime::Sideways | domain::MarketRegime::Transition
+            )
+            && prediction.scenarios.sideways_consolidation >= 0.40
+            && !has_hard_uncertainty_penalty
+            && sig.confluence_score_0_100 >= GRADE_B_CONFLUENCE_MIN
+        {
+            let conf_factor =
+                ((sig.confluence_score_0_100 - GRADE_B_CONFLUENCE_MIN) / 44.0).clamp(0.0, 1.0);
+            let sideways_relief = 0.08 + 0.10 * conf_factor; // bounded max 0.18 relief when zero shock/trap/conflict
+            (prediction.uncertainty_score - sideways_relief).max(0.18)
+        } else {
+            prediction.uncertainty_score
+        }
+    } else {
+        prediction.uncertainty_score
+    };
+    if eff_uncertainty > max_uncert {
         return make_wait(
             "HIGH_UNCERTAINTY_WAIT",
             format!(
                 "Uncertainty {:.2} exceeds threshold {:.2}; choosing WAIT over low-conviction bet",
-                prediction.uncertainty_score, max_uncert
+                eff_uncertainty, max_uncert
             ),
             serde_json::json!({
                 "uncertainty": prediction.uncertainty_score,
+                "effective_uncertainty": eff_uncertainty,
                 "max_uncertainty": max_uncert,
                 "notes": prediction.evidence_notes
             }),
@@ -228,6 +258,22 @@ pub fn evaluate_entry_decision_full(
             serde_json::json!({ "strategy_id": sig.strategy_id }),
         );
     }
+    // Grade B reduced-risk probes are ONLY permitted in healthy Opportunity mode;
+    // during Selective / Defensive modes (drawdown or losing streak), enforce Grade A exclusively!
+    if sig.setup_grade == SetupGrade::GradeB && mode != OperationalMode::Opportunity {
+        return make_wait(
+            "GRADE_B_BLOCKED_IN_CAUTIOUS_MODE",
+            format!(
+                "Grade B setup (confluence {:.0}/100) deferred in {:?} mode; only Grade A entries allowed until recovery",
+                sig.confluence_score_0_100, mode
+            ),
+            serde_json::json!({
+                "mode": mode,
+                "setup_grade": sig.setup_grade,
+                "confluence_score": sig.confluence_score_0_100
+            }),
+        );
+    }
 
     // 5. Entry Timing Intelligence Gate
     let Some(t) = timing else {
@@ -264,25 +310,46 @@ pub fn evaluate_entry_decision_full(
         );
     }
 
-    // 7. Weighted Evidence Fusion with regime-conditioned adaptive weight
+    // 7. Weighted Evidence Fusion blending Bayesian directional conviction + Multi-Factor Confluence
+    //    (eliminates the triple-penalty trap while preserving strict mode-tiered quality gates!).
     let perf_weight = learning.performance_weight(&sig.strategy_id, sig.regime);
-    let liq_factor = (1.0 - (liquidity.spread_bps / 50.0)).clamp(0.5, 1.0);
-    let fused_score = (prediction.directional_confidence_0_100 * perf_weight * liq_factor).clamp(0.0, 100.0);
+    let liq_factor = (1.0 - (liquidity.spread_bps / 100.0)).clamp(0.75, 1.0);
+    let blended_signal_strength = if is_range_or_reversal_strategy(&sig.strategy_id)
+        && matches!(
+            sig.regime,
+            domain::MarketRegime::Sideways | domain::MarketRegime::Transition
+        )
+    {
+        prediction.directional_confidence_0_100 * 0.35 + sig.confluence_score_0_100 * 0.65
+    } else {
+        prediction.directional_confidence_0_100 * 0.50 + sig.confluence_score_0_100 * 0.50
+    };
+    let fused_score = (blended_signal_strength * perf_weight * liq_factor).clamp(0.0, 100.0);
 
     let min_fused = match mode {
-        OperationalMode::Opportunity => 52.0,
-        OperationalMode::Selective => 65.0,
-        OperationalMode::Defensive => 72.0,
+        OperationalMode::Opportunity => 50.0,
+        OperationalMode::Selective => 62.0,
+        OperationalMode::Defensive => 70.0,
         _ => 101.0,
     };
     if fused_score < min_fused {
         return make_wait(
             "FUSED_SCORE_BELOW_THRESHOLD",
             format!(
-                "Fused evidence score {:.1}/100 below {:?} mode threshold {:.1}",
-                fused_score, mode, min_fused
+                "Fused evidence score {:.1}/100 (conf={:.0}, confluence={:.0}) below {:?} mode threshold {:.1}",
+                fused_score,
+                prediction.directional_confidence_0_100,
+                sig.confluence_score_0_100,
+                mode,
+                min_fused
             ),
-            serde_json::json!({ "fused_score": fused_score, "min_fused": min_fused, "perf_weight": perf_weight }),
+            serde_json::json!({
+                "fused_score": fused_score,
+                "min_fused": min_fused,
+                "perf_weight": perf_weight,
+                "setup_grade": sig.setup_grade,
+                "confluence_score": sig.confluence_score_0_100
+            }),
         );
     }
 
@@ -297,24 +364,32 @@ pub fn evaluate_entry_decision_full(
         action,
         reason_code: "APPROVED_FOR_RISK_GATEWAY".into(),
         explanation: format!(
-            "{} via {} | Fused={:.1}/100 | R:R={:.2} | Cost={:.1}bps | {}",
+            "{} [{}] via {} | Fused={:.1}/100 (Confluence={:.0}, {}x) | R:R={:.2} | Cost={:.1}bps | {}",
             sig.side,
+            sig.setup_grade.label(),
             sig.strategy_id,
             fused_score,
+            sig.confluence_score_0_100,
+            sig.consensus_count,
             estimated_rr.to_f64().unwrap_or(0.0),
             total_roundtrip_cost_bps,
             sig.rationale
         ),
         fused_score_0_100: fused_score,
-        uncertainty_score: prediction.uncertainty_score,
+        uncertainty_score: eff_uncertainty,
         strategy_id: Some(sig.strategy_id.clone()),
         thesis: t.thesis.clone(),
         attribution: serde_json::json!({
             "strategy_id": sig.strategy_id,
+            "setup_grade": sig.setup_grade,
+            "confluence_score": sig.confluence_score_0_100,
+            "confluence_factors": sig.confluence_factors,
+            "consensus_count": sig.consensus_count,
             "regime": sig.regime,
             "perf_weight": perf_weight,
             "confidence": prediction.directional_confidence_0_100,
             "uncertainty": prediction.uncertainty_score,
+            "effective_uncertainty": eff_uncertainty,
             "estimated_rr": estimated_rr,
             "total_cost_bps": total_roundtrip_cost_bps,
             "scenarios": prediction.scenarios,

@@ -8,7 +8,7 @@ use rust_decimal::prelude::FromPrimitive;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use strategy::StrategySignal;
+use strategy::{SetupGrade, StrategySignal, GRADE_A_CONFLUENCE_MIN};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -48,6 +48,14 @@ pub struct PendingPullbackSetup {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub rationale: String,
+    #[serde(default)]
+    pub setup_grade: SetupGrade,
+    #[serde(default = "default_pb_confluence")]
+    pub confluence_score_0_100: f64,
+}
+
+fn default_pb_confluence() -> f64 {
+    GRADE_A_CONFLUENCE_MIN
 }
 
 /// Strictly bounded Stateful Pullback Trigger Queue (max 16 symbols -> O(1) RAM on 2-core VPS).
@@ -125,6 +133,8 @@ impl PullbackWatchlist {
                 created_at: now,
                 expires_at: signal.signal_expires_at,
                 rationale: signal.rationale.clone(),
+                setup_grade: signal.setup_grade,
+                confluence_score_0_100: signal.confluence_score_0_100,
             },
         );
     }
@@ -202,6 +212,13 @@ impl PullbackWatchlist {
             && signed_z <= setup.max_z_overextension * 0.72
         {
             self.pending.remove(symbol);
+            // Confirmed retest bounce adds +4 confluence points (can promote GradeB -> GradeA!)
+            let boosted_conf = (setup.confluence_score_0_100 + 4.0).clamp(0.0, 100.0);
+            let final_grade = if boosted_conf >= GRADE_A_CONFLUENCE_MIN {
+                SetupGrade::GradeA
+            } else {
+                setup.setup_grade
+            };
             return Some(StrategySignal {
                 strategy_id: format!("{}_pullback", setup.strategy_id),
                 symbol: setup.symbol,
@@ -217,6 +234,10 @@ impl PullbackWatchlist {
                     "Confirmed closed-bar pullback/VWAP retest near {} (RVOL {:.2}x, flow {:+.2}) | origin: {}",
                     setup.trigger_price, features.relative_volume_rvol, aligned_flow, setup.rationale
                 ),
+                setup_grade: final_grade,
+                confluence_score_0_100: boosted_conf,
+                confluence_factors: vec!["Confirmed closed-bar pullback/VWAP retest (+4)".into()],
+                consensus_count: 1,
             });
         }
 

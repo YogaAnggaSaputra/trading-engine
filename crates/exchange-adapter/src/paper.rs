@@ -244,10 +244,16 @@ impl ExchangeAdapter for PaperExchangeAdapter {
         let base_px = *st.prices.get(symbol).unwrap_or(&Decimal::new(100, 0));
         let now = Utc::now();
         let step_secs = timeframe.secs();
+        // Snap synthetic candle timestamps to exact Binance timeframe boundaries (e.g. k * 300s)
+        // so repeated refreshes update the latest bar in-place instead of appending 20ms phantom duplicates.
+        let anchor_secs = (now.timestamp() / step_secs) * step_secs;
+        let anchor = chrono::TimeZone::timestamp_opt(&Utc, anchor_secs, 0)
+            .single()
+            .unwrap_or(now);
         let mut out = Vec::with_capacity(limit);
         for i in 0..limit {
             let offset = (limit - i) as i64;
-            let open_t = now - Duration::seconds(offset * step_secs);
+            let open_t = anchor - Duration::seconds(offset * step_secs);
             let close_t = open_t + Duration::seconds(step_secs);
             let drift = Decimal::new((i as i64 % 7) - 3, 3);
             let open = base_px * (Decimal::ONE + drift);
