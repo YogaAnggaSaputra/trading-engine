@@ -2355,6 +2355,7 @@ impl EngineRuntime {
                     &learning,
                     est_rr,
                     analysis.derivatives.funding_rate_bps,
+                    self.config.exchange.maker_fee_bps.to_f64().unwrap_or(2.0),
                     self.config.exchange.taker_fee_bps.to_f64().unwrap_or(5.0),
                     sl_dist_bps,
                     secs_to_next_funding,

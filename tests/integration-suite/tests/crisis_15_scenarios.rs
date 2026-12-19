@@ -573,6 +573,7 @@ fn crisis_10_extreme_spread_widening_blocks_new_entry() {
         &learning,
         Decimal::new(25, 1),
         1.0,
+        2.0,
         5.0,
     );
     assert_eq!(dec.action, TradeAction::Wait);

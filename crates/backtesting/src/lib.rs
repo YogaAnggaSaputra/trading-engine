@@ -403,6 +403,7 @@ pub fn run_backtest(
             &learning,
             tp_plan.expected_rr,
             derivs.funding_rate_bps,
+            cfg.cost_model.maker_fee_bps.to_f64().unwrap_or(2.0),
             cfg.cost_model.taker_fee_bps.to_f64().unwrap_or(5.0),
         );
         if matches!(dec.action, TradeAction::Wait) {

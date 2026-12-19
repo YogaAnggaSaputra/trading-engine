@@ -48,6 +48,7 @@ pub fn evaluate_entry_decision(
     learning: &AdaptiveLearningEngine,
     estimated_rr: Decimal,
     funding_cost_bps: f64,
+    maker_fee_bps: f64,
     taker_fee_bps: f64,
 ) -> DecisionOutput {
     evaluate_entry_decision_full(
@@ -61,6 +62,7 @@ pub fn evaluate_entry_decision(
         learning,
         estimated_rr,
         funding_cost_bps,
+        maker_fee_bps,
         taker_fee_bps,
         None,
         None,
@@ -83,6 +85,7 @@ pub fn evaluate_entry_decision_full(
     learning: &AdaptiveLearningEngine,
     estimated_rr: Decimal,
     funding_cost_bps: f64,
+    maker_fee_bps: f64,
     taker_fee_bps: f64,
     sl_dist_bps: Option<f64>,
     secs_to_next_funding: Option<i64>,
@@ -169,8 +172,10 @@ pub fn evaluate_entry_decision_full(
         }
     }
     let eff_slippage_bps = liquidity.effective_slippage_bps();
+    // Entry rests as a maker (GTX) limit order and the protective exit pays taker,
+    // so charge each leg at the rate it actually pays: maker entry + taker exit.
     let total_roundtrip_cost_bps =
-        taker_fee_bps * 2.0 + liquidity.spread_bps + eff_slippage_bps + directional_funding_cost_bps;
+        maker_fee_bps + taker_fee_bps + liquidity.spread_bps + eff_slippage_bps + directional_funding_cost_bps;
     if total_roundtrip_cost_bps > 35.0 {
         return make_wait(
             "HIDDEN_COST_TOO_HIGH",

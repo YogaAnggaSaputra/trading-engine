@@ -715,6 +715,7 @@ fn regression_directional_funding_cost_for_shorts() {
         &learning,
         Decimal::new(22, 1),
         -25.0, // Shorts pay +25 bps!
+        2.0,
         5.0,
     );
     assert_eq!(dec.action, TradeAction::Wait);
@@ -3747,6 +3748,7 @@ fn fee_to_risk_ratio_and_pre_funding_window_guards() {
         &learning,
         Decimal::new(22, 1),
         1.0,
+        2.0,
         5.0,
         Some(40.0), // 40 bps SL => costs / 40 bps > 18%!
         Some(7200),
@@ -3766,6 +3768,7 @@ fn fee_to_risk_ratio_and_pre_funding_window_guards() {
         &learning,
         Decimal::new(22, 1),
         8.0, // >= 5.0 bps against position
+        2.0,
         5.0,
         Some(200.0),
         Some(600), // 10 min before funding payout
@@ -3784,6 +3787,7 @@ fn fee_to_risk_ratio_and_pre_funding_window_guards() {
         &liq,
         &learning,
         Decimal::new(22, 1),
+        2.0,
         2.0,
         5.0,
         Some(200.0),

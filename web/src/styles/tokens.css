@@ -1,38 +1,46 @@
 :root {
-  /* Midnight-Blue Enamel Surfaces */
-  --bg-canvas: #0a111b;
-  --bg-shell: #0e1725;
-  --bg-panel: #121e30;
-  --bg-elevated: #18273e;
-  --bg-inset: #0b1420;
-  --bg-hover: rgba(74, 148, 236, 0.08);
-  --bg-selected: rgba(74, 148, 236, 0.14);
+  /* Obsidian Slate & Ceramic Signal — Authored Non-AI-Slop Instrument Surface Ladder
+   * Zero pure-black neon glare, zero purple-cyan gradient cliché.
+   * Hierarchy is built from calibrated luminance steps + 1px porcelain seams. */
+  --bg-canvas: #0b0e14;
+  --bg-shell: #10151e;
+  --bg-panel: #141b26;
+  --bg-elevated: #1b2432;
+  --bg-inset: #090c11;
+  --bg-hover: rgba(91, 164, 245, 0.085);
+  --bg-selected: rgba(91, 164, 245, 0.145);
 
   /* 1px Porcelain Hairline Seams */
-  --seam: rgba(224, 236, 250, 0.11);
-  --seam-strong: rgba(224, 236, 250, 0.22);
-  --seam-subtle: rgba(224, 236, 250, 0.06);
+  --seam: rgba(214, 224, 238, 0.1);
+  --seam-strong: rgba(214, 224, 238, 0.22);
+  --seam-subtle: rgba(214, 224, 238, 0.055);
+  --seam-top-edge: linear-gradient(
+    90deg,
+    rgba(214, 224, 238, 0.24) 0%,
+    rgba(91, 164, 245, 0.22) 38%,
+    rgba(214, 224, 238, 0.04) 100%
+  );
 
-  /* Enamel Typography Ink (all WCAG AA+ verified) */
-  --ink-primary: #eff4fa;
-  --ink-secondary: #b4c6dc;
-  --ink-muted: #849bb6;
+  /* WCAG AA+ Ceramic Ink Hierarchy (verified >= 6.1:1 muted, 10.2:1 secondary, 15.1:1 primary on #141B26) */
+  --ink-primary: #f2f5f9;
+  --ink-secondary: #c1cddc;
+  --ink-muted: #8e9fb5;
 
-  /* Four Disciplined Transit-Line State Inks */
-  --line-cobalt: #4a94ec;
-  --line-cobalt-soft: rgba(74, 148, 236, 0.18);
-  --line-emerald: #2ebe7b;
-  --line-emerald-soft: rgba(46, 190, 123, 0.16);
-  --line-scarlet: #e8544e;
-  --line-scarlet-soft: rgba(232, 84, 78, 0.16);
-  --line-amber: #e6a33e;
-  --line-amber-soft: rgba(230, 163, 62, 0.16);
+  /* Four Disciplined Ceramic Operational Signal Accents (always paired with text/icon cues) */
+  --line-cobalt: #5ba4f5;
+  --line-cobalt-soft: rgba(91, 164, 245, 0.16);
+  --line-emerald: #2ec486;
+  --line-emerald-soft: rgba(46, 196, 134, 0.15);
+  --line-amber: #eab34b;
+  --line-amber-soft: rgba(234, 179, 75, 0.16);
+  --line-scarlet: #f0645e;
+  --line-scarlet-soft: rgba(240, 100, 94, 0.16);
 
-  /* Typography */
+  /* Typography — Self-hosted locally via @fontsource (zero external CDN calls) */
   --font-sans: 'Public Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Consolas, monospace;
 
-  /* Fixed Operate-mode rem scale (1.125-1.2 ratio) */
+  /* Fixed Operational Type Scale */
   --text-xs: 0.75rem;
   --text-sm: 0.8125rem;
   --text-base: 0.875rem;
@@ -40,12 +48,16 @@
   --text-lg: 1.1875rem;
   --text-xl: 1.375rem;
 
-  /* Radii & Spacing */
+  /* Radii, Layout & Tactile Motion */
   --radius-sm: 4px;
   --radius-md: 6px;
-  --rail-w: 238px;
-  --topbar-h: 54px;
+  --radius-lg: 8px;
+  --rail-w: 244px;
+  --topbar-h: 56px;
+  --bottom-nav-h: 62px;
+  --transition-press: 90ms cubic-bezier(0.2, 0.8, 0.2, 1);
   --transition-fast: 150ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  --transition-panel: 220ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 *,
@@ -64,14 +76,15 @@ body,
   color: var(--ink-primary);
   font-family: var(--font-sans);
   font-size: 16px;
-  line-height: 1.45;
+  line-height: 1.48;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  overflow-x: clip;
 }
 
 /* Browser Surface Craft */
 ::selection {
-  background: rgba(74, 148, 236, 0.34);
+  background: rgba(91, 164, 245, 0.34);
   color: #ffffff;
 }
 
@@ -101,12 +114,12 @@ a {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(180, 198, 220, 0.22);
+  background: rgba(193, 205, 220, 0.22);
   border-radius: 4px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(180, 198, 220, 0.36);
+  background: rgba(193, 205, 220, 0.36);
 }
 
 .mono {
