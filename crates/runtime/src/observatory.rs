@@ -54,6 +54,21 @@ pub struct ScannerFunnelSummary {
     pub cov_shrinkage_intensity: Option<f64>,
     pub cov_assets: Vec<String>,
     pub cov_matrix: Vec<Vec<f64>>,
+    /// Number of symbols currently subscribed on the live Binance Futures combined WebSocket.
+    #[serde(default)]
+    pub ws_subscribed_symbols_count: usize,
+    /// Number of departed deep-scan symbols retained in the 5-minute unsubscribe grace period.
+    #[serde(default)]
+    pub ws_grace_symbols_count: usize,
+    /// Whether the live market-data WebSocket connection is currently healthy and connected.
+    #[serde(default)]
+    pub ws_connected: bool,
+    /// Oldest candidate data age (ms) observed across the deep-scan pool at evaluation time.
+    #[serde(default)]
+    pub oldest_candidate_data_age_ms: Option<i64>,
+    /// Number of REST symbol data refreshes executed in the rolling last 60 seconds.
+    #[serde(default)]
+    pub rest_refreshes_last_min: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -333,6 +348,18 @@ pub struct ObservatorySnapshot {
     pub tracked_symbols: Vec<SymbolStatusSummary>,
     pub active_cooldowns: Vec<ActiveCooldownSummary>,
     pub active_ws_streams: Vec<String>,
+    /// Whether the Binance Futures public market WebSocket stream is connected.
+    #[serde(default)]
+    pub ws_connected: bool,
+    /// Count of symbols held in the 5-minute WS unsubscribe grace period.
+    #[serde(default)]
+    pub ws_grace_symbols_count: usize,
+    /// Oldest candidate data age (ms) across active deep-scan candidates.
+    #[serde(default)]
+    pub oldest_candidate_data_age_ms: Option<i64>,
+    /// Number of REST symbol refreshes performed in the rolling last 60 seconds.
+    #[serde(default)]
+    pub rest_refreshes_last_min: usize,
     /// Current UTC trading session (`Asia` / `London` / `NewYork` / `LowLiq`).
     pub active_session: TradingSession,
     pub active_config: ActiveConfigSummary,

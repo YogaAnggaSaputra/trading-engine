@@ -7,7 +7,28 @@ import type {
 } from '../types/observatory';
 import { withAuthQuery } from '../lib/format';
 
-export type StreamStatus = 'connecting' | 'live' | 'paused' | 'reconnecting' | 'error';
+export type StreamStatus =
+  | 'connecting'
+  | 'live'
+  | 'stale'
+  | 'paused'
+  | 'reconnecting'
+  | 'error';
+
+/** UI may ONLY report `LIVE` when fresh server data/heartbeat arrived within the last 10 seconds. */
+export const LIVE_FRESHNESS_THRESHOLD_MS = 10_000;
+
+/**
+ * Exponential backoff with jitter (1s -> 2s -> 4s -> 8s -> 16s -> 30s + up to 40% jitter)
+ * preventing tight reconnect storms on transient Tailscale/proxy hiccups.
+ */
+export function computeReconnectDelayMs(attempt: number, rand01 = Math.random()): number {
+  const expStep = Math.max(0, Math.min(attempt - 1, 5));
+  const baseMs = Math.min(1000 * Math.pow(2, expStep), 30_000);
+  const jitterWindow = Math.max(250, Math.floor(baseMs * 0.4));
+  const jitterMs = Math.floor(Math.max(0, Math.min(rand01, 0.9999)) * jitterWindow);
+  return baseMs + jitterMs;
+}
 
 export interface ObservatoryStreamState {
   snapshot: ObservatorySnapshot | null;
@@ -15,7 +36,12 @@ export interface ObservatoryStreamState {
   status: StreamStatus;
   error: string | null;
   lastHeartbeatAt: number | null;
+  dataAgeMs: number | null;
   tickCount: number;
+  /** Consecutive failed reconnect attempts (0 when connected). */
+  reconnectAttempt: number;
+  /** Cumulative genuine disconnect failures since page load (NEVER incremented on normal ticks!). */
+  reconnectCount: number;
   paused: boolean;
   toasts: EngineRealtimeEvent[];
   dismissToast: (id: string) => void;
@@ -23,13 +49,18 @@ export interface ObservatoryStreamState {
   refreshNow: () => Promise<void>;
 }
 
+type RawConnectionPhase = 'connecting' | 'open' | 'reconnecting' | 'error';
+
 export function useObservatoryStream(soundAlerts = false): ObservatoryStreamState {
   const [snapshot, setSnapshot] = useState<ObservatorySnapshot | null>(null);
   const [viewer, setViewer] = useState<TailscaleViewerInfo | null>(null);
-  const [status, setStatus] = useState<StreamStatus>('connecting');
+  const [phase, setPhase] = useState<RawConnectionPhase>('connecting');
   const [error, setError] = useState<string | null>(null);
   const [lastHeartbeatAt, setLastHeartbeatAt] = useState<number | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [tickCount, setTickCount] = useState(0);
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [reconnectCount, setReconnectCount] = useState(0);
   const [paused, setPaused] = useState(false);
   const [toasts, setToasts] = useState<EngineRealtimeEvent[]>([]);
 
@@ -37,6 +68,14 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
   pausedRef.current = paused;
   const soundRef = useRef(soundAlerts);
   soundRef.current = soundAlerts;
+
+  // Tick local clock every 1s so `LIVE -> STALE` transitions honestly the instant data age >= 10s
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -46,40 +85,39 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
     try {
       const res = await fetch(withAuthQuery('/ui/api/snapshot'), {
         headers: { Accept: 'application/json' },
+        cache: 'no-store',
       });
       if (!res.ok) {
         const body = await res.json().catch(() => null);
         throw new Error(body?.error || `HTTP ${res.status}`);
       }
       const env: ObservatoryEnvelope<ObservatorySnapshot> = await res.json();
+      const ts = Date.now();
       setViewer(env.viewer);
       setSnapshot(env.data);
-      setLastHeartbeatAt(Date.now());
+      setLastHeartbeatAt(ts);
+      setNowMs(ts);
       setTickCount((c) => c + 1);
       setError(null);
-      if (!pausedRef.current) {
-        setStatus('live');
-      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to fetch daemon snapshot');
-      setStatus('error');
+      setPhase((prev) => (prev === 'open' ? prev : 'error'));
     }
   }, []);
 
   useEffect(() => {
-    fetchOnce();
+    void fetchOnce();
   }, [fetchOnce]);
 
   useEffect(() => {
     if (paused) {
-      setStatus('paused');
       return;
     }
 
     let es: EventSource | null = null;
     let retryTimer: number | null = null;
     let closed = false;
-    let attempt = 0;
+    let consecutiveFailures = 0;
 
     const playTone = (urgent: boolean) => {
       if (!soundRef.current) return;
@@ -100,32 +138,51 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
       }
     };
 
+    const markHealthyFrame = () => {
+      const ts = Date.now();
+      consecutiveFailures = 0;
+      setReconnectAttempt(0);
+      setLastHeartbeatAt(ts);
+      setNowMs(ts);
+      setError(null);
+      setPhase('open');
+    };
+
     const connect = () => {
       if (closed) return;
-      setStatus(attempt === 0 ? 'connecting' : 'reconnecting');
-      es = new EventSource(withAuthQuery('/ui/api/stream'));
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      setPhase(consecutiveFailures === 0 ? 'connecting' : 'reconnecting');
 
-      es.addEventListener('snapshot', (ev) => {
-        if (pausedRef.current) return;
+      const source = new EventSource(withAuthQuery('/ui/api/stream'));
+      es = source;
+      let erroredOnThisSource = false;
+
+      source.addEventListener('snapshot', (ev) => {
+        if (closed || pausedRef.current) return;
         try {
           const parsed: ObservatoryEnvelope<ObservatorySnapshot> = JSON.parse(
             (ev as MessageEvent).data,
           );
-          attempt = 0;
+          markHealthyFrame();
           setViewer(parsed.viewer);
           setSnapshot(parsed.data);
-          setLastHeartbeatAt(Date.now());
           setTickCount((c) => c + 1);
-          setError(null);
-          setStatus('live');
         } catch {
           // ignore malformed chunk
         }
       });
 
-      es.addEventListener('engine_event', (ev) => {
-        if (pausedRef.current) return;
-        setLastHeartbeatAt(Date.now());
+      source.addEventListener('heartbeat', () => {
+        if (closed || pausedRef.current) return;
+        markHealthyFrame();
+      });
+
+      source.addEventListener('engine_event', (ev) => {
+        if (closed || pausedRef.current) return;
+        markHealthyFrame();
         try {
           const parsed = JSON.parse((ev as MessageEvent).data) as {
             kind?: string;
@@ -157,20 +214,37 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
         }
       });
 
-      es.onerror = () => {
-        es?.close();
-        if (closed) return;
-        attempt += 1;
-        setStatus('reconnecting');
-        const delay = Math.min(1000 * Math.pow(1.6, attempt), 8000);
-        retryTimer = window.setTimeout(connect, delay);
+      source.onerror = () => {
+        if (closed || erroredOnThisSource) return;
+        erroredOnThisSource = true;
+        source.close();
+        if (es === source) {
+          es = null;
+        }
+        consecutiveFailures += 1;
+        setReconnectAttempt(consecutiveFailures);
+        setReconnectCount((c) => c + 1);
+        setPhase('reconnecting');
+        const delayMs = computeReconnectDelayMs(consecutiveFailures);
+        retryTimer = window.setTimeout(connect, delayMs);
       };
     };
+
+    const handleOnline = () => {
+      if (closed || pausedRef.current) return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+        connect();
+      }
+    };
+    window.addEventListener('online', handleOnline);
 
     connect();
 
     return () => {
       closed = true;
+      window.removeEventListener('online', handleOnline);
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       es?.close();
     };
@@ -180,13 +254,36 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
     setPaused((p) => !p);
   }, []);
 
+  const dataAgeMs = lastHeartbeatAt !== null ? Math.max(0, nowMs - lastHeartbeatAt) : null;
+
+  // Honest connection status derivation:
+  // - `live` ONLY IF SSE connection is open AND latest data/heartbeat is strictly < 10 seconds old!
+  // - If silent >= 10 seconds while open, report `stale` rather than fake `LIVE`.
+  let status: StreamStatus;
+  if (paused) {
+    status = 'paused';
+  } else if (phase === 'reconnecting') {
+    status = 'reconnecting';
+  } else if (phase === 'error') {
+    status = 'error';
+  } else if (phase === 'open') {
+    status =
+      dataAgeMs !== null && dataAgeMs < LIVE_FRESHNESS_THRESHOLD_MS ? 'live' : 'stale';
+  } else {
+    status =
+      dataAgeMs !== null && dataAgeMs >= LIVE_FRESHNESS_THRESHOLD_MS ? 'stale' : 'connecting';
+  }
+
   return {
     snapshot,
     viewer,
     status,
     error,
     lastHeartbeatAt,
+    dataAgeMs,
     tickCount,
+    reconnectAttempt,
+    reconnectCount,
     paused,
     toasts,
     dismissToast,

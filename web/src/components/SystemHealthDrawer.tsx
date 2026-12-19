@@ -23,7 +23,9 @@ interface Props {
   snapshot: ObservatorySnapshot | null;
   viewer: TailscaleViewerInfo | null;
   status: StreamStatus;
+  dataAgeMs: number | null;
   tickCount: number;
+  reconnectCount: number;
   paused: boolean;
   onTogglePause: () => void;
   onRefresh: () => Promise<void>;
@@ -36,7 +38,9 @@ export const SystemHealthDrawer: React.FC<Props> = ({
   snapshot,
   viewer,
   status,
+  dataAgeMs,
   tickCount,
+  reconnectCount,
   paused,
   onTogglePause,
   onRefresh,
@@ -189,7 +193,27 @@ export const SystemHealthDrawer: React.FC<Props> = ({
                 <div>
                   <span>{tr(lang, 'Uptime / SSE Stream', 'Uptime / Stream')}</span>
                   <span>
-                    {fmtUptime(snapshot?.engine_uptime_secs, lang)} · {status.toUpperCase()} #{tickCount}
+                    {fmtUptime(snapshot?.engine_uptime_secs, lang)} · {status.toUpperCase()}
+                    {dataAgeMs !== null ? ` (${(dataAgeMs / 1000).toFixed(1)}s)` : ''} · {tickCount}f · {reconnectCount}r
+                  </span>
+                </div>
+                <div>
+                  <span>{tr(lang, 'Binance WS / REST/mnt', 'Binance WS / REST/min')}</span>
+                  <span>
+                    {snapshot?.ws_connected ? 'LIVE' : 'STANDBY'} ({wsStreams.length} sym
+                    {(snapshot?.ws_grace_symbols_count ?? 0) > 0
+                      ? `, ${snapshot?.ws_grace_symbols_count} grace`
+                      : ''}
+                    ) · REST {snapshot?.rest_refreshes_last_min ?? 0}/m
+                  </span>
+                </div>
+                <div>
+                  <span>{tr(lang, 'Umur Data Kandidat Tertua', 'Oldest Candidate Age')}</span>
+                  <span>
+                    {snapshot?.oldest_candidate_data_age_ms !== null &&
+                    snapshot?.oldest_candidate_data_age_ms !== undefined
+                      ? `${snapshot.oldest_candidate_data_age_ms} ms`
+                      : '—'}
                   </span>
                 </div>
                 <div>

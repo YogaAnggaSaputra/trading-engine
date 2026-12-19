@@ -436,6 +436,37 @@ impl MarketDataStore {
             .unwrap_or(false)
     }
 
+    /// Marks every cached symbol stale immediately (used on WebSocket disconnect so the existing
+    /// stale-data guard strictly blocks ALL new entries until fresh live data or recovery arrives).
+    /// Preserves candle ring buffers so historical indicators resume seamlessly upon reconnect.
+    pub fn mark_all_stale(&mut self) -> usize {
+        let mut count = 0usize;
+        for state in self.symbols.values_mut() {
+            if state.last_update_utc > DateTime::<Utc>::UNIX_EPOCH {
+                state.last_update_utc = DateTime::<Utc>::UNIX_EPOCH;
+                if let Some(book) = &mut state.order_book {
+                    book.synced = false;
+                }
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns the age in milliseconds of the latest live update for `symbol`, or `None` if uninitialized/marked stale.
+    pub fn data_age_ms(&self, symbol: &Symbol, now: DateTime<Utc>) -> Option<i64> {
+        let state = self.symbols.get(symbol)?;
+        if state.last_update_utc <= DateTime::<Utc>::UNIX_EPOCH {
+            return None;
+        }
+        Some((now - state.last_update_utc).num_milliseconds().max(0))
+    }
+
+    /// Configured maximum allowed data age in milliseconds before a symbol is considered stale.
+    pub fn max_stale_age_ms(&self) -> i64 {
+        self.max_stale_age_ms
+    }
+
     /// Anti-Stale Data check required before any trading decision or entry (PRD Doc 05).
     pub fn validate_freshness(&self, symbol: &Symbol, now: DateTime<Utc>) -> Result<(), DomainError> {
         if !self.is_clock_healthy() {

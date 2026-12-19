@@ -45,8 +45,103 @@ pub enum BinanceWsMessage {
     Disconnected { reason: String },
 }
 
+/// Maximum streams packed into a single Binance Futures `SUBSCRIBE` / `UNSUBSCRIBE` control frame.
+/// 60 streams = 10 symbols per frame -> 100 symbols subscribe cleanly in just 10 frames!
+pub const BINANCE_WS_MAX_STREAMS_PER_FRAME: usize = 60;
+/// Minimum spacing between outgoing WebSocket control frames (`>= 260ms` => `<= 3.84 frames/sec`),
+/// staying strictly below Binance's hard 5 incoming messages/sec limit with headroom for PONG frames.
+pub const BINANCE_WS_MIN_CONTROL_INTERVAL_MS: u64 = 260;
+
+/// Deterministic batcher splitting a stream list into Binance Futures JSON control frames
+/// (`{"method": ..., "params": [...], "id": ...}`) with at most `max_per_frame` streams per message.
+pub fn batch_ws_control_frames(
+    method: &str,
+    streams: &[String],
+    max_per_frame: usize,
+    start_id: u64,
+) -> Vec<(u64, Value)> {
+    if streams.is_empty() {
+        return Vec::new();
+    }
+    let chunk_size = max_per_frame.clamp(1, 200);
+    let mut frames = Vec::with_capacity(streams.len().div_ceil(chunk_size));
+    let mut id = start_id;
+    let mut offset = 0usize;
+    while offset < streams.len() {
+        let end = (offset + chunk_size).min(streams.len());
+        id = id.wrapping_add(1);
+        frames.push((
+            id,
+            serde_json::json!({
+                "method": method,
+                "params": &streams[offset..end],
+                "id": id
+            }),
+        ));
+        offset = end;
+    }
+    frames
+}
+
+/// Classified Binance Futures WebSocket control reply frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WsControlReply {
+    /// Successful `SUBSCRIBE`/`UNSUBSCRIBE` ack (`{"result": null, "id": ...}`).
+    Ack { id: u64 },
+    /// Binance control error reply (`{"error": ...}` or `{"code": ...}`) — log warning & keep WS alive!
+    Error {
+        id: Option<u64>,
+        code: i64,
+        msg: String,
+    },
+}
+
+/// Classifies Binance Futures WebSocket control replies vs normal market stream payloads:
+/// - `Some(WsControlReply::Ack { id })` -> successful ack
+/// - `Some(WsControlReply::Error { .. })` -> error reply (log warning, KEEP connection alive!)
+/// - `None` -> normal market stream payload (`{"stream": "...", "data": {...}}`)
+pub fn classify_ws_control_reply(val: &Value) -> Option<WsControlReply> {
+    if val.get("stream").is_some() || val.get("e").is_some() {
+        return None;
+    }
+    if let Some(err_obj) = val.get("error") {
+        let id = val.get("id").and_then(|v| v.as_u64());
+        let code = err_obj.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let msg = err_obj
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown ws control error")
+            .to_string();
+        return Some(WsControlReply::Error { id, code, msg });
+    }
+    if let Some(code) = val.get("code").and_then(|v| v.as_i64()) {
+        let id = val.get("id").and_then(|v| v.as_u64());
+        let msg = val
+            .get("msg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("binance ws error reply")
+            .to_string();
+        return Some(WsControlReply::Error { id, code, msg });
+    }
+    if let Some(id) = val.get("id").and_then(|v| v.as_u64()) {
+        if val.get("result").is_some() {
+            return Some(WsControlReply::Ack { id });
+        }
+    }
+    None
+}
+
+/// Computes bounded exponential backoff with jitter (`1s -> 2s -> 4s -> 8s -> 16s -> 30s`)
+/// for self-healing Binance WebSocket reconnects.
+pub fn compute_ws_reconnect_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
+    let base_ms = (1_000u64 << attempt.min(5)).min(30_000);
+    let max_jitter = (base_ms / 3).max(250);
+    let jitter_ms = jitter_seed % max_jitter;
+    base_ms + jitter_ms
+}
+
 /// Dynamic live control commands sent to the active Binance Futures Combined WebSocket stream
-/// so Top-500 scanner-discovered open positions & PullbackWatchlist pairs get <5ms Fast-Path feeds!
+/// so Top-500 scanner-discovered open positions & deep-scan pairs get real-time feeds!
 #[derive(Debug, Clone)]
 pub enum WsControlCmd {
     Subscribe(Vec<String>),
@@ -328,9 +423,12 @@ impl BinanceFuturesAdapter {
     }
 
     /// Spawns a self-healing Binance Futures combined WebSocket stream supporting live
-    /// `SUBSCRIBE` / `UNSUBSCRIBE` commands (e.g. dynamically attaching Top-500 open positions
-    /// and PullbackWatchlist symbols for <5ms Fast-Path protection) and automatically
-    /// re-subscribing all active streams across reconnects!
+    /// `SUBSCRIBE` / `UNSUBSCRIBE` commands across up to 100 symbols (600 streams):
+    /// - Connects via compact bootstrap URL (<= 6 streams) to avoid HTTP 414 URI Too Long on reconnect!
+    /// - Batches outgoing control frames (`<= 60` streams/frame) and paces sends (`>= 260ms` interval,
+    ///   strictly `<= 4` control msgs/sec — safely inside Binance's 5 msgs/sec hard cap).
+    /// - Handles Binance control error replies (`{"error": ...}`) with warning logs WITHOUT killing the socket.
+    /// - Reconnects with exponential backoff + jitter and automatically re-subscribes all active streams.
     pub fn spawn_combined_stream_dynamic(
         ws_base: String,
         initial_streams: Vec<String>,
@@ -342,65 +440,160 @@ impl BinanceFuturesAdapter {
                 initial_streams.into_iter().collect();
             let mut attempt: u32 = 0;
             let mut req_id: u64 = 1;
+            let min_ctrl_gap = Duration::from_millis(BINANCE_WS_MIN_CONTROL_INTERVAL_MS);
 
             loop {
-                let stream_path = active_streams
-                    .iter()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("/");
-                let url = format!("{}/stream?streams={}", ws_base.trim_end_matches('/'), stream_path);
+                // Keep handshake URL short (<= 6 bootstrap streams, ~220 bytes) so reconnects
+                // with 100 symbols (600 streams) NEVER hit HTTP 414 URI Too Long!
+                let url_streams: Vec<String> = active_streams.iter().take(6).cloned().collect();
+                let remaining_streams: Vec<String> =
+                    active_streams.iter().skip(6).cloned().collect();
+                let url = if url_streams.is_empty() {
+                    format!("{}/stream", ws_base.trim_end_matches('/'))
+                } else {
+                    format!(
+                        "{}/stream?streams={}",
+                        ws_base.trim_end_matches('/'),
+                        url_streams.join("/")
+                    )
+                };
+
                 match connect_async(&url).await {
                     Ok((ws_stream, _)) => {
+                        let (mut write, mut read) = ws_stream.split();
+                        let mut last_ctrl_sent = Instant::now() - min_ctrl_gap;
+                        let mut handshake_ok = true;
+
+                        // Batch-subscribe all remaining active streams respecting <= 4 msgs/sec pacing
+                        if !remaining_streams.is_empty() {
+                            let frames = batch_ws_control_frames(
+                                "SUBSCRIBE",
+                                &remaining_streams,
+                                BINANCE_WS_MAX_STREAMS_PER_FRAME,
+                                req_id,
+                            );
+                            for (fid, frame) in frames {
+                                req_id = fid;
+                                let elapsed = last_ctrl_sent.elapsed();
+                                if elapsed < min_ctrl_gap {
+                                    tokio::time::sleep(min_ctrl_gap - elapsed).await;
+                                }
+                                if let Err(e) = write
+                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                        frame.to_string(),
+                                    ))
+                                    .await
+                                {
+                                    warn!(error = %e, "Initial batched WS SUBSCRIBE failed; reconnecting");
+                                    let _ = tx
+                                        .send(BinanceWsMessage::Disconnected {
+                                            reason: format!("initial batched subscribe failed: {e}"),
+                                        })
+                                        .await;
+                                    handshake_ok = false;
+                                    break;
+                                }
+                                last_ctrl_sent = Instant::now();
+                            }
+                        }
+
+                        if !handshake_ok {
+                            attempt = attempt.saturating_add(1);
+                            let wait_ms =
+                                compute_ws_reconnect_backoff_ms(attempt, rand::random::<u64>());
+                            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                            continue;
+                        }
+
                         if attempt > 0 {
                             let _ = tx.send(BinanceWsMessage::Reconnected { attempt }).await;
                         }
                         attempt = 0;
-                        info!(url = %url, count = active_streams.len(), "Connected to Binance Futures WebSocket stream");
-                        let (mut write, mut read) = ws_stream.split();
+                        info!(
+                            url_bootstrap_streams = url_streams.len(),
+                            total_active_streams = active_streams.len(),
+                            "Connected to Binance Futures Dynamic WebSocket stream"
+                        );
+
                         loop {
                             tokio::select! {
                                 maybe_cmd = cmd_rx.recv() => {
-                                    if let Some(cmd) = maybe_cmd {
-                                        let (method, params): (&str, Vec<String>) = match cmd {
-                                            WsControlCmd::Subscribe(list) => {
-                                                let mut added = Vec::new();
-                                                for s in list {
-                                                    if active_streams.insert(s.clone()) {
-                                                        added.push(s);
+                                    if let Some(first_cmd) = maybe_cmd {
+                                        // Coalesce burst commands arriving in the same scan cycle into
+                                        // minimal batched SUBSCRIBE + UNSUBSCRIBE frames!
+                                        let mut to_sub: Vec<String> = Vec::new();
+                                        let mut to_unsub: Vec<String> = Vec::new();
+                                        let mut apply_cmd = |cmd: WsControlCmd| {
+                                            match cmd {
+                                                WsControlCmd::Subscribe(list) => {
+                                                    for s in list {
+                                                        if active_streams.insert(s.clone()) {
+                                                            to_sub.push(s);
+                                                        }
                                                     }
                                                 }
-                                                ("SUBSCRIBE", added)
-                                            }
-                                            WsControlCmd::Unsubscribe(list) => {
-                                                let mut removed = Vec::new();
-                                                for s in list {
-                                                    if active_streams.remove(&s) {
-                                                        removed.push(s);
+                                                WsControlCmd::Unsubscribe(list) => {
+                                                    for s in list {
+                                                        if active_streams.remove(&s) {
+                                                            to_unsub.push(s);
+                                                        }
                                                     }
                                                 }
-                                                ("UNSUBSCRIBE", removed)
                                             }
                                         };
-                                        if !params.is_empty() {
-                                            req_id = req_id.wrapping_add(1);
-                                            let frame = serde_json::json!({
-                                                "method": method,
-                                                "params": params,
-                                                "id": req_id
-                                            });
-                                            if let Err(e) = write
-                                                .send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string()))
-                                                .await
-                                            {
-                                                warn!(error = %e, method, "Dynamic WS control frame failed; reconnecting");
-                                                let _ = tx
-                                                    .send(BinanceWsMessage::Disconnected {
-                                                        reason: format!("ws {method} failed: {e}"),
-                                                    })
-                                                    .await;
+                                        apply_cmd(first_cmd);
+                                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                                            apply_cmd(next_cmd);
+                                        }
+                                        // Cancel out any stream that was queued for both in the same burst
+                                        if !to_sub.is_empty() && !to_unsub.is_empty() {
+                                            to_sub.retain(|s| active_streams.contains(s));
+                                            to_unsub.retain(|s| !active_streams.contains(s));
+                                        }
+
+                                        let mut send_failed = false;
+                                        for (method, batch_list) in [
+                                            ("UNSUBSCRIBE", &to_unsub),
+                                            ("SUBSCRIBE", &to_sub),
+                                        ] {
+                                            if batch_list.is_empty() {
+                                                continue;
+                                            }
+                                            let frames = batch_ws_control_frames(
+                                                method,
+                                                batch_list,
+                                                BINANCE_WS_MAX_STREAMS_PER_FRAME,
+                                                req_id,
+                                            );
+                                            for (fid, frame) in frames {
+                                                req_id = fid;
+                                                let elapsed = last_ctrl_sent.elapsed();
+                                                if elapsed < min_ctrl_gap {
+                                                    tokio::time::sleep(min_ctrl_gap - elapsed).await;
+                                                }
+                                                if let Err(e) = write
+                                                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                                                        frame.to_string(),
+                                                    ))
+                                                    .await
+                                                {
+                                                    warn!(error = %e, method, "Dynamic WS control frame failed; reconnecting");
+                                                    let _ = tx
+                                                        .send(BinanceWsMessage::Disconnected {
+                                                            reason: format!("ws {method} failed: {e}"),
+                                                        })
+                                                        .await;
+                                                    send_failed = true;
+                                                    break;
+                                                }
+                                                last_ctrl_sent = Instant::now();
+                                            }
+                                            if send_failed {
                                                 break;
                                             }
+                                        }
+                                        if send_failed {
+                                            break;
                                         }
                                     }
                                 }
@@ -408,8 +601,24 @@ impl BinanceFuturesAdapter {
                                     match frame {
                                         Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
                                             if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                                                if tx.send(BinanceWsMessage::RawJson(val)).await.is_err() {
-                                                    return;
+                                                match classify_ws_control_reply(&val) {
+                                                    Some(WsControlReply::Ack { .. }) => {
+                                                        // Clean Binance SUBSCRIBE/UNSUBSCRIBE ack; keep running
+                                                    }
+                                                    Some(WsControlReply::Error { id: reply_id, code, msg }) => {
+                                                        // Handle subscribe/unsubscribe error reply gracefully WITHOUT killing the WS!
+                                                        warn!(
+                                                            reply_id = ?reply_id,
+                                                            code,
+                                                            msg = %msg,
+                                                            "Binance WS control reply returned error; ignoring bad stream & keeping connection alive"
+                                                        );
+                                                    }
+                                                    None => {
+                                                        if tx.send(BinanceWsMessage::RawJson(val)).await.is_err() {
+                                                            return;
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -469,12 +678,16 @@ impl BinanceFuturesAdapter {
                     }
                     Err(e) => {
                         warn!(attempt, error = %e, "Binance WS connect failed");
+                        let _ = tx
+                            .send(BinanceWsMessage::Disconnected {
+                                reason: format!("ws connect failed (attempt {attempt}): {e}"),
+                            })
+                            .await;
                     }
                 }
                 attempt = attempt.saturating_add(1);
-                let base_backoff_ms = (500u64 << attempt.min(6)).min(30_000);
-                let jitter_ms = rand::random::<u64>() % 500;
-                tokio::time::sleep(Duration::from_millis(base_backoff_ms + jitter_ms)).await;
+                let wait_ms = compute_ws_reconnect_backoff_ms(attempt, rand::random::<u64>());
+                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
             }
         })
     }

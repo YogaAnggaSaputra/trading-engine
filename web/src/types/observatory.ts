@@ -433,6 +433,11 @@ export interface ScannerFunnelSummary {
   cov_shrinkage_intensity: number | null;
   cov_assets: string[];
   cov_matrix: number[][];
+  ws_subscribed_symbols_count?: number;
+  ws_grace_symbols_count?: number;
+  ws_connected?: boolean;
+  oldest_candidate_data_age_ms?: number | null;
+  rest_refreshes_last_min?: number;
 }
 
 export interface CandidatePipelineTrace {
@@ -802,6 +807,10 @@ export interface ObservatorySnapshot {
   tracked_symbols: SymbolStatusSummary[];
   active_cooldowns?: ActiveCooldownSummary[];
   active_ws_streams?: string[];
+  ws_connected?: boolean;
+  ws_grace_symbols_count?: number;
+  oldest_candidate_data_age_ms?: number | null;
+  rest_refreshes_last_min?: number;
   active_session?: TradingSession;
   active_config?: ActiveConfigSummary;
   rate_limit_used_weight?: number;

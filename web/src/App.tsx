@@ -37,7 +37,10 @@ export const App: React.FC = () => {
     viewer,
     status,
     error,
+    dataAgeMs,
     tickCount,
+    reconnectAttempt,
+    reconnectCount,
     paused,
     toasts,
     dismissToast,
@@ -75,11 +78,29 @@ export const App: React.FC = () => {
   const streamTone =
     status === 'live'
       ? 'emerald'
-      : status === 'paused' || status === 'reconnecting'
+      : status === 'paused' || status === 'reconnecting' || status === 'stale'
         ? 'amber'
         : status === 'error'
           ? 'scarlet'
           : 'cobalt';
+
+  const ageSecs = dataAgeMs !== null ? (dataAgeMs / 1000).toFixed(1) : null;
+  const streamBadgeLabel =
+    status === 'live'
+      ? 'LIVE'
+      : status === 'stale'
+        ? `STALE ${dataAgeMs !== null ? `${Math.floor(dataAgeMs / 1000)}s` : ''}`.trim()
+        : status === 'reconnecting'
+          ? `RECONNECTING ${reconnectAttempt > 0 ? `#${reconnectAttempt}` : ''}`.trim()
+          : status === 'paused'
+            ? 'PAUSED'
+            : status === 'error'
+              ? 'OFFLINE'
+              : 'CONNECTING';
+  const streamBadgeTitle =
+    ageSecs !== null
+      ? `SSE ${status.toUpperCase()} · data age ${ageSecs}s · ${tickCount} frames · ${reconnectCount} reconnects`
+      : `SSE ${status.toUpperCase()} · ${reconnectCount} reconnects`;
 
   const usedW = snapshot?.rate_limit_used_weight ?? 0;
   const maxW = snapshot?.rate_limit_max_weight ?? 2400;
@@ -216,8 +237,8 @@ export const App: React.FC = () => {
             </span>
           )}
 
-          <span className={`tag ${streamTone} mono`}>
-            {status.toUpperCase()} {tickCount > 0 ? `#${tickCount}` : ''}
+          <span className={`tag ${streamTone} mono`} title={streamBadgeTitle}>
+            {streamBadgeLabel}
           </span>
 
           <button
@@ -492,7 +513,9 @@ export const App: React.FC = () => {
         snapshot={snapshot}
         viewer={viewer}
         status={status}
+        dataAgeMs={dataAgeMs}
         tickCount={tickCount}
+        reconnectCount={reconnectCount}
         paused={paused}
         onTogglePause={togglePause}
         onRefresh={refreshNow}

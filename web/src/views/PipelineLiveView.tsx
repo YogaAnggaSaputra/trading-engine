@@ -199,6 +199,26 @@ export const PipelineLiveView: React.FC<Props> = ({ snapshot, onInspectMarket, l
               {humanizeCode(snapshot.health.capital_profile.tier)} tier
             </span>
           </div>
+          <div className="kv-cell">
+            <span className="kv-label">WS Pool &amp; Freshness</span>
+            <span className="kv-value">
+              <span className={funnel?.ws_connected ?? snapshot.ws_connected ? 'ink-emerald' : 'ink-amber'}>
+                {funnel?.ws_subscribed_symbols_count ?? snapshot.active_ws_streams?.length ?? 0}
+              </span>
+              <span className="ink-muted" style={{ fontSize: '0.78rem', fontWeight: 400 }}>
+                /100 sym
+              </span>
+            </span>
+            <span className="kv-sub mono">
+              {(() => {
+                const age = funnel?.oldest_candidate_data_age_ms ?? snapshot.oldest_candidate_data_age_ms;
+                const ageStr = age !== null && age !== undefined ? `${age}ms` : '—';
+                const restMin = funnel?.rest_refreshes_last_min ?? snapshot.rest_refreshes_last_min ?? 0;
+                const grace = funnel?.ws_grace_symbols_count ?? snapshot.ws_grace_symbols_count ?? 0;
+                return `oldest ${ageStr} · REST ${restMin}/min${grace > 0 ? ` · ${grace} grace` : ''}`;
+              })()}
+            </span>
+          </div>
         </div>
 
         {/* Full-Cycle EV Tournament Banner (Deep Quant v3) */}

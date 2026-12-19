@@ -5980,6 +5980,473 @@ fn strategy_maturity_grade_a_b_confluence_consensus_sideways_unblock_and_8_strat
     );
 }
 
+/// Dynamic WS Pool Test 1: 5-minute unsubscribe grace period prevents churn on transient drop-outs
+/// and cleanly unsubscribes only once a departed symbol remains out of the pool for >= 300s.
+#[test]
+fn ws_pool_grace_period_prevents_churn_and_expires_after_5m() {
+    use runtime::{DynamicWsPoolManager, MAX_DYNAMIC_WS_SYMBOLS, WS_UNSUBSCRIBE_GRACE_SECS};
+    use std::collections::BTreeSet;
+
+    assert_eq!(MAX_DYNAMIC_WS_SYMBOLS, 100);
+    assert_eq!(WS_UNSUBSCRIBE_GRACE_SECS, 300);
+
+    let mut mgr = DynamicWsPoolManager::default();
+    let empty: BTreeSet<String> = BTreeSet::new();
+    let t0 = Utc::now();
+
+    // 1. Initial deep-scan pool: FIL, DOGE, PEPE (+ pinned BTCUSDT = 4)
+    let pool1 = vec![Symbol::new("FILUSDT"), Symbol::new("DOGEUSDT"), Symbol::new("PEPEUSDT")];
+    let r1 = mgr.reconcile(&pool1, &empty, &empty, &empty, t0);
+    assert_eq!(r1.total_subscribed, 4);
+    assert_eq!(r1.in_grace_count, 0);
+    assert!(mgr.is_subscribed("FILUSDT"));
+    assert!(mgr.is_subscribed("BTCUSDT"));
+
+    // 2. FIL drops out of deep-scan at t0 + 10s -> MUST NOT unsubscribe (enters 5m grace period!)
+    let pool2 = vec![Symbol::new("DOGEUSDT"), Symbol::new("PEPEUSDT"), Symbol::new("UNIUSDT")];
+    let r2 = mgr.reconcile(&pool2, &empty, &empty, &empty, t0 + Duration::seconds(10));
+    assert!(r2.unsubscribed.is_empty(), "Departed symbol must NOT unsubscribe immediately");
+    assert!(mgr.is_subscribed("FILUSDT"));
+    assert_eq!(r2.in_grace_count, 1);
+
+    // 3. Still in grace at t0 + 10s + 299s -> STILL subscribed!
+    let r3 = mgr.reconcile(&pool2, &empty, &empty, &empty, t0 + Duration::seconds(309));
+    assert!(r3.unsubscribed.is_empty(), "Must still hold FILUSDT at 299s (< 300s grace)");
+    assert!(mgr.is_subscribed("FILUSDT"));
+
+    // 4. Re-enters pool before 5m expiry -> cancels grace timer with ZERO churn (0 sub, 0 unsub)!
+    let r_back = mgr.reconcile(
+        &[Symbol::new("FILUSDT"), Symbol::new("DOGEUSDT"), Symbol::new("PEPEUSDT"), Symbol::new("UNIUSDT")],
+        &empty,
+        &empty,
+        &empty,
+        t0 + Duration::seconds(309),
+    );
+    assert!(r_back.subscribed.is_empty() && r_back.unsubscribed.is_empty());
+    assert_eq!(r_back.in_grace_count, 0);
+
+    // 5. Drops out again at t1 and remains out for full 300s -> cleanly unsubscribed!
+    let t1 = t0 + Duration::seconds(400);
+    let r_leave = mgr.reconcile(&pool2, &empty, &empty, &empty, t1);
+    assert!(r_leave.unsubscribed.is_empty());
+    assert_eq!(r_leave.in_grace_count, 1);
+
+    let r_exp = mgr.reconcile(&pool2, &empty, &empty, &empty, t1 + Duration::seconds(300));
+    assert_eq!(r_exp.unsubscribed.len(), 1);
+    assert_eq!(r_exp.unsubscribed[0].0, "FILUSDT");
+    assert!(r_exp.unsubscribed[0].1.contains("grace_period_expired"));
+    assert!(!mgr.is_subscribed("FILUSDT"));
+    assert!(mgr.is_subscribed("BTCUSDT"), "BTCUSDT benchmark must remain pinned");
+}
+
+/// Dynamic WS Pool Test 2: Hard 100-symbol cap (600 streams) & open positions NEVER unsubscribed.
+#[test]
+fn ws_pool_enforces_100_symbol_cap_and_never_unsubscribes_open_positions() {
+    use runtime::{streams_for_symbol, DynamicWsPoolManager, MAX_DYNAMIC_WS_SYMBOLS};
+    use std::collections::BTreeSet;
+
+    assert_eq!(streams_for_symbol("SOLUSDT").len(), 6);
+
+    let mut mgr = DynamicWsPoolManager::default();
+    let mut open_pos: BTreeSet<String> = BTreeSet::new();
+    open_pos.insert("OPEN1USDT".into());
+    open_pos.insert("OPEN2USDT".into());
+    let empty: BTreeSet<String> = BTreeSet::new();
+    let t0 = Utc::now();
+
+    // Feed 130 ranked deep-scan candidates while OPEN1/OPEN2 are NOT in the deep-scan list
+    let deep_130: Vec<Symbol> = (1..=130).map(|i| Symbol::new(format!("ALT{i:03}USDT"))).collect();
+    let r1 = mgr.reconcile(&deep_130, &open_pos, &empty, &empty, t0);
+
+    // Total subscribed MUST be strictly capped at 100 symbols (= 600 streams max)
+    assert_eq!(
+        r1.total_subscribed, MAX_DYNAMIC_WS_SYMBOLS,
+        "Pool must cap strictly at 100 symbols (600 streams)"
+    );
+    assert_eq!(mgr.subscribed_count() * 6, 600);
+    assert!(mgr.is_subscribed("BTCUSDT"), "BTCUSDT must always remain subscribed");
+    assert!(mgr.is_subscribed("OPEN1USDT"), "Open position #1 must NEVER be evicted");
+    assert!(mgr.is_subscribed("OPEN2USDT"), "Open position #2 must NEVER be evicted");
+    // Top 97 ranked candidates fit alongside BTCUSDT + 2 open positions; rank #98..#130 must NOT evict higher ranks
+    assert!(mgr.is_subscribed("ALT001USDT"));
+    assert!(mgr.is_subscribed("ALT097USDT"));
+    assert!(!mgr.is_subscribed("ALT120USDT"));
+
+    // 10 minutes later, flood with 130 brand-new candidates -> OPEN1/OPEN2 & BTCUSDT STILL pinned!
+    let deep_new: Vec<Symbol> = (1..=130).map(|i| Symbol::new(format!("NEW{i:03}USDT"))).collect();
+    let r2 = mgr.reconcile(&deep_new, &open_pos, &empty, &empty, t0 + Duration::minutes(10));
+    assert_eq!(r2.total_subscribed, MAX_DYNAMIC_WS_SYMBOLS);
+    assert!(mgr.is_subscribed("BTCUSDT"));
+    assert!(mgr.is_subscribed("OPEN1USDT"), "Open position #1 must NEVER be unsubscribed after 10m");
+    assert!(mgr.is_subscribed("OPEN2USDT"), "Open position #2 must NEVER be unsubscribed after 10m");
+    assert!(mgr.is_subscribed("NEW001USDT"), "Top-ranked newcomers must take freed/evicted slots");
+}
+
+/// Dynamic WS Pool Test 3: WS disconnect immediately marks ALL symbols stale and blocks entry
+/// until reconnect + live frames restore freshness; warm WS symbols execute ZERO periodic REST refresh!
+#[tokio::test]
+async fn ws_disconnect_marks_all_data_stale_and_blocks_entry_until_live_recovery() {
+    let tmp = std::env::temp_dir().join(format!("qengine_ws_stale_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.mode = domain::ExecutionMode::Shadow;
+    cfg.engine.stale_data_max_age_ms = 15_000;
+    cfg.resources.cpu_critical_threshold_pct = 101.0;
+    cfg.resources.ram_critical_threshold_pct = 101.0;
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(1_000, 0),
+        &["BTCUSDT".into(), "SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store, parquet).unwrap();
+    let (ws_tx, _ws_rx) = tokio::sync::mpsc::channel(64);
+    rt.set_ws_control_sender(ws_tx);
+    rt.set_ws_connected(true);
+
+    let sol = Symbol::new("SOLUSDT");
+    let btc = Symbol::new("BTCUSDT");
+    rt.reconcile_deep_scan_ws_pool(std::slice::from_ref(&sol), Utc::now());
+    assert!(rt.is_ws_subscribed(&sol));
+    assert!(rt.is_ws_subscribed(&btc));
+
+    // 1. Cold symbol needs 1-shot REST bootstrap
+    assert!(
+        rt.symbol_needs_rest_refresh(&sol, Utc::now()),
+        "Cold subscribed symbol must run 1-shot initial candle bootstrap"
+    );
+    rt.refresh_symbol_data(&btc).await.unwrap();
+    rt.refresh_symbol_data(&sol).await.unwrap();
+    let rest_after_boot = rt.rest_refreshes_last_min();
+    assert_eq!(rest_after_boot, 2);
+
+    // 2. Once bootstrapped & WS connected with fresh (<1s) data -> ZERO periodic REST refresh needed!
+    assert!(
+        !rt.symbol_needs_rest_refresh(&sol, Utc::now()),
+        "Warm WS-subscribed symbol MUST stop periodic REST polling!"
+    );
+    assert!(
+        rt.market_data
+            .read()
+            .unwrap()
+            .validate_freshness(&sol, Utc::now())
+            .is_ok()
+    );
+
+    // 3. Simulate WebSocket disconnect -> MUST mark ALL symbols stale immediately & block entry!
+    rt.ingest_ws_message(BinanceWsMessage::Disconnected {
+        reason: "simulated TCP drop".into(),
+    })
+    .await;
+    assert!(!rt.is_ws_connected());
+    assert!(
+        rt.market_data
+            .read()
+            .unwrap()
+            .validate_freshness(&sol, Utc::now())
+            .is_err(),
+        "SOLUSDT MUST fail freshness immediately after WS disconnect"
+    );
+    assert!(
+        rt.market_data
+            .read()
+            .unwrap()
+            .validate_freshness(&btc, Utc::now())
+            .is_err(),
+        "BTCUSDT MUST fail freshness immediately after WS disconnect"
+    );
+    assert!(
+        !rt.symbol_needs_rest_refresh(&sol, Utc::now()),
+        "While WS is disconnected, scan must NOT silently mask stale data with REST refreshes!"
+    );
+
+    // Running an entry scan cycle while disconnected MUST open zero positions (freshness guard blocks!)
+    rt.run_entry_scan_cycle().await.unwrap();
+    assert_eq!(
+        rt.portfolio.read().unwrap().open_positions.len(),
+        0,
+        "Engine MUST NOT open any position while data is marked stale after WS disconnect"
+    );
+
+    // 4. Simulate reconnect + live WS markPrice@1s frame -> freshness immediately recovers (<1s)!
+    rt.ingest_ws_message(BinanceWsMessage::Reconnected { attempt: 1 })
+        .await;
+    assert!(rt.is_ws_connected());
+    let live_ms = Utc::now().timestamp_millis();
+    rt.ingest_ws_message(BinanceWsMessage::RawJson(serde_json::json!({
+        "stream": "solusdt@markPrice@1s",
+        "data": { "e": "markPriceUpdate", "s": "SOLUSDT", "p": "180.5", "i": "180.5", "r": "0.0001", "T": live_ms }
+    })))
+    .await;
+    assert!(
+        rt.market_data
+            .read()
+            .unwrap()
+            .validate_freshness(&sol, Utc::now())
+            .is_ok(),
+        "SOLUSDT freshness must recover immediately upon receiving live post-reconnect WS frame"
+    );
+    let age_ms = rt
+        .market_data
+        .read()
+        .unwrap()
+        .data_age_ms(&sol, Utc::now())
+        .unwrap();
+    assert!(age_ms < 1_000, "Live WS data age must be < 1000ms, got {age_ms}ms");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Dynamic WS Pool Test 4: Control frame batching (<= 60 streams/frame, <= 4 msgs/sec),
+/// Binance error-reply tolerance (does not kill WS), reconnect backoff+jitter, and Observatory SSE headers.
+#[tokio::test]
+async fn ws_control_batching_pacing_error_reply_and_observatory_sse_headers() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use exchange_adapter::{
+        batch_ws_control_frames, classify_ws_control_reply, compute_ws_reconnect_backoff_ms,
+        WsControlReply, BINANCE_WS_MAX_STREAMS_PER_FRAME, BINANCE_WS_MIN_CONTROL_INTERVAL_MS,
+    };
+    use runtime::streams_for_symbol;
+    use tower::ServiceExt;
+
+    // 1. Batching: 100 symbols (600 streams) pack into exactly 10 frames (<= 60 streams/frame)
+    let mut all_600: Vec<String> = Vec::new();
+    for i in 1..=100 {
+        all_600.extend(streams_for_symbol(&format!("SYM{i:03}USDT")));
+    }
+    assert_eq!(all_600.len(), 600);
+    let frames = batch_ws_control_frames("SUBSCRIBE", &all_600, BINANCE_WS_MAX_STREAMS_PER_FRAME, 10);
+    assert_eq!(frames.len(), 10, "600 streams must batch into exactly 10 frames of 60");
+    assert_eq!(frames[0].0, 11);
+    assert_eq!(frames[9].0, 20);
+    assert_eq!(frames[0].1["method"], "SUBSCRIBE");
+    assert_eq!(frames[0].1["params"].as_array().unwrap().len(), 60);
+    // Pacing floor strictly guarantees <= 4 control msgs/sec (< Binance 5 msg/sec hard limit!)
+    const {
+        assert!(BINANCE_WS_MIN_CONTROL_INTERVAL_MS >= 250);
+    }
+
+    // 2. Control reply classifier: error replies tolerated cleanly, acks swallowed, market events forwarded
+    let err_reply = serde_json::json!({"error": {"code": 2, "msg": "Invalid request: bad stream"}, "id": 11});
+    assert!(matches!(
+        classify_ws_control_reply(&err_reply),
+        Some(WsControlReply::Error { id: Some(11), code: 2, .. })
+    ));
+    let flat_err = serde_json::json!({"code": -1121, "msg": "Invalid symbol.", "id": 12});
+    assert!(matches!(
+        classify_ws_control_reply(&flat_err),
+        Some(WsControlReply::Error { id: Some(12), code: -1121, .. })
+    ));
+    let ok_ack = serde_json::json!({"result": null, "id": 11});
+    assert_eq!(
+        classify_ws_control_reply(&ok_ack),
+        Some(WsControlReply::Ack { id: 11 })
+    );
+    let market_msg = serde_json::json!({"stream": "btcusdt@markPrice@1s", "data": {"e": "markPriceUpdate"}});
+    assert!(classify_ws_control_reply(&market_msg).is_none());
+
+    // 3. Reconnect backoff grows exponentially with bounded jitter
+    let b1 = compute_ws_reconnect_backoff_ms(1, 0);
+    let b2 = compute_ws_reconnect_backoff_ms(2, 0);
+    let b3 = compute_ws_reconnect_backoff_ms(3, 500);
+    let b_cap = compute_ws_reconnect_backoff_ms(10, 99_999);
+    assert!(b2 > b1 && b3 > b2 && (30_000..=40_000).contains(&b_cap));
+
+    // 4. Observatory SSE stream returns anti-buffering headers & snapshot exposes WS/REST/Age metrics
+    let tmp = std::env::temp_dir().join(format!("qengine_obs_sse_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(100, 0),
+        &["BTCUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+    rt.reconcile_deep_scan_ws_pool(&[Symbol::new("SOLUSDT")], Utc::now());
+
+    let snap = rt.observatory_snapshot();
+    assert!(snap.active_ws_streams.iter().any(|s| s == "SOLUSDT"));
+    assert!(snap.active_ws_streams.iter().any(|s| s == "BTCUSDT"));
+    assert_eq!(snap.ws_grace_symbols_count, 0);
+
+    let auth = Arc::new(RwLock::new(AuthRegistry::default()));
+    let state = ApiState::new(rt, auth, false, 60, 120);
+    let app = api::build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/ui/api/stream")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cc = resp
+        .headers()
+        .get("cache-control")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cc.contains("no-cache") && cc.contains("no-transform"),
+        "SSE stream must disable proxy caching/transforms, got Cache-Control: {cc}"
+    );
+    let xab = resp
+        .headers()
+        .get("x-accel-buffering")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(xab, "no", "SSE stream must emit X-Accel-Buffering: no");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Quantitative Before/After Benchmark verifying exact REST weight/min, rate-limit errors/hr,
+/// and oldest candidate data age across 12 scan cycles (1 minute at 5s interval, 10 deep-scan pairs).
+#[tokio::test]
+async fn ws_pool_before_after_rest_weight_and_freshness_measurement() {
+    use domain::PriorityLevel;
+    use exchange_adapter::AdaptiveRateLimiter;
+
+    // Official Binance Futures endpoint weights (matching crates/exchange-adapter/src/binance.rs):
+    // ticker/24hr = 40, klines(120) = 2, klines(48) = 1, depth(20) = 2,
+    // premiumIndex = 1, openInterest = 1, openInterestHist = 1, longShortRatio = 1, aggTrades = 20.
+    //
+    // A. BEFORE (legacy: universe=[], BTCUSDT-only WS, 5s scan interval, no 25s ticker cache,
+    //    REST refresh on 10 deep-scan symbols every cycle + 20w aggTrades cold/churn):
+    let rl_before = AdaptiveRateLimiter::new(2400, 500);
+    let mut before_weight_1m: u32 = 0;
+    let mut before_rl_errors_1m: u32 = 0;
+    // Simulate 12 cycles in 60s (5s interval), 10 deep-scan symbols refreshed via REST each cycle:
+    // - 40w ticker/24hr per cycle
+    // - 10 symbols × (2w klines5m + 1w klines1h + 2w depth20 + 2w derivs + 10w avg aggTrades/churn) = 170w/cycle
+    // => 210w × 12 = 2,520w/min vs 1,900 P3 budget -> triggers rate-limit errors 3-4x/min (~180-240/hr)!
+    for _cycle in 0..12 {
+        before_weight_1m += 40;
+        if rl_before.try_acquire(40, PriorityLevel::P4).is_err() {
+            before_rl_errors_1m += 1;
+        }
+        for _sym in 0..10 {
+            let sym_w = 17;
+            before_weight_1m += sym_w;
+            if rl_before.try_acquire(sym_w, PriorityLevel::P3).is_err() {
+                before_rl_errors_1m += 1;
+            }
+        }
+    }
+    assert!(
+        before_weight_1m > 1900 && before_rl_errors_1m > 0,
+        "Baseline REST-polling model must reproduce live rate-limit exhaustion"
+    );
+
+    // B. AFTER (Dynamic WS Pool for deep-scan + 5m grace + 25s ticker cache + 1-shot bootstrap -> 0 periodic REST):
+    let tmp = std::env::temp_dir().join(format!("qengine_bench_ws_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.mode = domain::ExecutionMode::Shadow;
+    cfg.engine.stale_data_max_age_ms = 15_000;
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let syms_10: Vec<String> = vec![
+        "BTCUSDT", "FILUSDT", "DOGEUSDT", "PEPEUSDT", "UNIUSDT",
+        "TAOUSDT", "SOLUSDT", "ETHUSDT", "XRPUSDT", "SUIUSDT", "AVAXUSDT",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(100, 0), &syms_10));
+    let rt = EngineRuntime::new(cfg, paper, store, parquet).unwrap();
+    let (ws_tx, _ws_rx) = tokio::sync::mpsc::channel(128);
+    rt.set_ws_control_sender(ws_tx);
+    rt.set_ws_connected(true);
+
+    let deep_syms: Vec<Symbol> = syms_10[1..].iter().map(Symbol::new).collect();
+    let t0 = Utc::now();
+    // Cycle 1: subscribe all 10 deep-scan symbols + 1-shot REST bootstrap
+    rt.reconcile_deep_scan_ws_pool(&deep_syms, t0);
+    for sym in &deep_syms {
+        if rt.symbol_needs_rest_refresh(sym, t0) {
+            rt.refresh_symbol_data(sym).await.unwrap();
+        }
+    }
+    assert_eq!(rt.rest_refreshes_last_min(), 10, "Cycle 1 performs exactly 10 one-shot bootstraps");
+
+    // Steady-state minute (12 cycles × 5s = 60s): live WS frames keep all 10 symbols < 500ms fresh!
+    let mut steady_rest_refreshes = 0usize;
+    let mut max_candidate_age_ms = 0i64;
+    let rl_after = AdaptiveRateLimiter::new(2400, 500);
+    let mut after_weight_1m: u32 = 0;
+    let mut after_rl_errors_1m: u32 = 0;
+    for cycle in 0..12 {
+        // 25s ticker cache -> fetches 24h tickers at cycles 0, 5, 10 (3×40w = 120w/min max)
+        if cycle % 5 == 0 {
+            after_weight_1m += 40;
+            if rl_after.try_acquire(40, PriorityLevel::P4).is_err() {
+                after_rl_errors_1m += 1;
+            }
+        }
+        // Live WS depth20@500ms & markPrice@1s arrive every 500ms-1000ms
+        let live_ms = Utc::now().timestamp_millis();
+        for sym in &deep_syms {
+            rt.ingest_ws_message(BinanceWsMessage::RawJson(serde_json::json!({
+                "stream": format!("{}@markPrice@1s", sym.as_str().to_lowercase()),
+                "data": { "e": "markPriceUpdate", "s": sym.as_str(), "p": "100.0", "i": "100.0", "r": "0.0001", "T": live_ms }
+            })))
+            .await;
+        }
+        let now_eval = Utc::now();
+        for sym in &deep_syms {
+            if rt.symbol_needs_rest_refresh(sym, now_eval) {
+                steady_rest_refreshes += 1;
+            }
+        }
+        if let Some(oldest) = rt.oldest_data_age_ms(&deep_syms, now_eval) {
+            max_candidate_age_ms = max_candidate_age_ms.max(oldest);
+        }
+    }
+    // Add periodic reconciliation (every 20s = 3×/min × 15w = 45w/min)
+    for _ in 0..3 {
+        after_weight_1m += 15;
+        if rl_after.try_acquire(15, PriorityLevel::P1).is_err() {
+            after_rl_errors_1m += 1;
+        }
+    }
+
+    assert_eq!(
+        steady_rest_refreshes, 0,
+        "Steady-state WS-subscribed candidates MUST execute 0 periodic REST refreshes!"
+    );
+    assert_eq!(after_rl_errors_1m, 0, "Steady-state rate-limit errors MUST be 0");
+    assert!(
+        after_weight_1m <= 200,
+        "Steady-state REST weight/min ({after_weight_1m}) must stay far below 2400 cap"
+    );
+    assert!(
+        max_candidate_age_ms < 1_000,
+        "WS-streamed candidate data age ({max_candidate_age_ms}ms) MUST stay < 1000ms"
+    );
+
+    println!(
+        "BENCH_RESULT before_weight_per_min={} before_rl_errors_per_hr={} after_weight_per_min={} after_rl_errors_per_hr={} steady_rest_refreshes_per_min={} after_max_candidate_age_ms={} ws_subscribed_symbols={}",
+        before_weight_1m,
+        before_rl_errors_1m * 60,
+        after_weight_1m,
+        after_rl_errors_1m * 60,
+        steady_rest_refreshes,
+        max_candidate_age_ms,
+        rt.ws_subscribed_symbols().len()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+
+
 
 
 

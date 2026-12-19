@@ -8,7 +8,6 @@ use axum::{Json, Router};
 use backtesting::BacktestConfig;
 use chrono::Utc;
 use domain::{Symbol, Timeframe};
-use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use simulation::{generate_synthetic_candles, ExecutionCostModel};
 use std::convert::Infallible;
@@ -261,45 +260,81 @@ async fn get_observatory_stream(
     extensions: Extensions,
     headers: HeaderMap,
     Query(q): Query<ObservatoryQuery>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
-    let viewer = authorize_tailscale_viewer(
+) -> Response {
+    let viewer = match authorize_tailscale_viewer(
         peer_from_extensions(&extensions),
         &headers,
         q.token.as_deref(),
         true,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
     let rt = state.runtime.clone();
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
 
     tokio::spawn(async move {
         let mut bus_rx = rt.bus.subscribe();
-        let mut tick = tokio::time::interval(Duration::from_millis(1200));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut snap_tick = tokio::time::interval(Duration::from_millis(2000));
+        snap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut hb_tick = tokio::time::interval(Duration::from_secs(10));
+        hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        // Emit immediate initial snapshot
-        let init_payload = serde_json::json!({
-            "viewer": viewer,
-            "data": rt.observatory_snapshot(),
-        });
-        if tx
-            .send(Ok(Event::default()
-                .event("snapshot")
-                .data(init_payload.to_string())))
-            .await
-            .is_err()
-        {
-            return;
+        // Compute initial snapshot on blocking thread pool so SQLite + quant work NEVER stalls Tokio!
+        let rt_init = rt.clone();
+        let init_snap = tokio::task::spawn_blocking(move || rt_init.observatory_snapshot()).await;
+        if let Ok(snap) = init_snap {
+            let init_payload = serde_json::json!({
+                "viewer": viewer,
+                "data": snap,
+            });
+            if tx
+                .send(Ok(Event::default()
+                    .retry(Duration::from_secs(3))
+                    .event("snapshot")
+                    .data(init_payload.to_string())))
+                .await
+                .is_err()
+            {
+                return;
+            }
         }
+        // Skip immediate ticks since initial snapshot was just emitted
+        snap_tick.tick().await;
+        hb_tick.tick().await;
 
         loop {
             tokio::select! {
-                _ = tick.tick() => {
-                    let payload = serde_json::json!({
-                        "viewer": viewer,
-                        "data": rt.observatory_snapshot(),
+                _ = hb_tick.tick() => {
+                    let hb = serde_json::json!({
+                        "server_time_utc": Utc::now(),
+                        "ws_connected": rt.is_ws_connected(),
+                        "ws_subscribed_symbols": rt.ws_subscribed_symbols().len(),
+                        "rest_refreshes_last_min": rt.rest_refreshes_last_min(),
                     });
-                    if tx.send(Ok(Event::default().event("snapshot").data(payload.to_string()))).await.is_err() {
+                    if tx
+                        .send(Ok(Event::default().event("heartbeat").data(hb.to_string())))
+                        .await
+                        .is_err()
+                    {
                         break;
+                    }
+                }
+                _ = snap_tick.tick() => {
+                    let rt_clone = rt.clone();
+                    let snap_res = tokio::task::spawn_blocking(move || rt_clone.observatory_snapshot()).await;
+                    if let Ok(snap) = snap_res {
+                        let payload = serde_json::json!({
+                            "viewer": viewer,
+                            "data": snap,
+                        });
+                        if tx
+                            .send(Ok(Event::default().event("snapshot").data(payload.to_string())))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 ev = bus_rx.recv() => {
@@ -336,11 +371,25 @@ async fn get_observatory_stream(
         rx.recv().await.map(|item| (item, rx))
     });
 
-    Ok(Sse::new(stream).keep_alive(
+    let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
-            .interval(Duration::from_secs(15))
+            .interval(Duration::from_secs(10))
             .text("ping"),
-    ))
+    );
+
+    // Explicit anti-buffering headers prevent Tailscale Serve / Nginx / Caddy from buffering or
+    // timing out long-lived SSE connections!
+    let mut resp = sse.into_response();
+    let hdrs = resp.headers_mut();
+    hdrs.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    hdrs.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    resp
 }
 
 async fn get_symbol_chart(

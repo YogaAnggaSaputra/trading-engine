@@ -1,5 +1,7 @@
 pub mod observatory;
+pub mod ws_pool;
 pub use observatory::*;
+pub use ws_pool::*;
 
 use accountability::{AccountabilityReport, PredictionAccountabilityEngine};
 use adaptive_learning::{AdaptiveLearningEngine, AdaptiveLearningSummary, TradingSession};
@@ -156,10 +158,15 @@ pub struct EngineRuntime {
     last_book_rebuild_ms: RwLock<HashMap<Symbol, i64>>,
     symbol_cooldowns: RwLock<HashMap<Symbol, (DateTime<Utc>, String)>>,
     ws_cmd_tx: RwLock<Option<tokio::sync::mpsc::Sender<WsControlCmd>>>,
-    active_ws_symbols: RwLock<BTreeSet<String>>,
-    /// Dynamic Top-10 rotating scanner WebSocket pool so live CVD, aggression imbalance,
-    /// Hawkes liquidation cascades & 500ms order book run continuously across active market leaders.
+    /// Authoritative Dynamic WebSocket Subscription Pool Manager (max 100 symbols = 600 streams,
+    /// 5-minute grace period before unsubscribing departed candidates, open positions & BTCUSDT pinned).
+    ws_pool: RwLock<DynamicWsPoolManager>,
+    /// Legacy rotating pool set kept solely for backward-compatible `sync_rotating_top_ws_pool` callers.
     rotating_ws_pool: RwLock<BTreeSet<String>>,
+    /// True once Binance Futures combined WS is connected and streaming (false after disconnect until reconnect).
+    ws_connected: AtomicBool,
+    /// Rolling 60-second timestamps of symbol REST refreshes (`refresh_symbol_data`) for Observatory metrics.
+    rest_refresh_timestamps: RwLock<VecDeque<DateTime<Utc>>>,
     /// 25-second 24h ticker cache in Live/Shadow mode (cuts `/fapi/v1/ticker/24hr` weight by >80%).
     cached_tickers_24h: RwLock<Option<(DateTime<Utc>, Vec<domain::Ticker24h>)>>,
     /// Per-symbol `(last_h1_refresh_ms, last_deriv_refresh_ms)` for incremental REST weight savings.
@@ -314,8 +321,10 @@ impl EngineRuntime {
             last_book_rebuild_ms: RwLock::new(HashMap::new()),
             symbol_cooldowns: RwLock::new(restored_cooldowns),
             ws_cmd_tx: RwLock::new(None),
-            active_ws_symbols: RwLock::new(BTreeSet::new()),
+            ws_pool: RwLock::new(DynamicWsPoolManager::default()),
             rotating_ws_pool: RwLock::new(BTreeSet::new()),
+            ws_connected: AtomicBool::new(false),
+            rest_refresh_timestamps: RwLock::new(VecDeque::with_capacity(128)),
             cached_tickers_24h: RwLock::new(None),
             symbol_refresh_timestamps: RwLock::new(HashMap::new()),
             started_at: now,
@@ -444,34 +453,228 @@ impl EngineRuntime {
         *self.ws_cmd_tx.write().unwrap() = Some(tx);
     }
 
-    /// Dynamically subscribes a Top-500 scanner-discovered symbol on the live Binance WS stream
-    /// (`kline_5m`, `kline_1h`, `aggTrade`, `depth20@500ms`, `markPrice@1s`, `forceOrder`) so
-    /// open positions & PullbackWatchlist symbols receive <5ms Fast-Path protection!
-    pub fn ensure_ws_subscribed(&self, sym: &Symbol) {
-        let inserted = self
-            .active_ws_symbols
-            .write()
+    pub fn is_ws_connected(&self) -> bool {
+        self.ws_connected.load(Ordering::Relaxed)
+    }
+
+    pub fn set_ws_connected(&self, connected: bool) {
+        self.ws_connected.store(connected, Ordering::Relaxed);
+    }
+
+    pub fn is_ws_subscribed(&self, sym: &Symbol) -> bool {
+        self.ws_pool.read().unwrap().is_subscribed(sym.as_str())
+    }
+
+    pub fn ws_subscribed_symbols(&self) -> Vec<String> {
+        self.ws_pool.read().unwrap().subscribed_symbols()
+    }
+
+    /// Records a symbol REST refresh event and returns the rolling count over the last 60 seconds.
+    fn record_rest_refresh(&self, now: DateTime<Utc>) -> usize {
+        let cutoff = now - chrono::Duration::seconds(60);
+        let mut q = self.rest_refresh_timestamps.write().unwrap();
+        while q.front().map(|t| *t < cutoff).unwrap_or(false) {
+            q.pop_front();
+        }
+        q.push_back(now);
+        q.len()
+    }
+
+    pub fn rest_refreshes_last_min(&self) -> usize {
+        let cutoff = Utc::now() - chrono::Duration::seconds(60);
+        let mut q = self.rest_refresh_timestamps.write().unwrap();
+        while q.front().map(|t| *t < cutoff).unwrap_or(false) {
+            q.pop_front();
+        }
+        q.len()
+    }
+
+    /// Computes oldest candidate data age (ms) across `symbols` at `now`.
+    pub fn oldest_data_age_ms(&self, symbols: &[Symbol], now: DateTime<Utc>) -> Option<i64> {
+        let md = self.market_data.read().unwrap();
+        symbols
+            .iter()
+            .filter_map(|sym| md.data_age_ms(sym, now))
+            .max()
+    }
+
+    /// Determines whether `symbol` requires a REST refresh:
+    /// - In Live/Shadow with active WebSocket streaming: ONLY for 1-shot initial candle/book/OI bootstrap
+    ///   OR genuine stale recovery (`age_ms > stale_data_max_age_ms`). Periodic REST polling STOPS!
+    /// - When the live WS stream is disconnected, returns `false` so stale data is NEVER masked by REST
+    ///   (preserving the hard stale-data entry block until WS reconnects!).
+    /// - In Paper mode (or standalone tests without spawned WS loop), refreshes when `< 20` bars or half-stale.
+    pub fn symbol_needs_rest_refresh(&self, sym: &Symbol, now: DateTime<Utc>) -> bool {
+        let stale_max_ms = self.config.engine.stale_data_max_age_ms;
+        let half_stale_ms = (stale_max_ms * 9 / 10).max(2_000);
+        let (m5_len, h1_len, has_book, has_deriv, age_ms) = {
+            let md = self.market_data.read().unwrap();
+            match md.get(sym) {
+                Some(s) => (
+                    s.candles_by_tf
+                        .get(&Timeframe::M5)
+                        .map(|b| b.len())
+                        .unwrap_or(0),
+                    s.candles_by_tf
+                        .get(&Timeframe::H1)
+                        .map(|b| b.len())
+                        .unwrap_or(0),
+                    s.order_book.is_some(),
+                    !s.derivatives.is_empty(),
+                    if s.last_update_utc <= DateTime::<Utc>::UNIX_EPOCH {
+                        i64::MAX
+                    } else {
+                        (now - s.last_update_utc).num_milliseconds()
+                    },
+                ),
+                None => (0, 0, false, false, i64::MAX),
+            }
+        };
+
+        if self.config.engine.mode == domain::ExecutionMode::Paper {
+            return m5_len < 20 || age_ms > half_stale_ms;
+        }
+
+        let ws_loop_active = self.ws_cmd_tx.read().unwrap().is_some();
+        if ws_loop_active {
+            if !self.ws_connected.load(Ordering::Relaxed) {
+                // WS is currently disconnected -> NEVER mask stale data with REST polling!
+                return false;
+            }
+            if self.is_ws_subscribed(sym) {
+                let needs_bootstrap = m5_len < 20 || h1_len < 12 || !has_book || !has_deriv;
+                let needs_stale_recovery = age_ms > stale_max_ms;
+                return needs_bootstrap || needs_stale_recovery;
+            }
+        }
+        m5_len < 20 || age_ms > half_stale_ms
+    }
+
+    /// Reconciles the Dynamic WebSocket Subscription Pool against the latest deep-scan pool:
+    /// - Subscribes all 6 streams (`aggTrade`, `depth20@500ms`, `forceOrder`, `kline_5m`, `kline_1h`, `markPrice@1s`)
+    /// - Retains departed symbols for a 5-minute grace period (no churn!)
+    /// - Caps total concurrent subscriptions at 100 symbols (600 streams), prioritizing highest-ranked
+    ///   candidates and permanently pinning `BTCUSDT`, all open positions, and active watchlist setups
+    /// - Emits batched `WsControlCmd::Subscribe` / `Unsubscribe` frames (respecting Binance <= 5 msg/s limit)
+    /// - Logs every subscribe/unsubscribe with explicit `(symbol, reason)`.
+    pub fn reconcile_deep_scan_ws_pool(
+        &self,
+        deep_pool_ranked: &[Symbol],
+        now: DateTime<Utc>,
+    ) -> WsPoolReconcileResult {
+        let open_positions: BTreeSet<String> = self
+            .portfolio
+            .read()
             .unwrap()
-            .insert(sym.as_str().to_string());
+            .open_positions
+            .keys()
+            .map(|s| s.as_str().to_uppercase())
+            .collect();
+        let watchlist: BTreeSet<String> = self
+            .pullback_watchlist
+            .read()
+            .unwrap()
+            .list()
+            .into_iter()
+            .map(|w| w.symbol.as_str().to_uppercase())
+            .collect();
+        let configured: BTreeSet<String> = self
+            .config
+            .exchange
+            .universe
+            .iter()
+            .take(10)
+            .map(|s| s.to_uppercase())
+            .collect();
+
+        let delta = self.ws_pool.write().unwrap().reconcile(
+            deep_pool_ranked,
+            &open_positions,
+            &watchlist,
+            &configured,
+            now,
+        );
+
+        let mut sub_streams: Vec<String> = Vec::new();
+        for (sym_s, reason) in &delta.subscribed {
+            info!(
+                symbol = %sym_s,
+                reason = %reason,
+                total_ws_symbols = delta.total_subscribed,
+                "Dynamic WS SUBSCRIBE"
+            );
+            sub_streams.extend(streams_for_symbol(sym_s));
+        }
+
+        let mut unsub_streams: Vec<String> = Vec::new();
+        for (sym_s, reason) in &delta.unsubscribed {
+            info!(
+                symbol = %sym_s,
+                reason = %reason,
+                total_ws_symbols = delta.total_subscribed,
+                "Dynamic WS UNSUBSCRIBE"
+            );
+            unsub_streams.extend(streams_for_symbol(sym_s));
+        }
+
+        if let Some(tx) = self.ws_cmd_tx.read().unwrap().as_ref() {
+            if !unsub_streams.is_empty() {
+                let _ = tx.try_send(WsControlCmd::Unsubscribe(unsub_streams));
+            }
+            if !sub_streams.is_empty() {
+                let _ = tx.try_send(WsControlCmd::Subscribe(sub_streams));
+            }
+        }
+
+        if !delta.subscribed.is_empty() || !delta.unsubscribed.is_empty() {
+            let sub_names: Vec<&str> = delta.subscribed.iter().map(|(s, _)| s.as_str()).collect();
+            let unsub_names: Vec<&str> =
+                delta.unsubscribed.iter().map(|(s, _)| s.as_str()).collect();
+            self.push_live_event(
+                "stream",
+                "info",
+                None,
+                format!(
+                    "WS pool updated: {} active ({} grace)",
+                    delta.total_subscribed, delta.in_grace_count
+                ),
+                format!(
+                    "+{} [{}] / -{} [{}]",
+                    sub_names.len(),
+                    sub_names.join(","),
+                    unsub_names.len(),
+                    unsub_names.join(",")
+                ),
+            );
+        }
+
+        delta
+    }
+
+    /// Dynamically subscribes a symbol immediately (e.g. newly opened position or PullbackWatchlist entry)
+    /// so it receives all 6 real-time Binance Futures streams with <5ms Fast-Path protection.
+    pub fn ensure_ws_subscribed(&self, sym: &Symbol) {
+        let sym_s = sym.as_str().to_uppercase();
+        let inserted = {
+            let mut pool = self.ws_pool.write().unwrap();
+            if pool.is_subscribed(&sym_s) {
+                false
+            } else {
+                pool.seed_subscribed(&sym_s, Utc::now());
+                true
+            }
+        };
         if !inserted {
             return;
         }
+        info!(symbol = %sym_s, reason = "ensure_ws_subscribed", "Dynamic WS SUBSCRIBE");
         if let Some(tx) = self.ws_cmd_tx.read().unwrap().as_ref() {
-            let lower = sym.as_str().to_lowercase();
-            let streams = vec![
-                format!("{lower}@kline_5m"),
-                format!("{lower}@kline_1h"),
-                format!("{lower}@aggTrade"),
-                format!("{lower}@depth20@500ms"),
-                format!("{lower}@markPrice@1s"),
-                format!("{lower}@forceOrder"),
-            ];
-            let _ = tx.try_send(WsControlCmd::Subscribe(streams));
+            let _ = tx.try_send(WsControlCmd::Subscribe(streams_for_symbol(&sym_s)));
         }
     }
 
-    /// Unsubscribes a dynamic WS symbol once it has no open position, is not in PullbackWatchlist,
-    /// is not the BTCUSDT market benchmark, and is not pinned in configured universe (keeps 2-Core VPS bandwidth & RAM minimal).
+    /// Unsubscribes a dynamic WS symbol when it has no open position, is not in PullbackWatchlist,
+    /// is not the BTCUSDT market benchmark, is not pinned in configured universe, and is not in rotating pool.
     pub fn maybe_unsubscribe_ws(&self, sym: &Symbol) {
         if sym.as_str().eq_ignore_ascii_case("BTCUSDT") {
             return;
@@ -502,33 +705,27 @@ impl EngineRuntime {
         if still_open || still_wl || in_rotating_pool {
             return;
         }
-        let removed = self
-            .active_ws_symbols
-            .write()
-            .unwrap()
-            .remove(sym.as_str());
+        let sym_s = sym.as_str().to_uppercase();
+        let removed = {
+            let mut pool = self.ws_pool.write().unwrap();
+            if pool.is_active_deep_scan(&sym_s) {
+                false
+            } else {
+                pool.remove_symbol(&sym_s)
+            }
+        };
         if removed {
+            info!(symbol = %sym_s, reason = "position_or_watchlist_closed", "Dynamic WS UNSUBSCRIBE");
             if let Some(tx) = self.ws_cmd_tx.read().unwrap().as_ref() {
-                let lower = sym.as_str().to_lowercase();
-                let streams = vec![
-                    format!("{lower}@kline_5m"),
-                    format!("{lower}@kline_1h"),
-                    format!("{lower}@aggTrade"),
-                    format!("{lower}@depth20@500ms"),
-                    format!("{lower}@markPrice@1s"),
-                    format!("{lower}@forceOrder"),
-                ];
-                let _ = tx.try_send(WsControlCmd::Unsubscribe(streams));
+                let _ = tx.try_send(WsControlCmd::Unsubscribe(streams_for_symbol(&sym_s)));
             }
         }
     }
 
-    /// Synchronizes the Dynamic Rotating Top-N WebSocket Pool with the current top viable market
-    /// leaders (bounded to `max_pool`, e.g. 10 -> ~66 streams total << Binance 200-stream limit).
-    /// Wakes up live `aggTrade` (CVD/Whale/Absorption), `forceOrder` (Hawkes Liquidation Cascade),
-    /// `depth20@500ms`, and `markPrice@1s` across ALL active scanner candidates with zero extra REST calls!
+    /// Backward-compatible rotating pool helper (production `scan_opportunities()` now calls
+    /// `reconcile_deep_scan_ws_pool` with 5-minute grace period and 100-symbol cap).
     pub fn sync_rotating_top_ws_pool(&self, top_symbols: &[Symbol], max_pool: usize) {
-        let cap = max_pool.clamp(1, 15);
+        let cap = max_pool.clamp(1, MAX_DYNAMIC_WS_SYMBOLS);
         let desired: BTreeSet<String> = top_symbols
             .iter()
             .take(cap)
@@ -936,9 +1133,12 @@ impl EngineRuntime {
 
     pub async fn refresh_symbol_data(&self, symbol: &Symbol) -> Result<(), DomainError> {
         let start = Instant::now();
-        let now_ms = Utc::now().timestamp_millis();
+        let now_utc = Utc::now();
+        let now_ms = now_utc.timestamp_millis();
+        self.record_rest_refresh(now_utc);
         let api_util = self.api_weight_utilization();
-        let (m5_len, h1_len, trades_len, deriv_len) = {
+        let ws_streaming_this_sym = self.is_ws_subscribed(symbol) && self.is_ws_connected();
+        let (m5_len, h1_len, trades_len, deriv_len, has_fresh_book) = {
             let md = self.market_data.read().unwrap();
             match md.get(symbol) {
                 Some(s) => (
@@ -952,8 +1152,12 @@ impl EngineRuntime {
                         .unwrap_or(0),
                     s.trades.len(),
                     s.derivatives.len(),
+                    s.order_book
+                        .as_ref()
+                        .map(|b| b.synced && (now_utc - b.updated_at).num_milliseconds() < 5_000)
+                        .unwrap_or(false),
                 ),
-                None => (0, 0, 0, 0),
+                None => (0, 0, 0, 0, false),
             }
         };
         let (last_h1_ms, last_deriv_ms) = self
@@ -964,11 +1168,12 @@ impl EngineRuntime {
             .copied()
             .unwrap_or((0, 0));
 
-        // Incremental Smart REST Refresh (cuts per-symbol weight by ~70-85%!):
-        // - Warm 5m buffer (>= 80 bars) fetches only latest 5 bars (weight 1 instead of 2)
-        // - Warm 1H buffer (>= 36 bars) refreshes at most every 5 minutes (0 weight in between)
-        // - Derivatives OI refreshes at most every 45 seconds (markPrice@1s streams free on WS)
-        // - Cold 20-weight aggTrades REST seed runs ONLY when API utilization < 50% (otherwise WS @aggTrade fills it free!)
+        // WS-First One-Shot Bootstrap + Incremental REST Refresh:
+        // - Newly subscribed symbols run 1-shot REST bootstrap for historical candles + OI once;
+        //   afterward live WS streams (`aggTrade`, `depth20@500ms`, `forceOrder`, `kline_5m`, `kline_1h`,
+        //   `markPrice@1s`) maintain <1s freshness with ZERO periodic REST calls!
+        // - When WS is already streaming this symbol, skip 20-weight `/fapi/v1/aggTrades` and skip
+        //   `/fapi/v1/depth` if WS `@depth20@500ms` already populated a synced <5s snapshot!
         let m5_limit = if m5_len >= 80 && self.config.engine.mode != domain::ExecutionMode::Paper {
             5
         } else {
@@ -977,7 +1182,8 @@ impl EngineRuntime {
         let need_h1 = h1_len < 36 || now_ms.saturating_sub(last_h1_ms) >= 300_000;
         let need_deriv = deriv_len < 2 || now_ms.saturating_sub(last_deriv_ms) >= 45_000;
         let need_oi_seed = deriv_len < 3 && api_util < 0.60;
-        let need_trades_seed = trades_len < 15 && api_util < 0.50;
+        let need_trades_seed = !ws_streaming_this_sym && trades_len < 15 && api_util < 0.50;
+        let need_book_rest = !(ws_streaming_this_sym && has_fresh_book);
 
         let candles_5m = self
             .exchange
@@ -990,7 +1196,11 @@ impl EngineRuntime {
         } else {
             Vec::new()
         };
-        let book = self.exchange.fetch_order_book(symbol, 20).await?;
+        let book_opt = if need_book_rest {
+            Some(self.exchange.fetch_order_book(symbol, 20).await?)
+        } else {
+            None
+        };
 
         // Seed 5m Open Interest history + Long/Short ratio ONCE on cold symbols so OI delta,
         // crowding/squeeze detection, and OU basis/funding half-life wake up immediately!
@@ -1097,13 +1307,17 @@ impl EngineRuntime {
                     md.push_trade(t);
                 }
                 // Apply live order book & live derivatives LAST so `last_update_utc` reflects `Utc::now()`
-                md.set_order_book_snapshot(book);
+                if let Some(book) = book_opt {
+                    md.set_order_book_snapshot(book);
+                }
                 md.push_derivatives(deriv);
             } else {
                 for t in seeded_trades {
                     md.push_trade(t);
                 }
-                md.set_order_book_snapshot(book);
+                if let Some(book) = book_opt {
+                    md.set_order_book_snapshot(book);
+                }
             }
             // Auto-heal transient quarantine once a clean REST refresh succeeds!
             if all_candles_ok {
@@ -1261,17 +1475,10 @@ impl EngineRuntime {
     /// enriched with Alt/BTC Relative Strength, Market Breadth, BTC Stress Gate, and Pairwise Lower-Tail Deduplication.
     pub async fn scan_opportunities(&self) -> Result<Vec<RankedOpportunity>, DomainError> {
         let now_refresh = Utc::now();
-        let half_stale_ms = (self.config.engine.stale_data_max_age_ms * 9 / 10).max(2_000);
         // Keep BTC benchmark fresh BEFORE evaluating BTC shock gate & cross-asset correlations
+        // (WS-subscribed BTCUSDT skips periodic REST refresh completely while healthy!).
         let btc_sym = Symbol::new("BTCUSDT");
-        let btc_age_ms = self
-            .market_data
-            .read()
-            .unwrap()
-            .get(&btc_sym)
-            .map(|s| (now_refresh - s.last_update_utc).num_milliseconds())
-            .unwrap_or(i64::MAX);
-        if btc_age_ms > half_stale_ms {
+        if self.symbol_needs_rest_refresh(&btc_sym, now_refresh) {
             let _ = self.refresh_symbol_data(&btc_sym).await;
         }
 
@@ -1400,26 +1607,21 @@ impl EngineRuntime {
             }
             deep_syms_probed.extend(batch_syms.iter().cloned());
 
-            // Refresh any candidate in this batch that has <20 5m candles OR is older than half the stale window in parallel
+            // Dynamic WS Subscribe FIRST (1-shot subscribe with 5-minute grace period, up to 100 symbols):
+            // Ensures newly discovered deep-scan candidates immediately attach to Binance WS streams,
+            // while already-subscribed warm symbols skip REST refresh completely!
+            if matches!(
+                self.config.engine.mode,
+                domain::ExecutionMode::Live | domain::ExecutionMode::Shadow
+            ) {
+                self.reconcile_deep_scan_ws_pool(&deep_syms_probed, now_refresh);
+            }
+
+            // Refresh ONLY symbols needing 1-shot initial candle bootstrap or genuine stale recovery
+            // (warm WS-subscribed symbols execute ZERO REST calls!).
             let stale_syms: Vec<Symbol> = batch_syms
                 .iter()
-                .filter(|sym| {
-                    self.market_data
-                        .read()
-                        .unwrap()
-                        .get(sym)
-                        .map(|s| {
-                            let m5_len = s
-                                .candles_by_tf
-                                .get(&Timeframe::M5)
-                                .map(|b| b.len())
-                                .unwrap_or(0);
-                            m5_len < 20
-                                || (now_refresh - s.last_update_utc).num_milliseconds()
-                                    > half_stale_ms
-                        })
-                        .unwrap_or(true)
-                })
+                .filter(|sym| self.symbol_needs_rest_refresh(sym, now_refresh))
                 .cloned()
                 .collect();
             if !stale_syms.is_empty() {
@@ -1559,9 +1761,11 @@ impl EngineRuntime {
         } else {
             &deep_syms_probed
         };
-        // Attach Dynamic Rotating Top-10 WebSocket Pool so ALL active market leaders stream real-time
-        // aggTrade (CVD/Whale/Absorption), forceOrder (Hawkes Cascade), depth20@500ms & markPrice@1s!
-        self.sync_rotating_top_ws_pool(corr_pool, 10);
+        // Finalize Dynamic WS pool reconciliation (5-minute grace period, max 100 symbols = 600 streams,
+        // permanently pinning BTCUSDT, open positions, and active PullbackWatchlist setups).
+        let ws_reconcile = self.reconcile_deep_scan_ws_pool(corr_pool, Utc::now());
+        let oldest_cand_age = self.oldest_data_age_ms(corr_pool, Utc::now());
+        let rest_per_min = self.rest_refreshes_last_min();
         let pairwise_stress = self.refresh_pairwise_stress_correlations(corr_pool);
         let deep_syms = deep_syms_probed;
         let taker_bps = self
@@ -1630,6 +1834,11 @@ impl EngineRuntime {
             cov_shrinkage_intensity: cov_shrink,
             cov_assets,
             cov_matrix,
+            ws_subscribed_symbols_count: ws_reconcile.total_subscribed,
+            ws_grace_symbols_count: ws_reconcile.in_grace_count,
+            ws_connected: self.is_ws_connected(),
+            oldest_candidate_data_age_ms: oldest_cand_age,
+            rest_refreshes_last_min: rest_per_min,
         };
         *self.latest_funnel.write().unwrap() = funnel;
 
@@ -1829,8 +2038,9 @@ impl EngineRuntime {
         }
         let is_shadow = self.config.engine.mode == domain::ExecutionMode::Shadow;
 
-        // In Live/Shadow mode, proactively refresh any open position whose cached data is stale
-        // (backup safety net alongside Dynamic WS Subscribe for Top-500 symbols!).
+        // In Live/Shadow mode, open positions are permanently pinned on WS (receiving 500ms book &
+        // 1s markPrice updates). Only invoke REST recovery if an open position genuinely goes stale
+        // (> stale_data_max_age_ms), and poll OI gently every 120s when API weight has headroom.
         if matches!(
             self.config.engine.mode,
             domain::ExecutionMode::Live | domain::ExecutionMode::Shadow
@@ -1838,13 +2048,6 @@ impl EngineRuntime {
             let now_chk = Utc::now();
             let now_chk_ms = now_chk.timestamp_millis();
             for sym in &open_syms {
-                let age_ms = self
-                    .market_data
-                    .read()
-                    .unwrap()
-                    .get(sym)
-                    .map(|s| (now_chk - s.last_update_utc).num_milliseconds())
-                    .unwrap_or(i64::MAX);
                 let last_deriv_ms = self
                     .symbol_refresh_timestamps
                     .read()
@@ -1852,10 +2055,10 @@ impl EngineRuntime {
                     .get(sym)
                     .map(|&(_, d)| d)
                     .unwrap_or(0);
-                if age_ms > 15_000 {
+                if self.symbol_needs_rest_refresh(sym, now_chk) {
                     let _ = self.refresh_symbol_data(sym).await;
-                } else if now_chk_ms.saturating_sub(last_deriv_ms) >= 45_000
-                    && self.api_weight_utilization() < 0.70
+                } else if now_chk_ms.saturating_sub(last_deriv_ms) >= 120_000
+                    && self.api_weight_utilization() < 0.50
                 {
                     if let Ok(deriv) = self.exchange.fetch_derivatives_metrics(sym).await {
                         self.market_data.write().unwrap().push_derivatives(deriv);
@@ -2648,18 +2851,10 @@ impl EngineRuntime {
             wl.list().into_iter().map(|s| s.symbol).collect()
         };
         let wl_set: std::collections::HashSet<Symbol> = wl_syms.iter().cloned().collect();
-        // Proactively refresh stale PullbackWatchlist symbols so queued setups that temporarily dropped
-        // below Top 10 in broad scan are still checked when price taps their VWAP pullback zone!
-        let half_stale_ms = (self.config.engine.stale_data_max_age_ms * 9 / 10).max(2_000);
+        // Proactively refresh any PullbackWatchlist symbol ONLY if it genuinely needs bootstrap/recovery
+        // (watchlist symbols are pinned on live WS so warm setups execute 0 REST refreshes!).
         for wsym in &wl_syms {
-            let age_ms = self
-                .market_data
-                .read()
-                .unwrap()
-                .get(wsym)
-                .map(|s| (now_scan - s.last_update_utc).num_milliseconds())
-                .unwrap_or(i64::MAX);
-            if age_ms > half_stale_ms {
+            if self.symbol_needs_rest_refresh(wsym, now_scan) {
                 let _ = self.refresh_symbol_data(wsym).await;
             }
         }
@@ -3592,7 +3787,19 @@ impl EngineRuntime {
         let eq = self.portfolio.read().unwrap().equity_usdt;
         let cap = resolve_capital_profile(eq, &self.config.risk);
         let mode = self.risk.read().unwrap().mode();
-        let funnel = self.latest_funnel.read().unwrap().clone();
+        let mut funnel = self.latest_funnel.read().unwrap().clone();
+        let eval_syms: Vec<Symbol> = evaluations.iter().map(|e| e.symbol.clone()).collect();
+        if let Some(eval_oldest) = self.oldest_data_age_ms(&eval_syms, Utc::now()) {
+            funnel.oldest_candidate_data_age_ms = Some(eval_oldest);
+        }
+        {
+            let pool = self.ws_pool.read().unwrap();
+            funnel.ws_subscribed_symbols_count = pool.subscribed_count();
+            funnel.ws_grace_symbols_count = pool.grace_count();
+        }
+        funnel.ws_connected = self.is_ws_connected();
+        funnel.rest_refreshes_last_min = self.rest_refreshes_last_min();
+        *self.latest_funnel.write().unwrap() = funnel.clone();
         let wl_cnt = self.pullback_watchlist.read().unwrap().len();
         let duration_ms = cycle_timer.elapsed().as_millis() as u64;
         self.record_pipeline_cycle(PipelineCycleTrace {
@@ -3991,13 +4198,15 @@ impl EngineRuntime {
                 reason: reason.clone(),
             })
             .collect();
-        let active_ws_streams: Vec<String> = self
-            .active_ws_symbols
-            .read()
-            .unwrap()
-            .iter()
-            .cloned()
-            .collect();
+        let (active_ws_streams, ws_grace_symbols_count) = {
+            let pool = self.ws_pool.read().unwrap();
+            (pool.subscribed_symbols(), pool.grace_count())
+        };
+        let ws_connected = self.is_ws_connected();
+        let rest_refreshes_last_min = self.rest_refreshes_last_min();
+        let oldest_candidate_data_age_ms = latest_cycle
+            .as_ref()
+            .and_then(|c| c.funnel.oldest_candidate_data_age_ms);
         let active_config = ActiveConfigSummary {
             execution_mode: self.config.engine.mode,
             testnet: self.config.exchange.testnet,
@@ -4195,6 +4404,10 @@ impl EngineRuntime {
             tracked_symbols,
             active_cooldowns,
             active_ws_streams,
+            ws_connected,
+            ws_grace_symbols_count,
+            oldest_candidate_data_age_ms,
+            rest_refreshes_last_min,
             active_session: TradingSession::from_utc(now_snap),
             active_config,
             rate_limit_used_weight: self.exchange.rate_limit_used_weight(),
@@ -4361,6 +4574,7 @@ impl EngineRuntime {
     pub async fn ingest_ws_message(&self, msg: BinanceWsMessage) {
         match msg {
             BinanceWsMessage::RawJson(val) => {
+                self.ws_connected.store(true, Ordering::Relaxed);
                 if let Some(ev) = parse_binance_ws_payload(&val) {
                     self.metrics
                         .market_events_processed
@@ -4492,31 +4706,73 @@ impl EngineRuntime {
                 }
             }
             BinanceWsMessage::Disconnected { reason } => {
-                let mut healing = self.self_healing.write().unwrap();
-                let mut risk = self.risk.write().unwrap();
-                let mut md = self.market_data.write().unwrap();
-                healing.handle_trigger(
-                    HealingTrigger::WebSocketDisconnected {
-                        symbol: None,
-                        reason,
-                    },
-                    &mut risk,
-                    &mut md,
-                    &self.store,
-                    Some(&self.parquet),
-                    &self.metrics,
+                self.ws_connected.store(false, Ordering::Relaxed);
+                let marked_stale = {
+                    let mut healing = self.self_healing.write().unwrap();
+                    let mut risk = self.risk.write().unwrap();
+                    let mut md = self.market_data.write().unwrap();
+                    // HARD SAFETY RULE: On WS disconnect, immediately mark ALL cached symbols stale
+                    // so `validate_freshness` strictly blocks any new entry until live streams recover!
+                    let cnt = md.mark_all_stale();
+                    healing.handle_trigger(
+                        HealingTrigger::WebSocketDisconnected {
+                            symbol: None,
+                            reason: reason.clone(),
+                        },
+                        &mut risk,
+                        &mut md,
+                        &self.store,
+                        Some(&self.parquet),
+                        &self.metrics,
+                    );
+                    cnt
+                };
+                warn!(
+                    reason = %reason,
+                    marked_stale,
+                    "Binance WS disconnected -> marked all cached symbols stale; blocking new entries until reconnect"
+                );
+                self.push_live_event(
+                    "stream",
+                    "warn",
+                    None,
+                    format!("Binance WS disconnected ({marked_stale} symbols marked stale)"),
+                    reason,
                 );
             }
             BinanceWsMessage::Reconnected { attempt } => {
-                info!(attempt, "Binance WS reconnected -> refreshing snapshots");
-                let syms: Vec<Symbol> = self
-                    .active_ws_symbols
-                    .read()
-                    .unwrap()
-                    .iter()
-                    .map(Symbol::new)
-                    .collect();
-                for sym in syms {
+                self.ws_connected.store(true, Ordering::Relaxed);
+                // Re-bootstrap ONLY open positions + BTCUSDT + up to 10 active WS symbols needing
+                // candle/book recovery (remaining subscribed symbols self-heal within 500ms via depth20/markPrice!).
+                let mut priority_syms: Vec<Symbol> = vec![Symbol::new("BTCUSDT")];
+                for open_sym in self.portfolio.read().unwrap().open_positions.keys() {
+                    if !priority_syms.contains(open_sym) {
+                        priority_syms.push(open_sym.clone());
+                    }
+                }
+                for sym_s in self.ws_subscribed_symbols() {
+                    let sym = Symbol::new(sym_s);
+                    if !priority_syms.contains(&sym) && priority_syms.len() < 12 {
+                        priority_syms.push(sym);
+                    }
+                }
+                info!(
+                    attempt,
+                    total_subscribed = self.ws_pool.read().unwrap().subscribed_count(),
+                    bootstrapping = priority_syms.len(),
+                    "Binance WS reconnected -> all active streams re-subscribed; refreshing priority snapshots"
+                );
+                self.push_live_event(
+                    "stream",
+                    "success",
+                    None,
+                    format!("Binance WS reconnected (attempt #{attempt})"),
+                    format!("Re-bootstrapping {} priority symbols", priority_syms.len()),
+                );
+                for sym in priority_syms {
+                    if self.api_weight_utilization() >= 0.65 {
+                        break;
+                    }
                     if let Ok(snap) = self.exchange.fetch_order_book(&sym, 20).await {
                         self.market_data.write().unwrap().set_order_book_snapshot(snap);
                     }
@@ -4552,24 +4808,20 @@ impl EngineRuntime {
                 initial_syms.insert(wl.symbol.as_str().to_string());
             }
             {
-                let mut active = self.active_ws_symbols.write().unwrap();
+                let mut pool = self.ws_pool.write().unwrap();
+                let now_boot = Utc::now();
                 for s in &initial_syms {
-                    active.insert(s.clone());
+                    pool.seed_subscribed(s, now_boot);
                 }
             }
             for s in &initial_syms {
-                let lower = s.to_lowercase();
-                streams.push(format!("{lower}@kline_5m"));
-                streams.push(format!("{lower}@kline_1h"));
-                streams.push(format!("{lower}@aggTrade"));
-                streams.push(format!("{lower}@depth20@500ms"));
-                streams.push(format!("{lower}@markPrice@1s"));
-                streams.push(format!("{lower}@forceOrder"));
+                streams.extend(streams_for_symbol(s));
             }
             if !streams.is_empty() {
-                let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(2048);
-                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(128);
+                let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(4096);
+                let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(256);
                 *self.ws_cmd_tx.write().unwrap() = Some(cmd_tx);
+                self.ws_connected.store(true, Ordering::Relaxed);
                 handles.push(BinanceFuturesAdapter::spawn_combined_stream_dynamic(
                     self.config.exchange.active_ws_url().to_string(),
                     streams,
@@ -4666,28 +4918,24 @@ impl EngineRuntime {
                     let now = Utc::now();
                     let _ = rt.refresh_operational_mode(now);
 
-                    // Periodic lightweight OI & L/S Ratio refresh (~90s) for WS universe + open positions
-                    // so Open Interest & FreshLongBuildup/ShortCovering NEVER freeze on WS-streamed pairs!
+                    // Gentle OI refresh ONLY for open positions every ~180s when API weight < 45%
+                    // (markPrice/funding/candles/book/trades/liquidations already stream free on WS!).
                     let now_ms = now.timestamp_millis();
                     if matches!(
                         rt.config.engine.mode,
                         domain::ExecutionMode::Live | domain::ExecutionMode::Shadow
-                    ) && now_ms - rt.last_deriv_oi_refresh_ms.load(Ordering::Relaxed) >= 90_000
+                    ) && now_ms - rt.last_deriv_oi_refresh_ms.load(Ordering::Relaxed) >= 180_000
+                        && rt.api_weight_utilization() < 0.45
                     {
                         rt.last_deriv_oi_refresh_ms.store(now_ms, Ordering::Relaxed);
-                        let mut oi_syms: Vec<Symbol> = rt
-                            .active_ws_symbols
+                        let oi_syms: Vec<Symbol> = rt
+                            .portfolio
                             .read()
                             .unwrap()
-                            .iter()
-                            .take(12)
-                            .map(Symbol::new)
+                            .open_positions
+                            .keys()
+                            .cloned()
                             .collect();
-                        for osym in rt.portfolio.read().unwrap().open_positions.keys() {
-                            if !oi_syms.contains(osym) {
-                                oi_syms.push(osym.clone());
-                            }
-                        }
                         for sym in oi_syms {
                             if let Ok(deriv) = rt.exchange.fetch_derivatives_metrics(&sym).await {
                                 rt.market_data.write().unwrap().push_derivatives(deriv);
