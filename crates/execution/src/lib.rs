@@ -168,6 +168,19 @@ impl ExecutionEngine {
         } else {
             reference_price
         };
+        // Stale-signal guard (2026-12-19 SOL incident): sizing/SL/TP were computed
+        // from the signal reference price, but the live top-of-book had already
+        // moved ~1.1% away, silently doubling the actual SL risk. Refuse to
+        // chase when the executable anchor deviates from the reference by more
+        // than max(15 bps, 25% of the planned SL distance).
+        let sl_dist = (reference_price - hard_sl).abs();
+        let deviation = (maker_anchor - reference_price).abs();
+        let max_deviation = (reference_price * Decimal::new(15, 4)).max(sl_dist / Decimal::new(4, 0));
+        if deviation > max_deviation {
+            return Err(DomainError::RiskViolation(format!(
+                "Stale signal entry aborted: live anchor {maker_anchor} deviates {deviation} from signal reference {reference_price} (max {max_deviation})"
+            )));
+        }
         let qty = spec.round_quantity(quantity);
         let px = spec.round_price(maker_anchor);
         let sl_px = spec.round_price(hard_sl);
