@@ -1,6 +1,7 @@
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{header, Extensions, HeaderMap, StatusCode, Uri};
+use axum::extract::{ConnectInfo, Path, Query, Request, State};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -216,8 +217,51 @@ fn authorize_tailscale_viewer(
     })
 }
 
+fn allowed_app_origin(headers: &HeaderMap) -> Option<HeaderValue> {
+    let origin = headers.get(header::ORIGIN)?.to_str().ok()?;
+    match origin {
+        "https://localhost"
+        | "http://localhost"
+        | "capacitor://localhost"
+        | "http://127.0.0.1:5173" => HeaderValue::from_str(origin).ok(),
+        _ => None,
+    }
+}
+
+/// Strictly scoped CORS middleware for `/ui/api/*` ONLY so the bundled Capacitor Android `.apk`
+/// (`https://localhost` / `capacitor://localhost`) can reach the VPS directly over Tailscale.
+/// Never emits wildcard `*` and never bypasses `authorize_tailscale_viewer`.
+async fn observatory_app_cors(req: Request, next: Next) -> Response {
+    let origin = allowed_app_origin(req.headers());
+    if req.method() == Method::OPTIONS {
+        let mut resp = StatusCode::NO_CONTENT.into_response();
+        if let Some(orig) = origin {
+            let h = resp.headers_mut();
+            h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig);
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            );
+            h.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Content-Type, Accept, Authorization, X-Observatory-Token"),
+            );
+            h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+            h.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+        return resp;
+    }
+    let mut resp = next.run(req).await;
+    if let Some(orig) = origin {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig);
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    resp
+}
+
 pub fn observatory_routes() -> Router<ApiState> {
-    Router::new()
+    let api_router = Router::new()
         .route("/ui/api/snapshot", get(get_observatory_snapshot))
         .route("/ui/api/stream", get(get_observatory_stream))
         .route("/ui/api/market/{pair}/chart", get(get_symbol_chart))
@@ -231,6 +275,10 @@ pub fn observatory_routes() -> Router<ApiState> {
             "/ui/api/strategies/propose",
             post(post_observatory_strategy_proposal),
         )
+        .layer(middleware::from_fn(observatory_app_cors));
+
+    Router::new()
+        .merge(api_router)
         .route("/", get(serve_spa_root))
         .route("/assets/{*file}", get(serve_spa_asset))
         .route("/{*path}", get(serve_spa_fallback))

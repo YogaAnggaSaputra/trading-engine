@@ -6,6 +6,7 @@ import type {
   TailscaleViewerInfo,
 } from '../types/observatory';
 import { withAuthQuery } from '../lib/format';
+import { subscribeConnectionChange } from '../lib/connection';
 
 export type StreamStatus =
   | 'connecting'
@@ -62,7 +63,16 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const [reconnectCount, setReconnectCount] = useState(0);
   const [paused, setPaused] = useState(false);
+  const [connRev, setConnRev] = useState(0);
   const [toasts, setToasts] = useState<EngineRealtimeEvent[]>([]);
+
+  useEffect(() => {
+    return subscribeConnectionChange(() => {
+      setError(null);
+      setReconnectAttempt(0);
+      setConnRev((r) => r + 1);
+    });
+  }, []);
 
   const pausedRef = useRef(false);
   pausedRef.current = paused;
@@ -107,7 +117,7 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
 
   useEffect(() => {
     void fetchOnce();
-  }, [fetchOnce]);
+  }, [fetchOnce, connRev]);
 
   useEffect(() => {
     if (paused) {
@@ -248,7 +258,7 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       es?.close();
     };
-  }, [paused]);
+  }, [paused, connRev]);
 
   const togglePause = useCallback(() => {
     setPaused((p) => !p);

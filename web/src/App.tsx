@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
+import { AnimatePresence, MotionConfig, motion } from 'framer-motion';
 import {
   Activity,
   CandlestickChart as ChartIcon,
@@ -12,10 +13,13 @@ import {
   Server,
   ShieldCheck,
   SlidersHorizontal,
+  Wifi,
 } from 'lucide-react';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import { useObservatoryStream } from './hooks/useObservatoryStream';
 import { useUiPrefs } from './hooks/useUiPrefs';
 import { OverviewView } from './views/OverviewView';
+import { AuroraHomeView } from './views/AuroraHomeView';
 import { PipelineLiveView } from './views/PipelineLiveView';
 import { MarketChartView } from './views/MarketChartView';
 import { PositionsOrdersView } from './views/PositionsOrdersView';
@@ -25,6 +29,9 @@ import { ResearchLabView } from './views/ResearchLabView';
 import { MobileBottomNav, type WorkspaceTab } from './components/MobileBottomNav';
 import { SystemHealthDrawer } from './components/SystemHealthDrawer';
 import { AlertToasts } from './components/AlertToasts';
+import { LaunchSplash } from './components/LaunchSplash';
+import { ConnectionSheet } from './components/ConnectionSheet';
+import { isNativeCapacitorApp, loadConnectionConfig } from './lib/connection';
 import { fmtUsdt } from './lib/format';
 import { tr, translateOperationalMode } from './lib/i18n';
 
@@ -51,6 +58,19 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<WorkspaceTab>('overview');
   const [selectedMarketSymbol, setSelectedMarketSymbol] = useState<string>('BTCUSDT');
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [connOpen, setConnOpen] = useState(false);
+  const [showSplash, setShowSplash] = useState<boolean>(() => isNativeCapacitorApp() || window.innerWidth <= 900);
+
+  useEffect(() => {
+    if (isNativeCapacitorApp()) {
+      void StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+      void StatusBar.setBackgroundColor({ color: '#080713' }).catch(() => {});
+      if (!loadConnectionConfig().baseUrl) {
+        const t = window.setTimeout(() => setConnOpen(true), 1550);
+        return () => window.clearTimeout(t);
+      }
+    }
+  }, []);
 
   const handleInspectMarket = (sym: string) => {
     setSelectedMarketSymbol(sym);
@@ -106,7 +126,19 @@ export const App: React.FC = () => {
   const maxW = snapshot?.rate_limit_max_weight ?? 2400;
 
   return (
-    <div className="app-shell">
+    <MotionConfig reducedMotion="user">
+      {/* GPU-composited drifting aurora background */}
+      <div className="qo-ambient-canvas" aria-hidden="true">
+        <span className="qo-aurora-orb one" />
+        <span className="qo-aurora-orb two" />
+        <span className="qo-aurora-orb three" />
+      </div>
+
+      <AnimatePresence>
+        {showSplash && <LaunchSplash onDone={() => setShowSplash(false)} />}
+      </AnimatePresence>
+
+      <div className="app-shell">
       {/* Persistent Top Operational Rail */}
       <header className="topbar">
         <div className="topbar-brand">
@@ -437,65 +469,118 @@ export const App: React.FC = () => {
         )}
 
         {!snapshot ? (
-          <div className="pane-body" style={{ padding: 28 }}>
-            <h1 className="section-title" style={{ marginBottom: 14 }}>
-              {tr(lang, 'Menghubungkan ke Trading Engine Daemon…', 'Connecting to Trading Engine Daemon…')}
+          <motion.div
+            className="qo-glass-card"
+            initial={{ opacity: 0, y: 18 }}
+            animate={{ opacity: 1, y: 0 }}
+            style={{ margin: '18px 4px', textAlign: 'center', padding: '32px 22px' }}
+          >
+            <span className="qo-circle-icon purple" style={{ margin: '0 auto 14px' }}>
+              <Wifi size={22} />
+            </span>
+            <h1 style={{ fontSize: 19, margin: '0 0 8px', color: '#fff' }}>
+              {tr(lang, 'Hubungkan ke VPS via Tailscale', 'Connect to VPS via Tailscale')}
             </h1>
-            <div className="skeleton-line" style={{ width: '55%', marginBottom: 12 }} />
-            <div className="skeleton-line" style={{ width: '100%', height: 180, marginBottom: 14 }} />
-            <div className="skeleton-line" style={{ width: '80%' }} />
-          </div>
+            <p style={{ fontSize: 12.5, color: 'rgba(235,234,248,0.68)', margin: '0 0 20px' }}>
+              {tr(
+                lang,
+                'Pastikan Tailscale aktif di HP dan VPS, lalu masukkan alamat IP Tailscale engine kamu.',
+                'Ensure Tailscale is active on phone and VPS, then enter your engine Tailscale IP.',
+              )}
+            </p>
+            <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
+              <motion.button
+                type="button"
+                className="qo-pill-btn white"
+                style={{ padding: '0 22px' }}
+                whileTap={{ scale: 0.95 }}
+                onClick={() => setConnOpen(true)}
+              >
+                <Wifi size={16} />
+                {tr(lang, 'Atur Tailscale', 'Setup Tailscale')}
+              </motion.button>
+              <motion.button
+                type="button"
+                className="qo-pill-btn ghost"
+                style={{ padding: '0 18px' }}
+                whileTap={{ scale: 0.95 }}
+                onClick={() => void refreshNow()}
+              >
+                {tr(lang, 'Coba Lagi', 'Retry')}
+              </motion.button>
+            </div>
+          </motion.div>
         ) : (
-          <>
-            {tab === 'overview' && (
-              <OverviewView
-                snapshot={snapshot}
-                lang={lang}
-                onNavigate={setTab}
-                onInspectMarket={handleInspectMarket}
-              />
-            )}
-            {tab === 'pipeline' && (
-              <PipelineLiveView
-                snapshot={snapshot}
-                onInspectMarket={handleInspectMarket}
-                lang={lang}
-              />
-            )}
-            {tab === 'market' && (
-              <MarketChartView
-                snapshot={snapshot}
-                selectedSymbol={selectedMarketSymbol}
-                onSelectSymbol={setSelectedMarketSymbol}
-                lang={lang}
-                density={density}
-              />
-            )}
-            {tab === 'positions' && (
-              <PositionsOrdersView
-                snapshot={snapshot}
-                onInspectMarket={handleInspectMarket}
-                lang={lang}
-              />
-            )}
-            {tab === 'decisions' && (
-              <DecisionsTradesView
-                snapshot={snapshot}
-                onInspectMarket={handleInspectMarket}
-                lang={lang}
-              />
-            )}
-            {tab === 'learning' && (
-              <LearningRiskView snapshot={snapshot} lang={lang} density={density} />
-            )}
-            {tab === 'research' && (
-              <ResearchLabView snapshot={snapshot} onRefresh={refreshNow} lang={lang} />
-            )}
-          </>
+          <AnimatePresence mode="wait">
+            <motion.div
+              key={tab}
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+            >
+              {tab === 'overview' && (
+                <>
+                  <AuroraHomeView
+                    snapshot={snapshot}
+                    status={status}
+                    lang={lang}
+                    onNavigate={setTab}
+                    onInspectSymbol={handleInspectMarket}
+                    onOpenConnection={() => setConnOpen(true)}
+                  />
+                  <div className="qo-desktop-overview">
+                    <OverviewView
+                      snapshot={snapshot}
+                      lang={lang}
+                      onNavigate={setTab}
+                      onInspectMarket={handleInspectMarket}
+                    />
+                  </div>
+                </>
+              )}
+              {tab === 'pipeline' && (
+                <PipelineLiveView
+                  snapshot={snapshot}
+                  onInspectMarket={handleInspectMarket}
+                  lang={lang}
+                />
+              )}
+              {tab === 'market' && (
+                <MarketChartView
+                  snapshot={snapshot}
+                  selectedSymbol={selectedMarketSymbol}
+                  onSelectSymbol={setSelectedMarketSymbol}
+                  lang={lang}
+                  density={density}
+                />
+              )}
+              {tab === 'positions' && (
+                <PositionsOrdersView
+                  snapshot={snapshot}
+                  onInspectMarket={handleInspectMarket}
+                  lang={lang}
+                />
+              )}
+              {tab === 'decisions' && (
+                <DecisionsTradesView
+                  snapshot={snapshot}
+                  onInspectMarket={handleInspectMarket}
+                  lang={lang}
+                />
+              )}
+              {tab === 'learning' && (
+                <LearningRiskView snapshot={snapshot} lang={lang} density={density} />
+              )}
+              {tab === 'research' && (
+                <ResearchLabView snapshot={snapshot} onRefresh={refreshNow} lang={lang} />
+              )}
+            </motion.div>
+          </AnimatePresence>
         )}
       </main>
 
-      {/* Mobile Fixed Thumb-Zone Bottom Navigation (<= 860px) */}
+      {/* Signature Floating White Pill Bottom Dock */}
       <MobileBottomNav
         activeTab={tab}
         onSelect={setTab}
@@ -504,6 +589,15 @@ export const App: React.FC = () => {
         overconfidenceAlert={Boolean(snapshot?.performance.accountability.overconfidence_detected)}
         proposalsCount={snapshot?.strategy_proposals.length ?? 0}
         lang={lang}
+        onOpenConnection={() => setConnOpen(true)}
+      />
+
+      {/* Tailscale VPS Connection Sheet */}
+      <ConnectionSheet
+        open={connOpen}
+        onClose={() => setConnOpen(false)}
+        peerIp={viewer?.peer_ip}
+        status={status}
       />
 
       {/* Slide-Over System Health & Display Controls Drawer */}
@@ -525,6 +619,7 @@ export const App: React.FC = () => {
       {/* Real-Time SSE Event Toast Stack */}
       <AlertToasts toasts={toasts} onDismiss={dismissToast} lang={lang} />
     </div>
+    </MotionConfig>
   );
 };
 

@@ -1,0 +1,961 @@
+/* =========================================================================
+   QUANT OBSERVATORY — AURORA MOBILE FINTECH THEME & MOTION GRAPHICS
+   Inspired by obsidian-violet aurora depth, crisp white floating pills,
+   tactile spring physics, rounded-cap donut arcs & dot-matrix heatmaps.
+   ========================================================================= */
+
+:root {
+  --qo-bg: #080713;
+  --qo-surface: #121024;
+  --qo-surface-elev: #191632;
+  --qo-border: rgba(255, 255, 255, 0.085);
+  --qo-violet: #7360ff;
+  --qo-violet-bright: #9886ff;
+  --qo-emerald: #4cf08d;
+  --qo-amber: #ffcb47;
+  --qo-rose: #ff5b86;
+  --qo-ink: #f7f7fb;
+  --qo-ink-soft: rgba(235, 234, 248, 0.68);
+  --qo-white: #ffffff;
+  --qo-dark-ink: #0d0b1a;
+}
+
+/* ── Ambient Animated Aurora Canvas (GPU composited 60fps) ─────────────── */
+.qo-ambient-canvas {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% -10%, #1c1442 0%, #080713 55%, #06050e 100%);
+}
+
+.qo-aurora-orb {
+  position: absolute;
+  border-radius: 999px;
+  filter: blur(72px);
+  opacity: 0.42;
+  will-change: transform;
+}
+
+.qo-aurora-orb.one {
+  width: 340px;
+  height: 340px;
+  top: -120px;
+  right: -90px;
+  background: radial-gradient(circle, #7c5cff 0%, rgba(124, 92, 255, 0) 72%);
+  animation: qoDriftOne 14s ease-in-out infinite alternate;
+}
+
+.qo-aurora-orb.two {
+  width: 280px;
+  height: 280px;
+  top: 32%;
+  left: -130px;
+  background: radial-gradient(circle, #3ee57f 0%, rgba(62, 229, 127, 0) 72%);
+  opacity: 0.16;
+  animation: qoDriftTwo 18s ease-in-out infinite alternate;
+}
+
+.qo-aurora-orb.three {
+  width: 300px;
+  height: 300px;
+  bottom: -90px;
+  right: -110px;
+  background: radial-gradient(circle, #6d28d9 0%, rgba(109, 40, 217, 0) 72%);
+  opacity: 0.24;
+  animation: qoDriftOne 20s ease-in-out infinite alternate-reverse;
+}
+
+@keyframes qoDriftOne {
+  0% { transform: translate3d(0, 0, 0) scale(1); }
+  100% { transform: translate3d(-28px, 34px, 0) scale(1.12); }
+}
+
+@keyframes qoDriftTwo {
+  0% { transform: translate3d(0, 0, 0) scale(0.95); }
+  100% { transform: translate3d(38px, -28px, 0) scale(1.15); }
+}
+
+/* ── Launch Splash Screen ──────────────────────────────────────────────── */
+.qo-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #070612;
+  overflow: hidden;
+}
+
+.qo-splash-aurora {
+  position: absolute;
+  width: 460px;
+  height: 460px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(115, 96, 255, 0.55) 0%, rgba(76, 240, 141, 0.18) 45%, transparent 72%);
+  filter: blur(55px);
+}
+
+.qo-splash-center {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 20px;
+}
+
+.qo-orbit-stage {
+  position: relative;
+  width: 176px;
+  height: 176px;
+  display: grid;
+  place-items: center;
+}
+
+.qo-orbit-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.qo-splash-orb {
+  width: 78px;
+  height: 78px;
+  border-radius: 26px;
+  display: grid;
+  place-items: center;
+  background: linear-gradient(145deg, #7c6bff 0%, #3a2b8f 100%);
+  box-shadow: 0 18px 48px rgba(115, 96, 255, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+}
+
+.qo-splash-brand {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.qo-splash-brand span {
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: #ffffff;
+}
+
+.qo-splash-brand small {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.58);
+  letter-spacing: 0.04em;
+}
+
+.qo-splash-loader {
+  width: 132px;
+  height: 3px;
+  border-radius: 999px;
+  transform-origin: left center;
+  background: linear-gradient(90deg, #7c6bff, #4cf08d, #ffcb47);
+}
+
+/* ── Aurora Mobile Home Stack ──────────────────────────────────────────── */
+.qo-aurora-home {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .app-shell {
+    position: relative;
+    z-index: 1;
+    background: transparent !important;
+    padding-bottom: 108px !important;
+  }
+
+  .topbar {
+    background: rgba(12, 10, 26, 0.55) !important;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06) !important;
+    padding-top: max(10px, env(safe-area-inset-top)) !important;
+  }
+
+  .qo-aurora-home {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    padding: 4px 2px 20px;
+  }
+
+  .qo-desktop-overview {
+    display: none !important;
+  }
+}
+
+.qo-desktop-overview {
+  display: block;
+}
+
+/* ── Hero Equity Card ──────────────────────────────────────────────────── */
+.qo-hero-card {
+  position: relative;
+  overflow: hidden;
+  border-radius: 30px;
+  padding: 20px 18px 22px;
+  background: linear-gradient(155deg, rgba(84, 62, 198, 0.48) 0%, rgba(20, 17, 42, 0.92) 62%, rgba(12, 10, 25, 0.96) 100%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 22px 54px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  text-align: center;
+}
+
+.qo-hero-aurora-blob {
+  position: absolute;
+  width: 240px;
+  height: 240px;
+  top: -110px;
+  right: -60px;
+  border-radius: 999px;
+  background: radial-gradient(circle, rgba(139, 118, 255, 0.65) 0%, transparent 70%);
+  filter: blur(36px);
+  pointer-events: none;
+  animation: qoDriftOne 10s ease-in-out infinite alternate;
+}
+
+.qo-hero-top {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 16px;
+}
+
+.qo-hero-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #fff;
+}
+
+.qo-live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  animation: qoPulseDot 1.8s ease-in-out infinite;
+}
+
+@keyframes qoPulseDot {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.38); opacity: 0.65; }
+}
+
+.qo-hero-mode {
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(76, 240, 141, 0.16);
+  color: #4cf08d;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+
+.qo-hero-label {
+  position: relative;
+  font-size: 12px;
+  color: var(--qo-ink-soft);
+  margin-bottom: 4px;
+}
+
+.qo-hero-balance {
+  position: relative;
+  font-size: 44px;
+  font-weight: 700;
+  letter-spacing: -0.04em;
+  line-height: 1.05;
+  color: #ffffff;
+  text-shadow: 0 4px 28px rgba(124, 107, 255, 0.35);
+}
+
+.qo-hero-pnl {
+  position: relative;
+  margin-top: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.qo-hero-pnl.pos { color: var(--qo-emerald); }
+.qo-hero-pnl.neg { color: var(--qo-rose); }
+.qo-hero-pnl span { color: var(--qo-ink-soft); font-weight: 500; }
+
+/* 4 Floating Circular White Quick Actions (Ref Image 2 Right) */
+.qo-quick-actions {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-top: 22px;
+}
+
+.qo-qa-item {
+  border: 0;
+  background: transparent;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.qo-qa-circle {
+  width: 50px;
+  height: 50px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  background: #ffffff;
+  color: #0e0c1f;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+/* ── Sections & Glass Cards ────────────────────────────────────────────── */
+.qo-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.qo-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+}
+
+.qo-section-head h2 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.02em;
+}
+
+.qo-icon-arrow {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--qo-border);
+  background: rgba(255, 255, 255, 0.06);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.qo-glass-card {
+  border-radius: 26px;
+  padding: 18px;
+  background: linear-gradient(165deg, rgba(25, 22, 50, 0.88) 0%, rgba(14, 12, 30, 0.94) 100%);
+  border: 1px solid var(--qo-border);
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.qo-card-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.qo-card-title {
+  font-size: 15px;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.015em;
+}
+
+.qo-card-sub {
+  font-size: 11px;
+  color: var(--qo-ink-soft);
+  margin-top: 2px;
+}
+
+.qo-card-stat {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--qo-emerald);
+}
+
+/* ── Horizontal Capital Flow Wave Cards ────────────────────────────────── */
+.qo-flow-scroll {
+  display: flex;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 2px 2px 6px;
+  scroll-snap-type: x mandatory;
+  scrollbar-width: none;
+}
+
+.qo-flow-scroll::-webkit-scrollbar { display: none; }
+
+.qo-flow-card {
+  position: relative;
+  flex: 0 0 172px;
+  scroll-snap-align: start;
+  overflow: hidden;
+  border-radius: 24px;
+  padding: 16px 16px 42px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.qo-flow-card.tone-violet {
+  background: linear-gradient(155deg, rgba(80, 68, 185, 0.55) 0%, rgba(22, 18, 48, 0.96) 100%);
+}
+.qo-flow-card.tone-plum {
+  background: linear-gradient(155deg, rgba(168, 52, 108, 0.45) 0%, rgba(28, 14, 34, 0.96) 100%);
+}
+.qo-flow-card.tone-emerald {
+  background: linear-gradient(155deg, rgba(36, 138, 92, 0.48) 0%, rgba(14, 28, 28, 0.96) 100%);
+}
+.qo-flow-card.tone-amber {
+  background: linear-gradient(155deg, rgba(168, 120, 32, 0.45) 0%, rgba(28, 22, 14, 0.96) 100%);
+}
+
+.qo-flow-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.qo-flow-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.09em;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.qo-flow-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  display: grid;
+  place-items: center;
+}
+
+.qo-flow-value {
+  font-size: 23px;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.03em;
+}
+
+.qo-flow-sub {
+  margin-top: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.qo-flow-sub.pos { color: var(--qo-emerald); }
+.qo-flow-sub.neg { color: var(--qo-rose); }
+
+.qo-flow-wave {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  height: 46px;
+}
+
+/* ── Active Position Cards ─────────────────────────────────────────────── */
+.qo-status-chip {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 4px 10px;
+  border-radius: 999px;
+  letter-spacing: 0.05em;
+}
+.qo-status-chip.ok { background: rgba(76, 240, 141, 0.14); color: var(--qo-emerald); }
+.qo-status-chip.warn { background: rgba(255, 91, 134, 0.18); color: var(--qo-rose); }
+
+.qo-pos-stack { display: flex; flex-direction: column; gap: 10px; }
+
+.qo-pos-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(24, 21, 48, 0.88);
+  color: #fff;
+  text-align: left;
+  cursor: pointer;
+}
+
+.qo-side-orb {
+  width: 40px;
+  height: 40px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-weight: 800;
+  font-size: 14px;
+}
+.qo-side-orb.long { background: rgba(76, 240, 141, 0.2); color: var(--qo-emerald); }
+.qo-side-orb.short { background: rgba(255, 91, 134, 0.2); color: var(--qo-rose); }
+
+.qo-pos-mid { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.qo-pos-mid strong { font-size: 14px; }
+.qo-pos-mid small { font-size: 11px; color: var(--qo-amber); margin-left: 4px; }
+.qo-pos-mid span { font-size: 11px; color: var(--qo-ink-soft); }
+.qo-pos-mid span.neg { color: var(--qo-rose); font-weight: 700; }
+
+.qo-pos-right { text-align: right; display: flex; flex-direction: column; gap: 2px; }
+.qo-pos-right.pos strong { color: var(--qo-emerald); }
+.qo-pos-right.neg strong { color: var(--qo-rose); }
+.qo-pos-right small { font-size: 10.5px; color: var(--qo-ink-soft); }
+
+/* ── Segmented Donut Breakdown ─────────────────────────────────────────── */
+.qo-ring-pct {
+  font-size: 22px;
+  font-weight: 700;
+  color: #fff;
+  letter-spacing: -0.03em;
+}
+
+.qo-ring-layout {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.qo-ring-wrap {
+  position: relative;
+  width: 152px;
+  height: 152px;
+  flex-shrink: 0;
+}
+
+.qo-ring-svg { width: 100%; height: 100%; }
+
+.qo-ring-center {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.qo-ring-center strong { font-size: 24px; color: #fff; line-height: 1.05; }
+.qo-ring-center span { font-size: 10.5px; color: var(--qo-ink-soft); margin-top: 2px; }
+
+.qo-ring-legend {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.qo-legend-pill {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.qo-legend-orb { width: 12px; height: 12px; border-radius: 999px; flex-shrink: 0; }
+.qo-legend-meta { display: flex; flex-direction: column; line-height: 1.1; }
+.qo-legend-code { font-size: 11px; font-weight: 700; color: #fff; }
+.qo-legend-label { font-size: 10px; color: var(--qo-ink-soft); }
+
+/* ── Vertical Pill Confidence Bars (Ref Image 2 Left) ──────────────────── */
+.qo-vbars-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 10px;
+}
+
+.qo-vbar-slot {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: pointer;
+}
+
+.qo-vbar-track {
+  position: relative;
+  height: 162px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.qo-vbar-fill {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  border-radius: 999px;
+  background: linear-gradient(180deg, #ffffff 0%, #dcd8ff 100%);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 8px;
+  box-shadow: 0 10px 24px rgba(130, 114, 255, 0.35);
+}
+
+.qo-vbar-fill.hot {
+  background: linear-gradient(180deg, #4cf08d 0%, #d9ffe8 100%);
+  box-shadow: 0 10px 28px rgba(76, 240, 141, 0.42);
+}
+
+.qo-vbar-cap {
+  font-size: 10px;
+  font-weight: 800;
+  color: #0e0c1f;
+  padding: 6px 8px;
+  border-radius: 999px;
+  background: rgba(14, 12, 31, 0.09);
+}
+
+.qo-vbar-bottom {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding-bottom: 10px;
+  color: #fff;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.65);
+}
+
+.qo-vbar-bottom span { font-size: 11.5px; font-weight: 700; }
+.qo-vbar-bottom small { font-size: 9px; letter-spacing: 0.05em; opacity: 0.82; }
+
+/* ── Dot-Matrix Activity Grid (Ref Image 2 Middle) ─────────────────────── */
+.qo-dot-grid {
+  display: grid;
+  grid-template-columns: repeat(14, 1fr);
+  gap: 6px;
+}
+
+.qo-dot-cell {
+  aspect-ratio: 1;
+  border-radius: 999px;
+  display: block;
+}
+
+.qo-dot-cell.lvl-0, .qo-dot-legend i.lvl-0 { background: rgba(255, 255, 255, 0.09); }
+.qo-dot-cell.lvl-1, .qo-dot-legend i.lvl-1 {
+  background: linear-gradient(135deg, #8b76ff, #5b46e8);
+  box-shadow: 0 0 10px rgba(124, 107, 255, 0.45);
+}
+.qo-dot-cell.lvl-2, .qo-dot-legend i.lvl-2 {
+  background: linear-gradient(135deg, #5ff599, #22c55e);
+  box-shadow: 0 0 10px rgba(76, 240, 141, 0.55);
+}
+
+.qo-dot-legend {
+  display: flex;
+  gap: 14px;
+  margin-top: 12px;
+  font-size: 10.5px;
+  color: var(--qo-ink-soft);
+}
+.qo-dot-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.qo-dot-legend i { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
+
+/* ── Dual-Line Insights Chart ──────────────────────────────────────────── */
+.qo-line-legend {
+  display: flex;
+  gap: 12px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--qo-ink-soft);
+}
+.qo-line-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.qo-line-legend i { width: 7px; height: 7px; border-radius: 999px; display: inline-block; }
+.qo-line-legend i.green { background: #4cf08d; }
+.qo-line-legend i.white { background: #ffffff; }
+
+.qo-dual-svg { width: 100%; height: auto; display: block; }
+
+/* ── Market List (Ref Image 2 Right) ───────────────────────────────────── */
+.qo-market-list { display: flex; flex-direction: column; gap: 8px; }
+
+.qo-market-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 8px;
+  border: 0;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.03);
+  color: #fff;
+  cursor: pointer;
+  text-align: left;
+}
+
+.qo-coin-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 800;
+  color: #0e0c1f;
+  background: linear-gradient(145deg, #ffffff 0%, #c8c2ff 100%);
+}
+
+.qo-market-mid { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.qo-market-mid strong { font-size: 13.5px; }
+.qo-market-mid small { font-size: 11px; color: var(--qo-ink-soft); }
+
+.qo-market-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.9);
+}
+
+/* ── Floating White Pill Bottom Dock (Ref Image 2 Right!) ──────────────── */
+.qo-pill-dock-wrap {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .qo-pill-dock-wrap {
+    position: fixed;
+    left: 16px;
+    right: 16px;
+    bottom: max(16px, env(safe-area-inset-bottom));
+    z-index: 900;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+  }
+
+  .qo-pill-dock {
+    pointer-events: auto;
+    width: 100%;
+    max-width: 360px;
+    height: 64px;
+    padding: 6px;
+    border-radius: 999px;
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    align-items: center;
+    background: #ffffff;
+    box-shadow: 0 18px 46px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.35);
+  }
+
+  .qo-dock-btn {
+    position: relative;
+    height: 52px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: rgba(14, 12, 31, 0.55);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: color 0.18s ease;
+  }
+
+  .qo-dock-btn.active {
+    color: #ffffff;
+  }
+
+  .qo-dock-active-bubble {
+    position: absolute;
+    inset: 2px;
+    border-radius: 999px;
+    background: #0d0b1a;
+    box-shadow: 0 8px 20px rgba(13, 11, 26, 0.45);
+  }
+
+  .qo-dock-icon {
+    position: relative;
+    z-index: 2;
+    display: grid;
+    place-items: center;
+  }
+
+  .qo-dock-dot {
+    position: absolute;
+    top: -6px;
+    right: -8px;
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 999px;
+    background: var(--qo-violet);
+    color: #fff;
+    font-size: 9px;
+    font-weight: 800;
+    font-style: normal;
+    display: grid;
+    place-items: center;
+  }
+}
+
+/* ── Bottom Sheet & Tailscale Connection Modal ─────────────────────────── */
+.qo-sheet-backdrop,
+.qo-aurora-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  background: rgba(5, 4, 12, 0.72);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.qo-sheet-panel {
+  width: 100%;
+  max-width: 480px;
+  border-radius: 30px 30px 0 0;
+  padding: 12px 20px max(24px, env(safe-area-inset-bottom));
+  background: linear-gradient(180deg, #1b1738 0%, #0d0b1e 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 -22px 60px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.qo-sheet-grab {
+  width: 42px;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  margin: 0 auto 2px;
+}
+
+.qo-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.qo-sheet-title-row { display: flex; align-items: center; gap: 12px; }
+.qo-sheet-title-row strong { display: block; font-size: 16px; color: #fff; }
+.qo-sheet-title-row small { font-size: 11px; color: var(--qo-ink-soft); }
+
+.qo-circle-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+}
+.qo-circle-icon.purple {
+  background: linear-gradient(145deg, #7c6bff, #5240cc);
+  color: #fff;
+  box-shadow: 0 8px 20px rgba(115, 96, 255, 0.45);
+}
+
+.qo-circle-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+.qo-circle-btn.dark { background: rgba(255, 255, 255, 0.08); color: #fff; }
+
+.qo-field-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 14px;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.qo-field-card label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.85);
+}
+
+.qo-field-card input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color: #fff;
+  font-size: 15px;
+  font-family: 'JetBrains Mono', monospace;
+  outline: none;
+}
+
+.qo-field-card small { font-size: 10.5px; color: var(--qo-ink-soft); }
+
+.qo-conn-result {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 18px;
+  font-size: 12px;
+}
+.qo-conn-result.ok { background: rgba(76, 240, 141, 0.14); color: var(--qo-emerald); border: 1px solid rgba(76, 240, 141, 0.3); }
+.qo-conn-result.err { background: rgba(255, 91, 134, 0.14); color: var(--qo-rose); border: 1px solid rgba(255, 91, 134, 0.3); }
+.qo-conn-result strong { display: block; }
+.qo-conn-result small { opacity: 0.85; }
+
+.qo-sheet-actions { display: grid; grid-template-columns: 1fr 1.3fr; gap: 10px; }
+
+.qo-pill-btn {
+  height: 48px;
+  border-radius: 999px;
+  border: 0;
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.qo-pill-btn.white { background: #ffffff; color: #0d0b1a; }
+.qo-pill-btn.ghost { background: rgba(255, 255, 255, 0.08); color: #fff; border: 1px solid rgba(255, 255, 255, 0.12); }
+
+.qo-spin { animation: qoSpin 0.9s linear infinite; }
+@keyframes qoSpin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  .qo-aurora-orb, .qo-hero-aurora-blob, .qo-live-dot { animation: none !important; }
+}

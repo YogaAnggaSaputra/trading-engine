@@ -92,18 +92,13 @@ export function fmtProfitFactor(pf: number | null | undefined, status?: string):
   return humanizeCode(status);
 }
 
+import { buildApiUrl, loadConnectionConfig } from './connection';
+
 export function getTokenParam(): string | null {
-  try {
-    const u = new URL(window.location.href);
-    return u.searchParams.get('token');
-  } catch {
-    return null;
-  }
+  const tok = loadConnectionConfig().token;
+  return tok || null;
 }
 
 export function withAuthQuery(path: string): string {
-  const tok = getTokenParam();
-  if (!tok) return path;
-  const sep = path.includes('?') ? '&' : '?';
-  return `${path}${sep}token=${encodeURIComponent(tok)}`;
+  return buildApiUrl(path);
 }
