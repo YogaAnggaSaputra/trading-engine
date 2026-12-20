@@ -1,445 +1,274 @@
 import React, { useMemo } from 'react';
 import { motion } from 'framer-motion';
+import { ArrowDownRight, ArrowUpRight } from 'lucide-react';
 
-/* ── 1. Capital Flow Wave Card (Inspired by Ref Image 1 Middle) ────────── */
-interface CapitalFlowCardProps {
-  label: string;
+/* ── 1. Capital Flow Matte Pair (Ref Image 1 Center) ───────────────────── */
+export interface FlowTileData {
+  eyebrow: string;
   value: string;
-  sub: string;
-  positive?: boolean;
-  tone: 'violet' | 'plum' | 'emerald' | 'amber';
-  icon: React.ReactNode;
-  delay?: number;
+  delta: string;
+  positive: boolean;
+  tone: 'indigo' | 'plum';
+  badgeIcon: React.ReactNode;
 }
 
-export const CapitalFlowWaveCard: React.FC<CapitalFlowCardProps> = ({
-  label,
-  value,
-  sub,
-  positive = true,
-  tone,
-  icon,
-  delay = 0,
-}) => {
-  const stroke =
-    tone === 'emerald'
-      ? '#4cf08d'
-      : tone === 'plum'
-        ? '#f06ba8'
-        : tone === 'amber'
-          ? '#ffcb47'
-          : '#928aff';
-
-  return (
-    <motion.div
-      className={`qo-flow-card tone-${tone}`}
-      initial={{ opacity: 0, y: 18, scale: 0.96 }}
-      animate={{ opacity: 1, y: 0, scale: 1 }}
-      whileTap={{ scale: 0.97 }}
-      transition={{ duration: 0.45, delay, ease: [0.22, 1, 0.36, 1] }}
-    >
-      <div className="qo-flow-card-head">
-        <span className="qo-flow-label">{label}</span>
-        <span className="qo-flow-icon">{icon}</span>
+export const CapitalFlowPair: React.FC<{ tiles: [FlowTileData, FlowTileData] }> = ({ tiles }) => (
+  <div className="ref-flow-grid">
+    {tiles.map((t) => (
+      <div key={t.eyebrow} className={`ref-flow-tile tone-${t.tone}`}>
+        <div className="ref-flow-top">
+          <span className="ref-flow-eyebrow">{t.eyebrow}</span>
+          <span className="ref-flow-mark" aria-hidden="true">{t.badgeIcon}</span>
+        </div>
+        <div className="ref-flow-big mono">{t.value}</div>
+        <div className={`ref-flow-delta ${t.positive ? 'up' : 'dn'}`}>
+          <span>{t.delta}</span>
+          {t.positive ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
+        </div>
+        {/* Subtle matte silhouette curve, zero neon glow */}
+        <svg className="ref-flow-curve" viewBox="0 0 160 44" preserveAspectRatio="none" aria-hidden="true">
+          <path d="M0 34 C46 8, 96 42, 160 12 L160 44 L0 44 Z" fill="rgba(255,255,255,0.04)" />
+        </svg>
       </div>
-      <div className="qo-flow-value mono">{value}</div>
-      <div className={`qo-flow-sub ${positive ? 'pos' : 'neg'}`}>{sub}</div>
-      <svg className="qo-flow-wave" viewBox="0 0 180 62" preserveAspectRatio="none" aria-hidden="true">
-        <motion.path
-          d="M0 44 C30 22, 58 58, 92 34 C124 12, 150 40, 180 18 L180 62 L0 62 Z"
-          fill={`${stroke}22`}
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          transition={{ duration: 0.7, delay: delay + 0.12 }}
-        />
-        <motion.path
-          d="M0 44 C30 22, 58 58, 92 34 C124 12, 150 40, 180 18"
-          fill="none"
-          stroke={stroke}
-          strokeWidth="2.5"
-          strokeLinecap="round"
-          initial={{ pathLength: 0 }}
-          animate={{ pathLength: 1 }}
-          transition={{ duration: 0.95, delay: delay + 0.08, ease: [0.22, 1, 0.36, 1] }}
-        />
-      </svg>
-    </motion.div>
-  );
-};
+    ))}
+  </div>
+);
 
-/* ── 2. Segmented Earning Process Donut Ring (Ref Image 1 Middle) ──────── */
+/* ── 2. Segmented Thick Donut + Right Badge Stack (Ref Image 1 Center) ─── */
 export interface DonutSegment {
-  label: string;
   code: string;
   value: number;
   color: string;
+  icon: string;
 }
 
-interface EarningProcessRingProps {
-  centerValue: string;
-  centerLabel: string;
+export const EarningProcessRing: React.FC<{
+  title: string;
   headlinePct: string;
+  centerValue: string;
+  centerSub: string;
   segments: DonutSegment[];
-}
-
-export const EarningProcessRing: React.FC<EarningProcessRingProps> = ({
-  centerValue,
-  centerLabel,
-  headlinePct,
-  segments,
-}) => {
-  const radius = 58;
-  const circ = 2 * Math.PI * radius;
+}> = ({ title, headlinePct, centerValue, centerSub, segments }) => {
+  const r = 52;
+  const circ = 2 * Math.PI * r;
   const total = Math.max(
     1,
-    segments.reduce((sum, s) => sum + Math.max(0.05, s.value), 0),
+    segments.reduce((s, x) => s + Math.max(0.08, x.value), 0),
   );
-
-  let accLen = 0;
-  const arcs = segments.map((s) => {
-    const share = Math.max(0.05, s.value) / total;
-    const len = Math.max(12, share * circ - 10);
-    const offset = -accLen;
-    accLen += share * circ;
-    return { ...s, len, offset };
+  let cursor = 0;
+  const arcs = segments.map((seg) => {
+    const portion = Math.max(0.08, seg.value) / total;
+    const dash = Math.max(10, portion * circ - 8);
+    const offset = -cursor;
+    cursor += portion * circ;
+    return { ...seg, dash, offset };
   });
 
   return (
-    <motion.div
-      className="qo-glass-card qo-ring-card"
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.5, delay: 0.14, ease: [0.22, 1, 0.36, 1] }}
-    >
-      <div className="qo-card-row">
-        <span className="qo-card-title">Engine Breakdown</span>
-        <span className="qo-ring-pct mono">{headlinePct}</span>
+    <section className="ref-card">
+      <div className="ref-card-head">
+        <h3>{title}</h3>
+        <span className="ref-card-pct mono">{headlinePct}</span>
       </div>
-
-      <div className="qo-ring-layout">
-        <div className="qo-ring-wrap">
-          <svg viewBox="0 0 156 156" className="qo-ring-svg">
-            <circle
-              cx="78"
-              cy="78"
-              r={radius}
-              fill="none"
-              stroke="rgba(255,255,255,0.06)"
-              strokeWidth="16"
-            />
-            <motion.g
-              style={{ transformOrigin: '78px 78px' }}
-              initial={{ rotate: -135 }}
-              animate={{ rotate: -90 }}
-              transition={{ duration: 0.9, ease: [0.22, 1, 0.36, 1] }}
-            >
-              {arcs.map((a, idx) => (
+      <div className="ref-ring-row">
+        <div className="ref-ring-box">
+          <svg viewBox="0 0 136 136" className="ref-ring-svg">
+            <circle cx="68" cy="68" r={r} fill="none" stroke="rgba(255,255,255,0.06)" strokeWidth="18" />
+            <g transform="rotate(-90 68 68)">
+              {arcs.map((a) => (
                 <motion.circle
                   key={a.code}
-                  cx="78"
-                  cy="78"
-                  r={radius}
+                  cx="68"
+                  cy="68"
+                  r={r}
                   fill="none"
                   stroke={a.color}
-                  strokeWidth="15"
+                  strokeWidth="18"
                   strokeLinecap="round"
-                  strokeDasharray={`${a.len} ${circ}`}
-                  initial={{ strokeDashoffset: a.offset + a.len }}
+                  strokeDasharray={`${a.dash} ${circ}`}
+                  initial={{ strokeDashoffset: a.offset + a.dash }}
                   animate={{ strokeDashoffset: a.offset }}
-                  transition={{
-                    duration: 0.85,
-                    delay: 0.18 + idx * 0.09,
-                    ease: [0.22, 1, 0.36, 1],
-                  }}
+                  transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
                 />
               ))}
-            </motion.g>
+            </g>
           </svg>
-          <div className="qo-ring-center">
+          <div className="ref-ring-mid">
             <strong className="mono">{centerValue}</strong>
-            <span>{centerLabel}</span>
+            <span>{centerSub}</span>
           </div>
         </div>
-
-        <div className="qo-ring-legend">
-          {segments.map((s, idx) => (
-            <motion.div
-              key={s.code}
-              className="qo-legend-pill"
-              initial={{ opacity: 0, x: 16 }}
-              animate={{ opacity: 1, x: 0 }}
-              transition={{ duration: 0.38, delay: 0.2 + idx * 0.06 }}
-            >
-              <span className="qo-legend-orb" style={{ background: s.color }} />
-              <div className="qo-legend-meta">
-                <span className="qo-legend-code">{s.code}</span>
-                <span className="qo-legend-label">{s.label}</span>
-              </div>
-            </motion.div>
+        <div className="ref-badge-col">
+          {segments.map((s) => (
+            <div key={s.code} className="ref-badge-item">
+              <span className="ref-badge-dot" style={{ background: s.color }}>
+                {s.icon}
+              </span>
+              <span className="ref-badge-code">{s.code}</span>
+            </div>
           ))}
         </div>
       </div>
-    </motion.div>
+    </section>
   );
 };
 
-/* ── 3. Vertical Rounded Pill Allocation Bars (Ref Image 2 Left) ───────── */
-export interface ConfidenceBarItem {
-  symbol: string;
-  pct: number; // 0..100
-  badge: string;
-  hot?: boolean;
-}
-
-interface PairConfidenceBarsProps {
+/* ── 3. Clean Dual-Line Insights Chart (Ref Image 2 Center) ────────────── */
+export const GoalProgressChart: React.FC<{
   title: string;
-  subtitle: string;
-  items: ConfidenceBarItem[];
-  onPickSymbol: (sym: string) => void;
-}
+  totalLabel: string;
+  primaryLabel: string;
+  secondaryLabel: string;
+  primarySeries: number[];
+  secondarySeries: number[];
+}> = ({ title, totalLabel, primaryLabel, secondaryLabel, primarySeries, secondarySeries }) => {
+  const w = 300;
+  const h = 112;
+  const padL = 6;
+  const padR = 8;
+  const padY = 12;
 
-export const PairConfidenceBars: React.FC<PairConfidenceBarsProps> = ({
-  title,
-  subtitle,
-  items,
-  onPickSymbol,
-}) => {
+  const all = [...primarySeries, ...secondarySeries].filter(Number.isFinite);
+  const minV = all.length ? Math.min(...all) : 0;
+  const maxV = all.length ? Math.max(...all) : 1;
+  const span = Math.max(1e-6, maxV - minV);
+
+  const mapPts = (arr: number[]) => {
+    const safe = arr.length >= 2 ? arr : [minV, maxV];
+    return safe.map((v, i) => ({
+      x: padL + (i / (safe.length - 1)) * (w - padL - padR),
+      y: h - padY - ((v - minV) / span) * (h - padY * 2),
+    }));
+  };
+
+  const p1 = mapPts(primarySeries);
+  const p2 = mapPts(secondarySeries);
+  const d1 = p1.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const d2 = p2.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+
   return (
-    <motion.div
-      className="qo-glass-card"
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.5, delay: 0.2, ease: [0.22, 1, 0.36, 1] }}
-    >
-      <div className="qo-card-row">
-        <div>
-          <span className="qo-card-title">{title}</span>
-          <div className="qo-card-sub">{subtitle}</div>
-        </div>
+    <section className="ref-card">
+      <div className="ref-card-head">
+        <h3>{title}</h3>
+        <span className="ref-card-sub mono">{totalLabel}</span>
       </div>
-
-      <div className="qo-vbars-row">
-        {items.slice(0, 4).map((it, idx) => {
-          const clamped = Math.max(12, Math.min(100, it.pct));
-          return (
-            <motion.button
-              key={it.symbol}
-              type="button"
-              className="qo-vbar-slot"
-              onClick={() => onPickSymbol(it.symbol)}
-              whileTap={{ scale: 0.94 }}
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.4, delay: 0.22 + idx * 0.07 }}
-            >
-              <div className="qo-vbar-track">
-                <motion.div
-                  className={`qo-vbar-fill ${it.hot ? 'hot' : ''}`}
-                  initial={{ height: '10%' }}
-                  animate={{ height: `${clamped}%` }}
-                  transition={{
-                    type: 'spring',
-                    stiffness: 120,
-                    damping: 18,
-                    delay: 0.24 + idx * 0.08,
-                  }}
-                >
-                  <span className="qo-vbar-cap">{it.symbol.replace(/USDT$/, '').slice(0, 4)}</span>
-                </motion.div>
-                <div className="qo-vbar-bottom">
-                  <span className="mono">{Math.round(it.pct)}%</span>
-                  <small>{it.badge}</small>
-                </div>
-              </div>
-            </motion.button>
-          );
-        })}
+      <div className="ref-line-legend">
+        <span><i className="lime" /> {primaryLabel}</span>
+        <span><i className="white" /> {secondaryLabel}</span>
       </div>
-    </motion.div>
+      <svg viewBox={`0 0 ${w} ${h}`} className="ref-dual-svg">
+        {[0.2, 0.5, 0.8].map((r) => (
+          <line
+            key={r}
+            x1={padL}
+            x2={w - padR}
+            y1={h * r}
+            y2={h * r}
+            stroke="rgba(255,255,255,0.06)"
+            strokeWidth="1"
+          />
+        ))}
+        <motion.path
+          d={d2}
+          fill="none"
+          stroke="#FFFFFF"
+          strokeWidth="2"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          initial={{ pathLength: 0 }}
+          animate={{ pathLength: 1 }}
+          transition={{ duration: 0.55, ease: [0.22, 1, 0.36, 1] }}
+        />
+        <motion.path
+          d={d1}
+          fill="none"
+          stroke="#6ADF4A"
+          strokeWidth="2"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          initial={{ pathLength: 0 }}
+          animate={{ pathLength: 1 }}
+          transition={{ duration: 0.65, ease: [0.22, 1, 0.36, 1] }}
+        />
+        {p2.slice(-5).map((pt, i) => (
+          <circle key={`w-${i}`} cx={pt.x} cy={pt.y} r="2.6" fill="#FFFFFF" />
+        ))}
+        {p1.slice(-5).map((pt, i) => (
+          <circle key={`g-${i}`} cx={pt.x} cy={pt.y} r="2.6" fill="#6ADF4A" />
+        ))}
+      </svg>
+    </section>
   );
 };
 
-/* ── 4. Dot-Matrix Activity Heatmap (Ref Image 2 Middle) ───────────────── */
-interface ActivityDotMatrixProps {
+/* ── 4. Crisp Dot-Matrix Activity Grid (Ref Image 2 Center) ────────────── */
+/* Pure CSS (zero Framer Motion per-cell overhead, zero neon glow!) */
+export const ContributionDotGrid: React.FC<{
   title: string;
   statText: string;
-  values: number[]; // 0 = dim, 1 = violet (WAIT/scan), 2 = green (positive/entered/live)
-}
-
-export const ActivityDotMatrix: React.FC<ActivityDotMatrixProps> = ({
-  title,
-  statText,
-  values,
-}) => {
-  const cols = 14;
-  const rows = 5;
+  values: number[]; // 0 = empty, 1 = striped violet, 2 = solid lime
+}> = ({ title, statText, values }) => {
   const cells = useMemo(() => {
-    const total = cols * rows;
     const out: number[] = [];
-    for (let i = 0; i < total; i++) {
+    for (let i = 0; i < 65; i++) {
       out.push(values[i] ?? 0);
     }
     return out;
   }, [values]);
 
   return (
-    <motion.div
-      className="qo-glass-card"
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.5, delay: 0.24, ease: [0.22, 1, 0.36, 1] }}
-    >
-      <div className="qo-card-row">
-        <span className="qo-card-title">{title}</span>
-        <span className="qo-card-stat mono">{statText}</span>
+    <section className="ref-card">
+      <div className="ref-card-head">
+        <h3>{title}</h3>
+        <span className="ref-card-sub mono">{statText}</span>
       </div>
-      <div className="qo-dot-grid" role="img" aria-label={title}>
+      <div className="ref-dot-matrix" role="img" aria-label={title}>
         {cells.map((v, i) => (
-          <motion.span
-            key={i}
-            className={`qo-dot-cell lvl-${v}`}
-            initial={{ scale: 0, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            transition={{
-              delay: 0.08 + (i % cols) * 0.025 + Math.floor(i / cols) * 0.02,
-              type: 'spring',
-              stiffness: 280,
-              damping: 20,
-            }}
-          />
+          <span key={i} className={`ref-dot d-${v}`} />
         ))}
       </div>
-      <div className="qo-dot-legend">
-        <span><i className="lvl-0" /> Quiet</span>
-        <span><i className="lvl-1" /> Scan / Wait</span>
-        <span><i className="lvl-2" /> Active / Win</span>
-      </div>
-    </motion.div>
+    </section>
   );
 };
 
-/* ── 5. Glowing Dual-Line Insights Chart (Ref Image 2 Middle) ──────────── */
-interface InsightsDualLineProps {
-  title: string;
-  primaryLabel: string;
-  secondaryLabel: string;
-  totalText: string;
-  primarySeries: number[];
-  secondarySeries: number[];
+/* ── 5. Split Allocation Vertical Pill Capsules (Ref Image 2 Left) ─────── */
+export interface SplitCapsuleItem {
+  symbol: string;
+  pct: number; // 0..100
+  label: string;
 }
 
-export const InsightsDualLineChart: React.FC<InsightsDualLineProps> = ({
-  title,
-  primaryLabel,
-  secondaryLabel,
-  totalText,
-  primarySeries,
-  secondarySeries,
-}) => {
-  const w = 310;
-  const h = 108;
-  const padX = 12;
-  const padY = 14;
-
-  const toPath = (arr: number[], minV: number, maxV: number) => {
-    const safe = arr.length >= 2 ? arr : [0, 0];
-    const span = Math.max(1e-6, maxV - minV);
-    return safe
-      .map((val, i) => {
-        const x = padX + (i / (safe.length - 1)) * (w - padX * 2);
-        const y = h - padY - ((val - minV) / span) * (h - padY * 2);
-        return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
-      })
-      .join(' ');
-  };
-
-  const all = [...primarySeries, ...secondarySeries].filter((v) => Number.isFinite(v));
-  const minV = all.length ? Math.min(...all) : 0;
-  const maxV = all.length ? Math.max(...all) : 1;
-  const p1 = toPath(primarySeries, minV, maxV);
-  const p2 = toPath(secondarySeries, minV, maxV);
-
-  const lastPt = (arr: number[]) => {
-    const safe = arr.length >= 2 ? arr : [0, 0];
-    const span = Math.max(1e-6, maxV - minV);
-    const val = safe[safe.length - 1];
-    return {
-      x: w - padX,
-      y: h - padY - ((val - minV) / span) * (h - padY * 2),
-    };
-  };
-  const end1 = lastPt(primarySeries);
-  const end2 = lastPt(secondarySeries);
-
-  return (
-    <motion.div
-      className="qo-glass-card"
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.5, delay: 0.16, ease: [0.22, 1, 0.36, 1] }}
-    >
-      <div className="qo-card-row">
-        <div>
-          <span className="qo-card-title">{title}</span>
-          <div className="qo-line-legend">
-            <span><i className="green" /> {primaryLabel}</span>
-            <span><i className="white" /> {secondaryLabel}</span>
-          </div>
-        </div>
-        <span className="qo-card-stat mono">{totalText}</span>
-      </div>
-
-      <svg viewBox={`0 0 ${w} ${h}`} className="qo-dual-svg">
-        {[0.2, 0.5, 0.8].map((r) => (
-          <line
-            key={r}
-            x1={padX}
-            x2={w - padX}
-            y1={h * r}
-            y2={h * r}
-            stroke="rgba(255,255,255,0.06)"
-            strokeDasharray="3 5"
-          />
-        ))}
-        <motion.path
-          d={p2}
-          fill="none"
-          stroke="rgba(255,255,255,0.82)"
-          strokeWidth="2.2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          initial={{ pathLength: 0 }}
-          animate={{ pathLength: 1 }}
-          transition={{ duration: 1.05, ease: [0.22, 1, 0.36, 1] }}
-        />
-        <motion.path
-          d={p1}
-          fill="none"
-          stroke="#4cf08d"
-          strokeWidth="2.6"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          initial={{ pathLength: 0 }}
-          animate={{ pathLength: 1 }}
-          transition={{ duration: 1.15, delay: 0.1, ease: [0.22, 1, 0.36, 1] }}
-        />
-        <motion.circle
-          cx={end2.x}
-          cy={end2.y}
-          r="4"
-          fill="#ffffff"
-          animate={{ r: [3.5, 5.5, 3.5] }}
-          transition={{ duration: 2.2, repeat: Infinity, ease: 'easeInOut' }}
-        />
-        <motion.circle
-          cx={end1.x}
-          cy={end1.y}
-          r="4.5"
-          fill="#4cf08d"
-          animate={{ r: [4, 7, 4], opacity: [1, 0.72, 1] }}
-          transition={{ duration: 1.8, repeat: Infinity, ease: 'easeInOut' }}
-        />
-      </svg>
-    </motion.div>
-  );
-};
+export const SplitCapsuleBars: React.FC<{
+  title: string;
+  items: SplitCapsuleItem[];
+  onPick: (symbol: string) => void;
+}> = ({ title, items, onPick }) => (
+  <section className="ref-card">
+    <div className="ref-card-head">
+      <h3>{title}</h3>
+      <span className="ref-card-sub">Top 4</span>
+    </div>
+    <div className="ref-capsules">
+      {items.slice(0, 4).map((it, idx) => {
+        const ticker = it.symbol.replace(/USDT$/, '').slice(0, 4);
+        const hPct = Math.max(24, Math.min(76, Math.round(it.pct * 0.72 + 16)));
+        return (
+          <button
+            key={it.symbol}
+            type="button"
+            className="ref-cap-col"
+            onClick={() => onPick(it.symbol)}
+          >
+            <div className="ref-cap-track">
+              <div className={`ref-cap-fill ${idx === 0 ? 'primary' : ''}`} style={{ height: `${hPct}%` }}>
+                <span className="ref-cap-avatar">{ticker}</span>
+                <span className="ref-cap-pct mono">{Math.round(it.pct)}%</span>
+              </div>
+              <span className={`ref-cap-foot ${idx === 0 ? 'dark' : ''}`}>{it.label}</span>
+            </div>
+          </button>
+        );
+      })}
+    </div>
+  </section>
+);

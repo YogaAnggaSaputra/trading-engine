@@ -47,30 +47,33 @@ export const MobileBottomNav: React.FC<Props> = ({
   const [moreOpen, setMoreOpen] = useState(false);
 
   const isMoreActive =
-    activeTab === 'decisions' || activeTab === 'learning' || activeTab === 'research';
+    activeTab === 'pipeline' ||
+    activeTab === 'decisions' ||
+    activeTab === 'learning' ||
+    activeTab === 'research';
 
   const pick = (t: WorkspaceTab) => {
     onSelect(t);
     setMoreOpen(false);
   };
 
-  const primaryTabs: { id: WorkspaceTab | 'more'; icon: React.ReactNode; label: string; active: boolean; dot?: string }[] = [
-    { id: 'overview', icon: <Home size={20} strokeWidth={2.2} />, label: tr(lang, 'Beranda', 'Home'), active: activeTab === 'overview' && !moreOpen },
-    { id: 'market', icon: <ChartIcon size={20} strokeWidth={2.1} />, label: 'Chart', active: activeTab === 'market' && !moreOpen },
+  /* Exact 4-icon floating crisp white pill dock from Reference Image 2 Right */
+  const dockItems: { id: WorkspaceTab | 'more'; icon: React.ReactNode; label: string; active: boolean; dot?: boolean }[] = [
+    { id: 'overview', icon: <Home size={20} strokeWidth={2} />, label: tr(lang, 'Beranda', 'Home'), active: activeTab === 'overview' && !moreOpen },
+    { id: 'market', icon: <ChartIcon size={20} strokeWidth={2} />, label: 'Chart', active: activeTab === 'market' && !moreOpen },
     {
       id: 'positions',
-      icon: <ShieldCheck size={20} strokeWidth={2.1} />,
-      label: tr(lang, 'Posisi', 'Pos'),
+      icon: <ShieldCheck size={20} strokeWidth={2} />,
+      label: tr(lang, 'Posisi', 'Positions'),
       active: activeTab === 'positions' && !moreOpen,
-      dot: openPositionsCount > 0 ? String(openPositionsCount) : undefined,
+      dot: openPositionsCount > 0,
     },
-    { id: 'pipeline', icon: <Activity size={20} strokeWidth={2.1} />, label: tr(lang, 'Alur', 'Flow'), active: activeTab === 'pipeline' && !moreOpen },
     {
       id: 'more',
-      icon: <LayoutGrid size={20} strokeWidth={2.1} />,
-      label: tr(lang, 'Menu', 'More'),
+      icon: <LayoutGrid size={20} strokeWidth={2} />,
+      label: tr(lang, 'Menu', 'Menu'),
       active: isMoreActive || moreOpen,
-      dot: overconfidenceAlert ? '!' : undefined,
+      dot: overconfidenceAlert,
     },
   ];
 
@@ -79,26 +82,27 @@ export const MobileBottomNav: React.FC<Props> = ({
       <AnimatePresence>
         {moreOpen && (
           <motion.div
-            className="mobile-sheet-backdrop qo-aurora-backdrop"
+            className="qo-sheet-backdrop"
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
             onClick={() => setMoreOpen(false)}
             role="presentation"
           >
             <motion.div
-              className="mobile-sheet qo-sheet-panel"
+              className="qo-sheet-panel"
               role="dialog"
               aria-label={tr(lang, 'Menu Lainnya', 'More Workspaces')}
               initial={{ y: '100%' }}
               animate={{ y: 0 }}
               exit={{ y: '100%' }}
-              transition={{ type: 'spring', stiffness: 280, damping: 28 }}
+              transition={{ type: 'spring', stiffness: 320, damping: 32 }}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="qo-sheet-grab" />
               <div className="mobile-sheet-head">
-                <strong>{tr(lang, 'Workspace Lainnya', 'More Workspaces')}</strong>
+                <strong>{tr(lang, 'Menu', 'Menu')}</strong>
                 <button
                   type="button"
                   className="qo-circle-btn dark"
@@ -111,13 +115,24 @@ export const MobileBottomNav: React.FC<Props> = ({
               <div className="mobile-sheet-grid">
                 <button
                   type="button"
+                  className={`mobile-sheet-item ${activeTab === 'pipeline' ? 'active' : ''}`}
+                  onClick={() => pick('pipeline')}
+                >
+                  <Activity size={18} />
+                  <div>
+                    <div className="sheet-item-title">{tr(lang, 'Alur Pipeline', 'Pipeline Flow')}</div>
+                    <div className="sheet-item-sub">{tr(lang, 'Scanner, filter & keputusan langsung', 'Scanner, filters & live trace')}</div>
+                  </div>
+                </button>
+                <button
+                  type="button"
                   className={`mobile-sheet-item ${activeTab === 'decisions' ? 'active' : ''}`}
                   onClick={() => pick('decisions')}
                 >
                   <FileText size={18} />
                   <div>
                     <div className="sheet-item-title">{tr(lang, 'Keputusan & Riwayat', 'Decisions & Trades')}</div>
-                    <div className="sheet-item-sub">{tr(lang, 'Log WAIT, performa, biaya & export CSV', 'WAIT log, breakdown, fees & CSV export')}</div>
+                    <div className="sheet-item-sub">{tr(lang, 'Log WAIT, performa, biaya & CSV', 'WAIT log, fees & CSV')}</div>
                   </div>
                   <span className="nav-badge">{decisionsCount}</span>
                 </button>
@@ -129,7 +144,7 @@ export const MobileBottomNav: React.FC<Props> = ({
                   <SlidersHorizontal size={18} />
                   <div>
                     <div className="sheet-item-title">{tr(lang, 'Risiko & Kalibrasi', 'Risk & Learning')}</div>
-                    <div className="sheet-item-sub">{tr(lang, 'Drawdown, Tier, VPS, Config & Prediksi', 'Drawdown, Tier, VPS, Config & Predictions')}</div>
+                    <div className="sheet-item-sub">{tr(lang, 'Drawdown, Tier, VPS & Prediksi', 'Drawdown, Tier, VPS & Calibration')}</div>
                   </div>
                   {overconfidenceAlert && <span className="nav-badge amber">!</span>}
                 </button>
@@ -140,8 +155,8 @@ export const MobileBottomNav: React.FC<Props> = ({
                 >
                   <FlaskConical size={18} />
                   <div>
-                    <div className="sheet-item-title">{tr(lang, 'Lab Riset & Backtest', 'Research Lab')}</div>
-                    <div className="sheet-item-sub">{tr(lang, 'Backtest, Walk-Forward & Strategi', 'Backtest, Walk-Forward & Proposals')}</div>
+                    <div className="sheet-item-title">{tr(lang, 'Lab Riset', 'Research Lab')}</div>
+                    <div className="sheet-item-sub">{tr(lang, 'Backtest, Walk-Forward & Strategi', 'Backtest, WF & Proposals')}</div>
                   </div>
                   <span className="nav-badge">{proposalsCount}</span>
                 </button>
@@ -156,8 +171,8 @@ export const MobileBottomNav: React.FC<Props> = ({
                   >
                     <Wifi size={18} />
                     <div>
-                      <div className="sheet-item-title">{tr(lang, 'Koneksi Tailscale VPS', 'Tailscale VPS Connection')}</div>
-                      <div className="sheet-item-sub">{tr(lang, 'Ubah IP/URL Tailscale & token akses', 'Edit Tailscale IP/URL & access token')}</div>
+                      <div className="sheet-item-title">{tr(lang, 'Koneksi Tailscale', 'Tailscale Connection')}</div>
+                      <div className="sheet-item-sub">{tr(lang, 'Atur IP VPS & token akses', 'Edit VPS IP & access token')}</div>
                     </div>
                   </button>
                 )}
@@ -167,33 +182,30 @@ export const MobileBottomNav: React.FC<Props> = ({
         )}
       </AnimatePresence>
 
-      {/* Signature Floating White Pill Dock (Reference Image 2 Right!) */}
+      {/* Crisp Floating White Pill Dock (Ref Image 2 Right) */}
       <nav className="qo-pill-dock-wrap" aria-label={tr(lang, 'Navigasi Utama HP', 'Mobile Primary Navigation')}>
         <div className="qo-pill-dock">
-          {primaryTabs.map((item) => (
+          {dockItems.map((item) => (
             <button
               key={item.id}
               type="button"
               className={`qo-dock-btn ${item.active ? 'active' : ''}`}
               aria-label={item.label}
               onClick={() => {
-                if (item.id === 'more') {
-                  setMoreOpen((v) => !v);
-                } else {
-                  pick(item.id);
-                }
+                if (item.id === 'more') setMoreOpen((v) => !v);
+                else pick(item.id);
               }}
             >
               {item.active && (
                 <motion.span
                   layoutId="qo-dock-bubble"
                   className="qo-dock-active-bubble"
-                  transition={{ type: 'spring', stiffness: 420, damping: 32 }}
+                  transition={{ type: 'spring', stiffness: 460, damping: 34 }}
                 />
               )}
               <span className="qo-dock-icon">
                 {item.icon}
-                {item.dot && <i className="qo-dock-dot">{item.dot}</i>}
+                {item.dot && <i className="qo-dock-dot-sm" />}
               </span>
             </button>
           ))}

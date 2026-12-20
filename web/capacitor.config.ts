@@ -5,19 +5,22 @@ const config: CapacitorConfig = {
   appName: 'Quant Observatory',
   webDir: 'dist',
   server: {
-    androidScheme: 'https',
+    // Use `http` origin so direct Tailscale HTTP (`http://100.x.y.z:8080`)
+    // is NEVER blocked by Android WebView Mixed Content protection!
+    // HTTPS (`https://*.ts.net`) also works seamlessly from `http://localhost`.
+    androidScheme: 'http',
     cleartext: true,
   },
   plugins: {
     SplashScreen: {
       launchAutoHide: true,
-      launchShowDuration: 600,
-      backgroundColor: '#070612',
+      launchShowDuration: 0,
+      backgroundColor: '#0A0912',
       showSpinner: false,
     },
     StatusBar: {
       style: 'DARK',
-      backgroundColor: '#080713',
+      backgroundColor: '#1E1148',
       overlaysWebView: false,
     },
   },

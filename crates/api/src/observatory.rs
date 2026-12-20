@@ -260,20 +260,54 @@ async fn observatory_app_cors(req: Request, next: Next) -> Response {
     resp
 }
 
+async fn cors_preflight(headers: HeaderMap) -> Response {
+    let mut resp = StatusCode::NO_CONTENT.into_response();
+    if let Some(orig) = allowed_app_origin(&headers) {
+        let h = resp.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig);
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("Content-Type, Accept, Authorization, X-Observatory-Token"),
+        );
+        h.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        h.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
+    resp
+}
+
 pub fn observatory_routes() -> Router<ApiState> {
     let api_router = Router::new()
-        .route("/ui/api/snapshot", get(get_observatory_snapshot))
-        .route("/ui/api/stream", get(get_observatory_stream))
-        .route("/ui/api/market/{pair}/chart", get(get_symbol_chart))
-        .route("/ui/api/counterfactuals", get(get_observatory_counterfactuals))
-        .route("/ui/api/research/backtest", post(post_observatory_backtest))
+        .route(
+            "/ui/api/snapshot",
+            get(get_observatory_snapshot).options(cors_preflight),
+        )
+        .route(
+            "/ui/api/stream",
+            get(get_observatory_stream).options(cors_preflight),
+        )
+        .route(
+            "/ui/api/market/{pair}/chart",
+            get(get_symbol_chart).options(cors_preflight),
+        )
+        .route(
+            "/ui/api/counterfactuals",
+            get(get_observatory_counterfactuals).options(cors_preflight),
+        )
+        .route(
+            "/ui/api/research/backtest",
+            post(post_observatory_backtest).options(cors_preflight),
+        )
         .route(
             "/ui/api/research/walk-forward",
-            post(post_observatory_walk_forward),
+            post(post_observatory_walk_forward).options(cors_preflight),
         )
         .route(
             "/ui/api/strategies/propose",
-            post(post_observatory_strategy_proposal),
+            post(post_observatory_strategy_proposal).options(cors_preflight),
         )
         .layer(middleware::from_fn(observatory_app_cors));
 

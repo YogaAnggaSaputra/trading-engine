@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { CheckCircle2, KeyRound, Loader2, Shield, Wifi, WifiOff, X } from 'lucide-react';
 import {
@@ -16,11 +16,20 @@ interface Props {
 }
 
 export const ConnectionSheet: React.FC<Props> = ({ open, onClose, peerIp, status }) => {
-  const initial = loadConnectionConfig();
-  const [baseUrl, setBaseUrl] = useState(initial.baseUrl);
-  const [token, setToken] = useState(initial.token);
+  const [baseUrl, setBaseUrl] = useState(() => loadConnectionConfig().baseUrl);
+  const [token, setToken] = useState(() => loadConnectionConfig().token);
   const [testing, setTesting] = useState(false);
   const [result, setResult] = useState<ConnectionTestResult | null>(null);
+
+  // Sync saved values every time sheet opens so stale React state never overwrites storage
+  useEffect(() => {
+    if (open) {
+      const cfg = loadConnectionConfig();
+      setBaseUrl(cfg.baseUrl);
+      setToken(cfg.token);
+      setResult(null);
+    }
+  }, [open]);
 
   const handleTest = async () => {
     setTesting(true);
@@ -30,15 +39,22 @@ export const ConnectionSheet: React.FC<Props> = ({ open, onClose, peerIp, status
     setTesting(false);
   };
 
+  // Test FIRST before saving & firing SSE reconnect (prevents 3x concurrent race!)
   const handleSave = async () => {
-    saveConnectionConfig({ baseUrl, token });
     setTesting(true);
+    setResult(null);
     const res = await testTailscaleConnection(baseUrl, token);
     setResult(res);
     setTesting(false);
     if (res.ok) {
-      window.setTimeout(onClose, 550);
+      saveConnectionConfig({ baseUrl, token });
+      window.setTimeout(onClose, 380);
     }
+  };
+
+  const handleForceSave = () => {
+    saveConnectionConfig({ baseUrl, token });
+    onClose();
   };
 
   return (
@@ -49,16 +65,17 @@ export const ConnectionSheet: React.FC<Props> = ({ open, onClose, peerIp, status
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
+          transition={{ duration: 0.16 }}
           onClick={onClose}
         >
           <motion.div
             className="qo-sheet-panel"
             role="dialog"
             aria-label="Tailscale VPS Connection"
-            initial={{ y: '100%', opacity: 0.85 }}
-            animate={{ y: 0, opacity: 1 }}
-            exit={{ y: '100%', opacity: 0.85 }}
-            transition={{ type: 'spring', stiffness: 260, damping: 28 }}
+            initial={{ y: '100%' }}
+            animate={{ y: 0 }}
+            exit={{ y: '100%' }}
+            transition={{ type: 'spring', stiffness: 320, damping: 32 }}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="qo-sheet-grab" />
@@ -83,7 +100,8 @@ export const ConnectionSheet: React.FC<Props> = ({ open, onClose, peerIp, status
               </label>
               <input
                 id="ts-url"
-                type="url"
+                type="text"
+                inputMode="url"
                 placeholder="http://100.x.y.z:8080"
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
@@ -111,13 +129,9 @@ export const ConnectionSheet: React.FC<Props> = ({ open, onClose, peerIp, status
             </div>
 
             {result && (
-              <motion.div
-                className={`qo-conn-result ${result.ok ? 'ok' : 'err'}`}
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-              >
+              <div className={`qo-conn-result ${result.ok ? 'ok' : 'err'}`}>
                 {result.ok ? <CheckCircle2 size={16} /> : <WifiOff size={16} />}
-                <div>
+                <div style={{ minWidth: 0 }}>
                   <strong>{result.message}</strong>
                   <small>
                     {result.latencyMs > 0 ? `${result.latencyMs}ms` : ''}
@@ -125,29 +139,46 @@ export const ConnectionSheet: React.FC<Props> = ({ open, onClose, peerIp, status
                     {result.tier ? ` · Tier ${result.tier}` : ''}
                     {result.peerIp ? ` · ${result.peerIp}` : ''}
                   </small>
+                  {!result.ok && (
+                    <button
+                      type="button"
+                      onClick={handleForceSave}
+                      style={{
+                        display: 'block',
+                        marginTop: 6,
+                        padding: 0,
+                        border: 0,
+                        background: 'transparent',
+                        color: '#ffffff',
+                        textDecoration: 'underline',
+                        fontSize: 11.5,
+                        cursor: 'pointer',
+                      }}
+                    >
+                      Tetap simpan alamat ini
+                    </button>
+                  )}
                 </div>
-              </motion.div>
+              </div>
             )}
 
             <div className="qo-sheet-actions">
-              <motion.button
+              <button
                 type="button"
                 className="qo-pill-btn ghost"
-                whileTap={{ scale: 0.96 }}
                 onClick={handleTest}
                 disabled={testing}
               >
                 {testing ? <Loader2 size={16} className="qo-spin" /> : 'Test Koneksi'}
-              </motion.button>
-              <motion.button
+              </button>
+              <button
                 type="button"
                 className="qo-pill-btn white"
-                whileTap={{ scale: 0.96 }}
                 onClick={handleSave}
                 disabled={testing}
               >
                 Simpan &amp; Hubungkan
-              </motion.button>
+              </button>
             </div>
           </motion.div>
         </motion.div>

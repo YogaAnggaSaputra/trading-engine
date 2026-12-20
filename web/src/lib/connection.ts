@@ -103,12 +103,23 @@ export async function testTailscaleConnection(
       message: 'Masukkan IP/URL Tailscale VPS dulu (contoh: http://100.x.y.z:8080)',
     };
   }
+  if (normalized) {
+    try {
+      const parsed = new URL(normalized);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        return { ok: false, latencyMs: 0, message: 'URL harus diawali http:// atau https://' };
+      }
+    } catch {
+      return { ok: false, latencyMs: 0, message: `Format URL tidak valid: ${normalized}` };
+    }
+  }
   const t0 = performance.now();
   const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), 7000);
+  const timer = window.setTimeout(() => controller.abort(), 8000);
+  const target = buildApiUrl('/ui/api/snapshot', { baseUrl: normalized, token: token.trim() });
   try {
-    const target = buildApiUrl('/ui/api/snapshot', { baseUrl: normalized, token: token.trim() });
     const res = await fetch(target, {
+      method: 'GET',
       headers: { Accept: 'application/json' },
       cache: 'no-store',
       signal: controller.signal,
@@ -116,10 +127,16 @@ export async function testTailscaleConnection(
     const latencyMs = Math.max(1, Math.round(performance.now() - t0));
     if (!res.ok) {
       const errBody = await res.json().catch(() => null);
+      const rawErr =
+        typeof errBody?.error === 'string'
+          ? errBody.error
+          : typeof errBody?.message === 'string'
+            ? errBody.message
+            : `HTTP ${res.status} — cek token / update daemon VPS`;
       return {
         ok: false,
         latencyMs,
-        message: errBody?.error || `HTTP ${res.status} — cek token / Tailscale ACL`,
+        message: rawErr,
       };
     }
     const env = await res.json();
@@ -133,10 +150,11 @@ export async function testTailscaleConnection(
     };
   } catch (err) {
     const latencyMs = Math.max(1, Math.round(performance.now() - t0));
+    const detail = err instanceof Error ? err.message : String(err);
     const msg =
       err instanceof Error && err.name === 'AbortError'
-        ? 'Timeout (7s) — pastikan Tailscale aktif di HP & VPS'
-        : 'Gagal terhubung — pastikan Tailscale aktif & port VPS sesuai';
+        ? `Timeout (8s) ke ${normalized || 'VPS'} — pastikan Tailscale aktif di HP & VPS`
+        : `Gagal fetch ke ${normalized || 'VPS'} (${detail}). Pastikan Tailscale aktif, port benar, dan VPS sudah pakai build terbaru (CORS aktif).`;
     return { ok: false, latencyMs, message: msg };
   } finally {
     window.clearTimeout(timer);

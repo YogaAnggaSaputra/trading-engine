@@ -6,7 +6,7 @@ import type {
   TailscaleViewerInfo,
 } from '../types/observatory';
 import { withAuthQuery } from '../lib/format';
-import { subscribeConnectionChange } from '../lib/connection';
+import { isNativeCapacitorApp, loadConnectionConfig, subscribeConnectionChange } from '../lib/connection';
 
 export type StreamStatus =
   | 'connecting'
@@ -92,6 +92,11 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
   }, []);
 
   const fetchOnce = useCallback(async () => {
+    if (isNativeCapacitorApp() && !loadConnectionConfig().baseUrl) {
+      setPhase('connecting');
+      setError(null);
+      return;
+    }
     try {
       const res = await fetch(withAuthQuery('/ui/api/snapshot'), {
         headers: { Accept: 'application/json' },
@@ -121,6 +126,9 @@ export function useObservatoryStream(soundAlerts = false): ObservatoryStreamStat
 
   useEffect(() => {
     if (paused) {
+      return;
+    }
+    if (isNativeCapacitorApp() && !loadConnectionConfig().baseUrl) {
       return;
     }
 

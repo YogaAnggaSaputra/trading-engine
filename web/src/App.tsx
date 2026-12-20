@@ -13,7 +13,6 @@ import {
   Server,
   ShieldCheck,
   SlidersHorizontal,
-  Wifi,
 } from 'lucide-react';
 import { StatusBar, Style } from '@capacitor/status-bar';
 import { useObservatoryStream } from './hooks/useObservatoryStream';
@@ -29,7 +28,6 @@ import { ResearchLabView } from './views/ResearchLabView';
 import { MobileBottomNav, type WorkspaceTab } from './components/MobileBottomNav';
 import { SystemHealthDrawer } from './components/SystemHealthDrawer';
 import { AlertToasts } from './components/AlertToasts';
-import { LaunchSplash } from './components/LaunchSplash';
 import { ConnectionSheet } from './components/ConnectionSheet';
 import { isNativeCapacitorApp, loadConnectionConfig } from './lib/connection';
 import { fmtUsdt } from './lib/format';
@@ -58,17 +56,14 @@ export const App: React.FC = () => {
   const [tab, setTab] = useState<WorkspaceTab>('overview');
   const [selectedMarketSymbol, setSelectedMarketSymbol] = useState<string>('BTCUSDT');
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const [connOpen, setConnOpen] = useState(false);
-  const [showSplash, setShowSplash] = useState<boolean>(() => isNativeCapacitorApp() || window.innerWidth <= 900);
+  const [connOpen, setConnOpen] = useState(
+    () => isNativeCapacitorApp() && !loadConnectionConfig().baseUrl,
+  );
 
   useEffect(() => {
     if (isNativeCapacitorApp()) {
       void StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
-      void StatusBar.setBackgroundColor({ color: '#080713' }).catch(() => {});
-      if (!loadConnectionConfig().baseUrl) {
-        const t = window.setTimeout(() => setConnOpen(true), 1550);
-        return () => window.clearTimeout(t);
-      }
+      void StatusBar.setBackgroundColor({ color: '#1E1148' }).catch(() => {});
     }
   }, []);
 
@@ -127,17 +122,6 @@ export const App: React.FC = () => {
 
   return (
     <MotionConfig reducedMotion="user">
-      {/* GPU-composited drifting aurora background */}
-      <div className="qo-ambient-canvas" aria-hidden="true">
-        <span className="qo-aurora-orb one" />
-        <span className="qo-aurora-orb two" />
-        <span className="qo-aurora-orb three" />
-      </div>
-
-      <AnimatePresence>
-        {showSplash && <LaunchSplash onDone={() => setShowSplash(false)} />}
-      </AnimatePresence>
-
       <div className="app-shell">
       {/* Persistent Top Operational Rail */}
       <header className="topbar">
@@ -469,55 +453,47 @@ export const App: React.FC = () => {
         )}
 
         {!snapshot ? (
-          <motion.div
-            className="qo-glass-card"
-            initial={{ opacity: 0, y: 18 }}
-            animate={{ opacity: 1, y: 0 }}
-            style={{ margin: '18px 4px', textAlign: 'center', padding: '32px 22px' }}
-          >
-            <span className="qo-circle-icon purple" style={{ margin: '0 auto 14px' }}>
-              <Wifi size={22} />
-            </span>
-            <h1 style={{ fontSize: 19, margin: '0 0 8px', color: '#fff' }}>
-              {tr(lang, 'Hubungkan ke VPS via Tailscale', 'Connect to VPS via Tailscale')}
-            </h1>
-            <p style={{ fontSize: 12.5, color: 'rgba(235,234,248,0.68)', margin: '0 0 20px' }}>
-              {tr(
-                lang,
-                'Pastikan Tailscale aktif di HP dan VPS, lalu masukkan alamat IP Tailscale engine kamu.',
-                'Ensure Tailscale is active on phone and VPS, then enter your engine Tailscale IP.',
-              )}
-            </p>
-            <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
-              <motion.button
-                type="button"
-                className="qo-pill-btn white"
-                style={{ padding: '0 22px' }}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => setConnOpen(true)}
-              >
-                <Wifi size={16} />
-                {tr(lang, 'Atur Tailscale', 'Setup Tailscale')}
-              </motion.button>
-              <motion.button
-                type="button"
-                className="qo-pill-btn ghost"
-                style={{ padding: '0 18px' }}
-                whileTap={{ scale: 0.95 }}
-                onClick={() => void refreshNow()}
-              >
-                {tr(lang, 'Coba Lagi', 'Retry')}
-              </motion.button>
+          <div className="ref-mobile-screen" style={{ padding: 'max(24px, env(safe-area-inset-top)) 20px 100px', justifyContent: 'center' }}>
+            <div className="ref-card" style={{ textAlign: 'center', padding: '28px 20px' }}>
+              <span className="ref-avatar" style={{ margin: '0 auto 14px', width: 48, height: 48, fontSize: 15 }}>QO</span>
+              <h1 style={{ fontSize: 18, fontWeight: 600, margin: '0 0 8px', color: '#fff' }}>
+                {tr(lang, 'Hubungkan ke VPS', 'Connect to VPS')}
+              </h1>
+              <p style={{ fontSize: 12.5, color: 'rgba(235,234,245,0.6)', margin: '0 0 20px' }}>
+                {tr(
+                  lang,
+                  'Nyalakan Tailscale di HP & VPS, lalu masukkan alamat IP Tailscale engine.',
+                  'Turn on Tailscale on phone & VPS, then enter your engine Tailscale IP.',
+                )}
+              </p>
+              <div style={{ display: 'flex', justifyContent: 'center', gap: 10 }}>
+                <button
+                  type="button"
+                  className="qo-pill-btn white"
+                  style={{ padding: '0 22px', height: 44 }}
+                  onClick={() => setConnOpen(true)}
+                >
+                  {tr(lang, 'Atur Tailscale', 'Setup Tailscale')}
+                </button>
+                <button
+                  type="button"
+                  className="qo-pill-btn ghost"
+                  style={{ padding: '0 18px', height: 44 }}
+                  onClick={() => void refreshNow()}
+                >
+                  {tr(lang, 'Coba Lagi', 'Retry')}
+                </button>
+              </div>
             </div>
-          </motion.div>
+          </div>
         ) : (
           <AnimatePresence mode="wait">
             <motion.div
               key={tab}
-              initial={{ opacity: 0, y: 12 }}
+              initial={{ opacity: 0, y: 6 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -8 }}
-              transition={{ duration: 0.24, ease: [0.22, 1, 0.36, 1] }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
             >
               {tab === 'overview' && (
                 <>
@@ -528,6 +504,7 @@ export const App: React.FC = () => {
                     onNavigate={setTab}
                     onInspectSymbol={handleInspectMarket}
                     onOpenConnection={() => setConnOpen(true)}
+                    onOpenDrawer={() => setDrawerOpen(true)}
                   />
                   <div className="qo-desktop-overview">
                     <OverviewView
