@@ -179,6 +179,18 @@ pub struct Position {
     pub fees_paid: Decimal,
     pub funding_paid: Decimal,
     pub exchange_sl_order_id: Option<String>,
+    /// Resting exchange-side `TP1_` reduce-only TAKE_PROFIT_MARKET order client ID (Task A1/A2).
+    #[serde(default)]
+    pub exchange_tp1_order_id: Option<String>,
+    /// True if exchange-side TP1 placement or resting verification failed (alarm visible in API/UI!).
+    #[serde(default)]
+    pub tp_unprotected: bool,
+    /// Honest TP1 execution status: `"resting"`, `"internal_only"`, `"unprotected"`, `"failed"`.
+    #[serde(default)]
+    pub tp1_exchange_status: Option<String>,
+    /// Shadow telemetry (Task B5): 1 = first entry, 2 = 2nd entry on same symbol in 6h, etc. Never blocks!
+    #[serde(default)]
+    pub reentry_seq_6h: u32,
     #[serde(default)]
     pub exchange_tp_ceiling_order_id: Option<String>,
     pub thesis: TradeThesis,

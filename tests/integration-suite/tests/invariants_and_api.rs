@@ -1086,11 +1086,16 @@ async fn regression_reconciliation_sl_tracking_and_bounded_accountability() {
 
     let rep = recon.reconcile_all(&mut book, &HashMap::new()).await.unwrap();
     assert_eq!(rep.duplicate_orders_canceled, 2, "Must cancel 1 orphan ETH HSL + 1 duplicate BTC HSL");
+    assert_eq!(rep.missing_tp1_restored, 1, "Task A2 reconciliation must restore missing BTC TP1_ reduce-only order");
     let remaining_orders = paper.fetch_open_orders(None).await.unwrap();
-    assert_eq!(remaining_orders.len(), 1);
-    assert_eq!(
-        remaining_orders[0].client_order_id, tracked_sl,
+    assert_eq!(remaining_orders.len(), 2, "Must keep tracked HSL_ and restored TP1_");
+    assert!(
+        remaining_orders.iter().any(|o| o.client_order_id == tracked_sl),
         "MUST keep the actively tracked SL order even when duplicate sorts higher alphabetically!"
+    );
+    assert!(
+        remaining_orders.iter().any(|o| o.client_order_id.starts_with("TP1_")),
+        "MUST restore missing TP1_ order alongside tracked SL!"
     );
 
     // Verify bounded accountability pending map (BUG-E2E-13)
@@ -6788,4 +6793,753 @@ fn maturity_wave2_walk_forward_custom_candidate_and_tradfi_config_toggle() {
     if let Some(pf) = wf.aggregate_oos_profit_factor {
         assert!(pf.is_finite() && pf >= 0.0);
     }
+}
+
+/// Battle-Hardening Wave 5 Test:
+/// 1. `ContractSpec` enforces `min_qty` and `MARKET_LOT_SIZE` rounding (`round_market_quantity`).
+/// 2. `prune_old_audit_and_decisions` prunes aged `predictions` & `notifications` without touching fresh rows.
+/// 3. Exchange-side reconciled close emits `closed_meta` (`hard_sl`, `tp_plan`) so Counterfactual
+///    Intelligence & Accountability learn from exchange-executed Hard SL / Windfall TP fills!
+#[tokio::test]
+async fn battle_hardening_wave5_retention_market_lot_and_reconciled_counterfactual() {
+    use domain::{ContractSpec, ContractStatus, MarketRegime, Side, Symbol, Timeframe};
+
+    // 1. MARKET_LOT_SIZE & minQty enforcement
+    let spec = ContractSpec {
+        symbol: Symbol::new("PEPEUSDT"),
+        tick_size: Decimal::new(1, 7),
+        lot_size: Decimal::new(1, 0),
+        min_qty: Decimal::new(100, 0),
+        market_lot_size: Some(Decimal::new(10, 0)),
+        min_notional: Decimal::new(5, 0),
+        max_leverage: Decimal::new(20, 0),
+        maintenance_margin_rate: Decimal::new(5, 3),
+        status: ContractStatus::Trading,
+        requires_tradfi_agreement: false,
+        updated_at: Utc::now(),
+    };
+    assert_eq!(spec.round_market_quantity(Decimal::new(127, 0)), Decimal::new(120, 0));
+    assert!(!spec.is_valid_order(Decimal::new(1, 0), Decimal::new(50, 0)), "Below min_qty must fail");
+    assert!(spec.is_valid_order(Decimal::new(1, 0), Decimal::new(120, 0)));
+
+    // 2. Daily SQLite retention prunes aged predictions + notifications (keeps fresh)
+    let tmp = std::env::temp_dir().join(format!("qengine_w5_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let old_ts = Utc::now() - chrono::Duration::days(40);
+    let new_ts = Utc::now();
+    for ts in [old_ts, new_ts] {
+        store
+            .insert_prediction(&persistence::StoredPrediction {
+                prediction_id: Uuid::new_v4(),
+                symbol: Symbol::new("BTCUSDT"),
+                strategy_id: Some("trend_continuation_v1".into()),
+                regime: MarketRegime::Trending,
+                predicted_direction: "LONG".into(),
+                p_bullish: 0.6,
+                p_sideways: 0.2,
+                p_bearish: 0.2,
+                confidence: 60.0,
+                uncertainty: 0.4,
+                horizon_secs: 900,
+                entry_ref_price: Decimal::new(90_000, 0),
+                created_at: ts,
+                resolved_at: None,
+                actual_outcome: None,
+                brier_score: None,
+                realized_r: None,
+            })
+            .unwrap();
+        store
+            .insert_notification(&persistence::StoredNotification {
+                notification_id: Uuid::new_v4(),
+                kind: "SETUP".into(),
+                symbol: Symbol::new("BTCUSDT"),
+                position_id: None,
+                body: "test".into(),
+                created_at: ts,
+            })
+            .unwrap();
+    }
+    let pruned = store.prune_old_audit_and_decisions(7).unwrap();
+    assert_eq!(pruned, 2, "Must prune exactly 1 old prediction + 1 old notification");
+    assert_eq!(store.list_recent_predictions(10).unwrap().len(), 1);
+    assert_eq!(store.list_recent_notifications(10).unwrap().len(), 1);
+
+    // 3. Reconciled exchange-side close feeds counterfactuals + accountability calibration
+    let cfg = EngineConfig::default_paper();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(100, 0),
+        &["SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper, store.clone(), parquet).unwrap();
+    rt.refresh_symbol_data(&Symbol::new("SOLUSDT")).await.unwrap();
+    let sym = Symbol::new("SOLUSDT");
+    let opened_at = Utc::now() - chrono::Duration::minutes(10);
+    let mut pos = PositionLifecycleFsm::open_position(
+        sym.clone(),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        Decimal::new(150, 0),
+        Decimal::new(1, 0),
+        Decimal::new(5, 0),
+        Decimal::new(145, 0),
+        domain::TpPlan {
+            tp1_price: Decimal::new(160, 0),
+            tp2_price: Decimal::new(165, 0),
+            tp3_price: Decimal::new(170, 0),
+            tp1_close_pct: Decimal::new(50, 0),
+            tp2_close_pct: Decimal::new(50, 0),
+            tp3_close_pct: Decimal::ZERO,
+            expected_rr: Decimal::new(2, 0),
+            tp1_first_passage_prob: 0.55,
+            tp2_first_passage_prob: 0.35,
+            tp3_first_passage_prob: 0.20,
+        },
+        domain::TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "reconciled cf test".into(),
+            structural_invalidation_price: Decimal::new(145, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: 0.0,
+            max_hold_secs: 3600,
+            created_at: opened_at,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: Vec::new(),
+        },
+        Decimal::new(5, 2),
+    );
+    pos.opened_at = opened_at;
+    let _ = PositionLifecycleFsm::transition(&mut pos, domain::LifecycleStage::PreTp);
+    store.upsert_position(&pos).unwrap();
+    rt.portfolio.write().unwrap().register_open_position(pos);
+
+    // Ensure at least one M5 candle has close_time >= opened_at
+    let now_c = Utc::now();
+    rt.market_data.write().unwrap().push_candle(domain::Candle {
+        symbol: sym.clone(),
+        timeframe: Timeframe::M5,
+        open_time: now_c - chrono::Duration::minutes(5),
+        close_time: now_c,
+        open: Decimal::new(150, 0),
+        high: Decimal::new(152, 0),
+        low: Decimal::new(144, 0),
+        close: Decimal::new(145, 0),
+        volume: Decimal::new(100, 0),
+        quote_volume: Decimal::new(15_000, 0),
+        trades: 40,
+        is_closed: true,
+    }).unwrap();
+
+    let recon = rt.run_reconciliation().await.unwrap();
+    assert_eq!(recon.stale_local_positions_closed, 1);
+    assert_eq!(recon.closed_meta.len(), 1);
+    assert_eq!(recon.closed_meta[0].hard_sl, Decimal::new(145, 0));
+    assert_eq!(
+        store.list_recent_counterfactuals(10).unwrap().len(),
+        1,
+        "Exchange-side reconciled close MUST record a Counterfactual evaluation!"
+    );
+    assert!(
+        rt.accountability.read().unwrap().report().total_resolved >= 1,
+        "Exchange-side reconciled close MUST resolve an Accountability sample!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Mandatory Part A Replay Test: SUIUSDT 18 Dec incident (`SHORT 8.9 @ 0.5642, SL 0.5682, TP1 0.55810664`),
+/// verifying:
+/// 1. Entry places & verifies resting `HSL_` + `TP1_` (100% SingleStage100, reduce-only) + `WTP_` (4.5R).
+/// 2. Frozen derivatives mark cache (`0.5630`, stale > 10s) does NOT blind the guardian when M1/M5
+///    candles drop past TP1 (`0.5557`, +2.13R): `latest_price_with_meta()` selects freshest candle,
+///    `guardian_stale_mark_total` & `mfe_drift_alarms_total` fire, and position closes at TP1 (never Hard SL!).
+/// 3. Restart reconciliation restores missing/duplicate `TP1_` and flat cleanup cancels ALL protective orders.
+/// 4. Honest `SETUP` notification reports exact exchange TP1 status.
+#[tokio::test]
+async fn part_a_sui_dec18_replay_and_tp1_verification_with_frozen_feed_and_restart() {
+    use domain::{Candle, ContractSpec, ContractStatus, DerivativesMetrics, MarketRegime, Side, Symbol, Timeframe, TpPlan, TradeThesis};
+    use notification::NotificationService;
+
+    let tmp = std::env::temp_dir().join(format!("qengine_part_a_sui_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let cfg = EngineConfig::default_paper();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let sym = Symbol::new("SUIUSDT");
+    let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(539, 2), &["SUIUSDT".into()]));
+    let rt = EngineRuntime::new(cfg.clone(), paper.clone(), store.clone(), parquet).unwrap();
+
+    let sui_spec = ContractSpec {
+        symbol: sym.clone(),
+        tick_size: Decimal::new(1, 4),
+        lot_size: Decimal::new(1, 1),
+        min_qty: Decimal::new(1, 1),
+        market_lot_size: Some(Decimal::new(1, 1)),
+        min_notional: Decimal::new(5, 0),
+        max_leverage: Decimal::new(5, 0),
+        maintenance_margin_rate: Decimal::new(5, 3),
+        status: ContractStatus::Trading,
+        requires_tradfi_agreement: false,
+        updated_at: Utc::now(),
+    };
+    rt.specs.write().unwrap().insert(sym.clone(), sui_spec.clone());
+
+    let entry_px = Decimal::new(5642, 4); // 0.5642
+    let hard_sl = Decimal::new(5682, 4);  // 0.5682
+    let tp1_px = Decimal::new(5581, 4);   // 0.5581
+    let qty = Decimal::new(89, 1);        // 8.9 SUI (~5.02 USDT)
+    let opened_at = Utc::now() - chrono::Duration::minutes(30);
+
+    // 1. Seed paper exchange with live short position + test TP1 & WTP resting verification
+    paper.set_price(&sym, entry_px);
+    let rep = rt
+        .execution
+        .execute_entry_with_hard_sl_book_checked(
+            &sym,
+            Side::Short,
+            qty,
+            Decimal::new(5, 0),
+            entry_px,
+            hard_sl,
+            &sui_spec,
+            "sui_ent_1",
+            false,
+            None,
+            None,
+            Decimal::new(15, 0),
+            Some((Decimal::new(539, 2), Decimal::new(15, 0))),
+        )
+        .await
+        .unwrap();
+    assert!(rep.exchange_sl_order_id.is_some());
+
+    let mut pos = PositionLifecycleFsm::open_position(
+        sym.clone(),
+        Side::Short,
+        "trend_continuation_v1".into(),
+        entry_px,
+        qty,
+        Decimal::new(5, 0),
+        hard_sl,
+        TpPlan {
+            tp1_price: tp1_px,
+            tp1_close_pct: Decimal::new(100, 0), // Nano SingleStage100
+            tp1_first_passage_prob: 0.58,
+            tp2_price: Decimal::new(5520, 4),
+            tp2_close_pct: Decimal::ZERO,
+            tp2_first_passage_prob: 0.30,
+            tp3_price: Decimal::new(5462, 4),
+            tp3_close_pct: Decimal::ZERO,
+            tp3_first_passage_prob: 0.15,
+            expected_rr: Decimal::new(152, 2),
+        },
+        TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "SUI 18 Dec replay".into(),
+            structural_invalidation_price: hard_sl,
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: 0.0,
+            max_hold_secs: 7200,
+            created_at: opened_at,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: Vec::new(),
+        },
+        Decimal::new(25, 4),
+    );
+    pos.opened_at = opened_at;
+    pos.exchange_sl_order_id = rep.exchange_sl_order_id.clone();
+    let _ = PositionLifecycleFsm::transition(&mut pos, domain::LifecycleStage::PreTp);
+
+    let tp1_ok = rt
+        .execution
+        .install_or_replace_exchange_tp1(&mut pos, &sui_spec, "init")
+        .await
+        .unwrap();
+    assert!(tp1_ok, "Exchange TP1 MUST be verified resting!");
+    assert!(!pos.tp_unprotected);
+    assert_eq!(pos.tp1_exchange_status.as_deref(), Some("resting"));
+    let _ = rt
+        .execution
+        .install_or_replace_windfall_tp_ceiling(&mut pos, &sui_spec, "init")
+        .await;
+
+    // Confirm HSL_ + TP1_ + WTP_ ALL rest on exchange simultaneously
+    let open_ords = paper.fetch_open_orders(Some(&sym)).await.unwrap();
+    assert!(open_ords.iter().any(|o| o.client_order_id.starts_with("HSL_")));
+    assert!(open_ords.iter().any(|o| o.client_order_id.starts_with("TP1_") && o.requested_qty == qty));
+    assert!(open_ords.iter().any(|o| o.client_order_id.starts_with("WTP_")));
+
+    // Honest SETUP notification explicitly names resting status
+    let setup_msg = NotificationService::format_setup_report(&pos, &cfg.risk, MarketRegime::Trending, 62.0, "replay");
+    assert!(setup_msg.contains("TERPASANG DI EXCHANGE"), "SETUP must disclose real TP1 resting status: {setup_msg}");
+
+    // 2. Simulate restart reconciliation when TP1_ vanished -> reconciliation restores TP1_ cleanly!
+    let tp1_cid = pos.exchange_tp1_order_id.clone().unwrap();
+    paper.cancel_order(&sym, &tp1_cid, PriorityLevel::P1).await.unwrap();
+    store.upsert_position(&pos).unwrap();
+    rt.portfolio.write().unwrap().register_open_position(pos.clone());
+    let recon = rt.run_reconciliation().await.unwrap();
+    assert_eq!(recon.missing_tp1_restored, 1, "Reconciliation MUST restore vanished TP1_ order");
+
+    // 3. Simulate frozen derivatives mark cache (stuck at 0.5630, 120s stale) while M1 candle plunges
+    //    past TP1 to 0.5557 (+2.13R)! Even with zero M5 history (analyze_symbol fails!), guardian MUST NOT go blind!
+    let stale_ts = Utc::now() - chrono::Duration::seconds(120);
+    let fresh_ts = Utc::now();
+    {
+        let mut md = rt.market_data.write().unwrap();
+        md.push_derivatives(DerivativesMetrics {
+            symbol: sym.clone(),
+            mark_price: Decimal::new(5630, 4), // STALE above TP1!
+            index_price: Decimal::new(5630, 4),
+            last_price: Decimal::new(5630, 4),
+            open_interest: Decimal::new(1000, 0),
+            open_interest_delta_pct: 0.0,
+            funding_rate: Decimal::ZERO,
+            next_funding_time: fresh_ts + chrono::Duration::hours(4),
+            long_short_ratio: 1.0,
+            basis_bps: 0.0,
+            timestamp: stale_ts,
+        });
+        md.push_candle(Candle {
+            symbol: sym.clone(),
+            timeframe: Timeframe::M1,
+            open_time: fresh_ts - chrono::Duration::minutes(1),
+            close_time: fresh_ts,
+            open: Decimal::new(5590, 4),
+            high: Decimal::new(5592, 4),
+            low: Decimal::new(5557, 4), // +2.13R favorable extreme!
+            close: Decimal::new(5570, 4), // strictly BELOW TP1 (0.5581)!
+            volume: Decimal::new(500, 0),
+            quote_volume: Decimal::new(280, 0),
+            trades: 40,
+            is_closed: true,
+        }).unwrap();
+    }
+    // Confirm freshest price selector beats frozen derivatives mark
+    let (picked_px, picked_src, _) = rt
+        .market_data
+        .read()
+        .unwrap()
+        .get(&sym)
+        .unwrap()
+        .latest_price_with_meta()
+        .unwrap();
+    assert_eq!(picked_px, Decimal::new(5570, 4));
+    assert_eq!(picked_src, "candle_1m");
+
+    paper.set_price(&sym, Decimal::new(5570, 4));
+    rt.run_position_guardian_tick().await.unwrap();
+
+    let metrics = rt.metrics.snapshot();
+    assert!(metrics.guardian_stale_mark_total >= 1, "Guardian MUST alarm on stale mark cache");
+    assert!(metrics.mfe_drift_alarms_total >= 1, "MFE sanity check MUST catch >0.25R candle drift");
+    assert!(
+        rt.portfolio.read().unwrap().open_positions.is_empty(),
+        "SUI replay MUST close at TP1 (NEVER ride to Hard SL)!"
+    );
+    let trades = store.list_recent_trades(5).unwrap();
+    assert_eq!(trades.len(), 1);
+    assert!(trades[0].net_pnl > Decimal::ZERO, "SUI replay closed in profit, got {}", trades[0].net_pnl);
+    assert!(
+        paper.fetch_open_orders(Some(&sym)).await.unwrap().is_empty(),
+        "Closing at TP1 MUST cancel ALL remaining HSL_/WTP_ orders (zero orphans)!"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Mandatory Part B Replay Test: ARBUSDT 20 Dec 02:34–04:09 WIB stale-signal abort loop (~1,140 ticks @ 5s),
+/// verifying exponential backoff (30s->60s->120s->300s) + explicit 900s TTL re-evaluation,
+/// collapsing ~1,140 retries to <= 40 attempts (6.3 TTL windows × 6 retries, -96.8%),
+/// zero `api_errors`, isolation (SOLUSDT unaffected), TTL expiry, and material-change reset.
+#[test]
+fn part_b_arb_dec20_replay_cooldown_ttl_invalidation_and_separate_counters() {
+    use domain::{MarketRegime, Side, Symbol};
+    use runtime::{SetupFingerprint, SetupGuardManager};
+
+    let mut guard = SetupGuardManager::new(vec![30, 60, 120, 300], 900, 3);
+    let arb = Symbol::new("ARBUSDT");
+    let sol = Symbol::new("SOLUSDT");
+    let fp_arb = SetupFingerprint::from_setup(
+        &arb,
+        Side::Short,
+        "trend_continuation_v1",
+        MarketRegime::Trending,
+        Decimal::new(10848, 5), // 0.10848
+        Decimal::new(10928, 5), // 0.10928
+    );
+    let fp_sol = SetupFingerprint::from_setup(
+        &sol,
+        Side::Long,
+        "trend_continuation_v1",
+        MarketRegime::Trending,
+        Decimal::new(180, 0),
+        Decimal::new(176, 0),
+    );
+
+    // Replay 95 minutes (02:34 -> 04:09 WIB = 5,700s / 5s = 1,140 ticks) of sustained stale deviation
+    let t0 = Utc::now();
+    let mut attempts = 0usize;
+    let mut logged_lines = 0usize;
+    for tick in 0..1140i64 {
+        let now = t0 + chrono::Duration::seconds(tick * 5);
+        if guard.check_cooldown(&fp_arb, now).is_some() {
+            continue;
+        }
+        attempts += 1;
+        let act = guard.record_abort(&fp_arb, "STALE_SIGNAL_ABORT", "dev=0.00050 > max=0.000175", true, now);
+        if act.should_log_now {
+            logged_lines += 1;
+        }
+        // Cooldown on ARBUSDT MUST NEVER delay SOLUSDT!
+        assert!(guard.check_cooldown(&fp_sol, now).is_none());
+    }
+    assert!(
+        attempts <= 40,
+        "Exponential backoff + 900s TTL must collapse 1,140 ARB retries to <= 40 (-96.5%+), got {attempts}"
+    );
+    assert!(logged_lines <= 40, "Throttled logging must stay quiet, got {logged_lines} lines");
+
+    // Material setup change (different SL/entry level > 15 bps) MUST reset backoff immediately!
+    let fp_arb_new = SetupFingerprint::from_setup(
+        &arb,
+        Side::Short,
+        "trend_continuation_v1",
+        MarketRegime::Trending,
+        Decimal::new(11100, 5), // shifted > 2%
+        Decimal::new(11200, 5),
+    );
+    assert!(guard.check_cooldown(&fp_arb_new, t0 + chrono::Duration::seconds(600)).is_none());
+
+    // Explicit max TTL (900s) forces fresh evaluation even when inside cooldown window
+    let t_ttl = t0 + chrono::Duration::seconds(2000);
+    let _ = guard.record_abort(&fp_arb, "STALE_SIGNAL_ABORT", "dev=0.00048", true, t_ttl);
+    assert!(guard.check_cooldown(&fp_arb, t_ttl + chrono::Duration::seconds(10)).is_some());
+    assert!(guard.check_cooldown(&fp_arb, t_ttl + chrono::Duration::seconds(901)).is_none());
+
+    // Entry sent resets backoff completely
+    let _ = guard.record_abort(&fp_arb, "STALE_SIGNAL_ABORT", "dev=0.00048", true, t_ttl + chrono::Duration::seconds(902));
+    guard.record_entry_sent(&arb);
+    assert!(guard.check_cooldown(&fp_arb, t_ttl + chrono::Duration::seconds(905)).is_none());
+}
+
+/// Mandatory Part B Replay Test: ARB `46.1 * 0.10841 = 4.998 < 5.0` & DOGEUSDT `-4164`,
+/// verifying:
+/// 1. Safe 1-lot bump succeeds ONLY when total stop-out risk (incl. 20 bps friction) <= 1.00% equity!
+/// 2. Pre-send check refuses marginal under-notional orders (0 orders sent, `min_notional_rejects` counted, `api_errors == 0`).
+/// 3. Shadow re-entry tracker (`ReentryShadowTracker`) records 1st/2nd/3rd entries in 6h WITHOUT blocking!
+#[tokio::test]
+async fn part_b_doge_dec20_replay_min_notional_bump_cap_and_4164_cooldown() {
+    use domain::{ContractSpec, ContractStatus, Side, Symbol};
+    use execution::ExecutionEngine;
+    use runtime::ReentryShadowTracker;
+
+    let arb_spec = ContractSpec {
+        symbol: Symbol::new("ARBUSDT"),
+        tick_size: Decimal::new(1, 5),
+        lot_size: Decimal::new(1, 1), // 0.1 ARB step
+        min_qty: Decimal::new(1, 1),
+        market_lot_size: Some(Decimal::new(1, 1)),
+        min_notional: Decimal::new(5, 0),
+        max_leverage: Decimal::new(5, 0),
+        maintenance_margin_rate: Decimal::new(5, 3),
+        status: ContractStatus::Trading,
+        requires_tradfi_agreement: false,
+        updated_at: Utc::now(),
+    };
+
+    // Case 1: 46.1 * 0.10841 = 4.9977 < 5.0075 (15 bps buffer), SL=0.10928 -> risk on 46.2 ≈ 0.050 USDT <= 1% of $5.39 ($0.0539) -> BUMP ALLOWED!
+    let bumped = ExecutionEngine::validate_or_bump_min_notional(
+        &arb_spec,
+        Decimal::new(461, 1),
+        Decimal::new(10841, 5),
+        Decimal::new(10928, 5),
+        Decimal::new(15, 0),
+        Some((Decimal::new(539, 2), Decimal::new(15, 0))),
+        true,
+    )
+    .unwrap();
+    assert_eq!(bumped, Decimal::new(462, 1), "1-lot bump from 46.1 -> 46.2 must stay inside 1% risk floor!");
+
+    // Case 2: Wide SL (0.11100) makes 1-lot bump risk > 1% of $5.39 -> MUST REJECT pre-send!
+    let rejected = ExecutionEngine::validate_or_bump_min_notional(
+        &arb_spec,
+        Decimal::new(461, 1),
+        Decimal::new(10841, 5),
+        Decimal::new(11100, 5),
+        Decimal::new(15, 0),
+        Some((Decimal::new(539, 2), Decimal::new(15, 0))),
+        true,
+    );
+    assert!(rejected.is_err(), "1-lot bump exceeding 1% risk floor MUST be rejected pre-send!");
+
+    // Case 3: Execution rejects under-notional BEFORE calling exchange (`orders_submitted == 0`, `api_errors == 0`!)
+    let store = SqliteStore::open_in_memory().unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(Decimal::new(539, 2), &["ARBUSDT".into()]));
+    let metrics = observability::InternalMetrics::shared();
+    let exec = ExecutionEngine::new(paper, store, metrics.clone(), 1500, true);
+    let err = exec
+        .execute_entry_with_hard_sl_book_checked(
+            &Symbol::new("ARBUSDT"),
+            Side::Short,
+            Decimal::new(461, 1),
+            Decimal::new(5, 0),
+            Decimal::new(10841, 5),
+            Decimal::new(11100, 5),
+            &arb_spec,
+            "doge_test_1",
+            false,
+            None,
+            None,
+            Decimal::new(15, 0),
+            Some((Decimal::new(539, 2), Decimal::new(15, 0))),
+        )
+        .await;
+    assert!(err.is_err());
+    let snap = metrics.snapshot();
+    assert_eq!(snap.orders_submitted, 0, "Zero under-notional orders may be sent to exchange!");
+    assert_eq!(snap.min_notional_rejects, 1);
+    assert_eq!(snap.api_errors, 0, "Pre-send min-notional reject is NOT an api_error!");
+
+    // Case 4: Shadow re-entry tracker records 1st, 2nd, 3rd entries in 6h WITHOUT blocking
+    let mut tracker = ReentryShadowTracker::default();
+    let now = Utc::now();
+    assert_eq!(tracker.record_entry(&Symbol::new("ARBUSDT"), now), 1);
+    assert_eq!(tracker.record_entry(&Symbol::new("ARBUSDT"), now + chrono::Duration::minutes(35)), 2);
+    assert_eq!(tracker.record_entry(&Symbol::new("ARBUSDT"), now + chrono::Duration::hours(3)), 3);
+    tracker.record_outcome(&Symbol::new("ARBUSDT"), 3, -1.208, -0.0445, "Hard SL", now + chrono::Duration::hours(4));
+    let sum = tracker.summary();
+    assert_eq!(sum.reentry_2nd_plus_count, 1);
+    assert!((sum.reentry_avg_r - (-1.208)).abs() < 1e-6);
+}
+
+/// Second-pass deep-audit regression test verifying 4 subtle edge cases caught on review:
+/// 1. Open M5 candle with a future `close_time` NEVER beats a live WS `derivatives_mark`!
+/// 2. Entry-bar candle (`open_time < opened_at`) NEVER leaks pre-entry wicks into `best_candle_extreme_since()`.
+/// 3. Reconciliation cancels orphan `TP1_` orders on BOTH flat symbols and positions with `tp1_hit == true`.
+/// 4. `SetupGuardManager` quiet recovery resets only after `max_cd` elapses POST-expiry (not at `t == cooldown_until`).
+#[tokio::test]
+async fn regression_second_pass_tp1_orphan_future_candle_and_entry_bar_mfe() {
+    use domain::{
+        Candle, ContractSpec, ContractStatus, DerivativesMetrics, MarketRegime, OrderRequest,
+        OrderType, Side, Symbol, TimeInForce, Timeframe, TpPlan, TradeThesis, TriggerType,
+    };
+    use exchange_adapter::{ExchangeAdapter, PaperExchangeAdapter};
+    use execution::ExecutionEngine;
+    use market_data::MarketDataStore;
+    use observability::InternalMetrics;
+    use persistence::SqliteStore;
+    use portfolio::PortfolioBook;
+    use position::PositionLifecycleFsm;
+    use reconciliation::ReconciliationEngine;
+    use runtime::{SetupFingerprint, SetupGuardManager};
+
+    let sym = Symbol::new("SOLUSDT");
+    let now = Utc::now();
+    let mut md = MarketDataStore::new(50, 50, 50, 10_000, 1_500);
+    // Live derivatives mark right now at 150.00
+    md.push_derivatives(DerivativesMetrics {
+        symbol: sym.clone(),
+        mark_price: Decimal::new(150, 0),
+        index_price: Decimal::new(150, 0),
+        last_price: Decimal::new(150, 0),
+        open_interest: Decimal::new(1000, 0),
+        open_interest_delta_pct: 0.0,
+        funding_rate: Decimal::ZERO,
+        next_funding_time: now + chrono::Duration::hours(4),
+        long_short_ratio: 1.0,
+        basis_bps: 0.0,
+        timestamp: now,
+    });
+    // In-progress M5 candle opened 2 min ago, bar-end close_time is 3 min in the FUTURE!
+    md.push_candle(Candle {
+        symbol: sym.clone(),
+        timeframe: Timeframe::M5,
+        open_time: now - chrono::Duration::minutes(2),
+        close_time: now + chrono::Duration::minutes(3),
+        open: Decimal::new(149, 0),
+        high: Decimal::new(165, 0), // pre-entry wick spike!
+        low: Decimal::new(148, 0),
+        close: Decimal::new(149, 0),
+        volume: Decimal::new(100, 0),
+        quote_volume: Decimal::new(14900, 0),
+        trades: 10,
+        is_closed: false,
+    })
+    .unwrap();
+
+    let state = md.get(&sym).unwrap();
+    // 1. Live derivatives mark MUST beat open M5 candle whose close_time is in the future!
+    let (px, src, _) = state.latest_price_with_meta_at(now).unwrap();
+    assert_eq!(src, "derivatives_mark");
+    assert_eq!(px, Decimal::new(150, 0));
+
+    // 2. Entry bar opened BEFORE `opened_at` MUST NOT leak pre-entry wick (165.0) into MFE!
+    let opened_at = now - chrono::Duration::seconds(30);
+    assert!(state.best_candle_extreme_since(Side::Long, opened_at).is_none());
+
+    // 3. Reconciliation cancels orphan TP1_ on flat symbol AND leftover TP1_ when tp1_hit == true!
+    let store = SqliteStore::open_in_memory().unwrap();
+    let metrics = Arc::new(InternalMetrics::default());
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(1000, 0),
+        &["SOLUSDT".into(), "ETHUSDT".into()],
+    ));
+    paper.set_price(&sym, Decimal::new(150, 0));
+    let flat_sym = Symbol::new("ETHUSDT");
+    paper.set_price(&flat_sym, Decimal::new(3000, 0));
+
+    // Orphan TP1_ on flat ETHUSDT
+    paper
+        .place_order(
+            &OrderRequest {
+                client_order_id: "TP1_flat_orphan_1".into(),
+                idempotency_key: "flat_tp1".into(),
+                position_id: None,
+                symbol: flat_sym.clone(),
+                side: domain::OrderSide::Sell,
+                order_type: OrderType::TakeProfitMarket,
+                quantity: Decimal::ONE,
+                price: None,
+                stop_price: Some(Decimal::new(3100, 0)),
+                reduce_only: true,
+                time_in_force: TimeInForce::Gtc,
+                trigger_type: TriggerType::MarkPrice,
+            },
+            PriorityLevel::P1,
+        )
+        .await
+        .unwrap();
+    // Simulate open SOLUSDT position where TP1 ALREADY hit, yet an old TP1_ order lingered
+    let sol_spec = ContractSpec {
+        symbol: sym.clone(),
+        tick_size: Decimal::new(1, 2),
+        lot_size: Decimal::new(1, 1),
+        min_qty: Decimal::new(1, 1),
+        market_lot_size: Some(Decimal::new(1, 1)),
+        min_notional: Decimal::new(5, 0),
+        max_leverage: Decimal::new(5, 0),
+        maintenance_margin_rate: Decimal::new(5, 3),
+        status: ContractStatus::Trading,
+        requires_tradfi_agreement: false,
+        updated_at: now,
+    };
+    let exec = Arc::new(ExecutionEngine::new(paper.clone(), store.clone(), metrics.clone(), 5000, true));
+    let rep = exec
+        .execute_entry_with_hard_sl(
+            &sym,
+            Side::Long,
+            Decimal::ONE,
+            Decimal::new(5, 0),
+            Decimal::new(150, 0),
+            Decimal::new(145, 0),
+            &sol_spec,
+            "sol_ent_tp1_hit",
+            false,
+        )
+        .await
+        .unwrap();
+    let mut pos = PositionLifecycleFsm::open_position(
+        sym.clone(),
+        Side::Long,
+        "trend_continuation_v1".into(),
+        Decimal::new(150, 0),
+        Decimal::ONE,
+        Decimal::new(5, 0),
+        Decimal::new(145, 0),
+        TpPlan {
+            tp1_price: Decimal::new(155, 0),
+            tp1_close_pct: Decimal::new(40, 0),
+            tp1_first_passage_prob: 0.5,
+            tp2_price: Decimal::new(160, 0),
+            tp2_close_pct: Decimal::new(35, 0),
+            tp2_first_passage_prob: 0.3,
+            tp3_price: Decimal::new(165, 0),
+            tp3_close_pct: Decimal::new(25, 0),
+            tp3_first_passage_prob: 0.2,
+            expected_rr: Decimal::new(2, 0),
+        },
+        TradeThesis {
+            thesis_id: Uuid::new_v4(),
+            strategy_id: "trend_continuation_v1".into(),
+            regime_at_entry: MarketRegime::Trending,
+            rationale: "tp1_hit orphan test".into(),
+            structural_invalidation_price: Decimal::new(145, 0),
+            min_momentum_score: 20.0,
+            min_order_flow_alignment: 0.0,
+            max_hold_secs: 3600,
+            created_at: now,
+            current_health: domain::ThesisHealth::Intact,
+            invalidation_reasons: Vec::new(),
+        },
+        Decimal::ZERO,
+    );
+    pos.exchange_sl_order_id = rep.exchange_sl_order_id;
+    pos.tp1_hit = true;
+    pos.exchange_tp1_order_id = Some("TP1_post_hit_orphan".into());
+    paper
+        .place_order(
+            &OrderRequest {
+                client_order_id: "TP1_post_hit_orphan".into(),
+                idempotency_key: "post_hit_tp1".into(),
+                position_id: Some(pos.position_id),
+                symbol: sym.clone(),
+                side: domain::OrderSide::Sell,
+                order_type: OrderType::TakeProfitMarket,
+                quantity: Decimal::new(4, 1),
+                price: None,
+                stop_price: Some(Decimal::new(155, 0)),
+                reduce_only: true,
+                time_in_force: TimeInForce::Gtc,
+                trigger_type: TriggerType::MarkPrice,
+            },
+            PriorityLevel::P1,
+        )
+        .await
+        .unwrap();
+    store.upsert_position(&pos).unwrap();
+    let mut book = PortfolioBook::new(Decimal::new(1000, 0));
+    book.register_open_position(pos);
+    let recon = ReconciliationEngine::new(paper.clone(), store, exec, metrics);
+    let r = recon.reconcile_all(&mut book, &HashMap::new()).await.unwrap();
+    assert_eq!(r.duplicate_orders_canceled, 2, "Must cancel both flat ETH TP1_ and post-tp1_hit SOL TP1_!");
+    let rem = paper.fetch_open_orders(None).await.unwrap();
+    assert!(
+        rem.iter().all(|o| !o.client_order_id.starts_with("TP1_")),
+        "Zero orphan/post-hit TP1_ orders may remain resting!"
+    );
+
+    // 4. SetupGuardManager quiet recovery resets ONLY after max_cd passes post-expiry
+    let mut guard = SetupGuardManager::new(vec![30, 60, 120, 300], 900, 3);
+    let fp = SetupFingerprint::from_setup(
+        &sym,
+        Side::Long,
+        "trend_continuation_v1",
+        MarketRegime::Trending,
+        Decimal::new(150, 0),
+        Decimal::new(145, 0),
+    );
+    let t0 = now;
+    let a1 = guard.record_abort(&fp, "STALE_SIGNAL_ABORT", "d", true, t0);
+    assert_eq!(a1.cooldown_secs, 30);
+    let a2 = guard.record_abort(&fp, "STALE_SIGNAL_ABORT", "d", true, t0 + chrono::Duration::seconds(30));
+    assert_eq!(a2.cooldown_secs, 60);
+    let a3 = guard.record_abort(&fp, "STALE_SIGNAL_ABORT", "d", true, t0 + chrono::Duration::seconds(90));
+    assert_eq!(a3.cooldown_secs, 120);
+    let a4 = guard.record_abort(&fp, "STALE_SIGNAL_ABORT", "d", true, t0 + chrono::Duration::seconds(210));
+    assert_eq!(a4.cooldown_secs, 300); // expires at t0 + 510
+    // At t0 + 510 (exact expiry), MUST stay at 300s (NOT reset prematurely!)
+    assert!(guard.check_cooldown(&fp, t0 + chrono::Duration::seconds(510)).is_none());
+    let a5 = guard.record_abort(&fp, "STALE_SIGNAL_ABORT", "d", true, t0 + chrono::Duration::seconds(510));
+    assert_eq!(a5.cooldown_secs, 300, "Must remain capped at 300s when abort recurs immediately at expiry!");
+    // After quiet 300s past expiry (t0 + 810 + 300 = t0 + 1110), resets cleanly to 30s!
+    assert!(guard.check_cooldown(&fp, t0 + chrono::Duration::seconds(1110)).is_none());
+    let a6 = guard.record_abort(&fp, "STALE_SIGNAL_ABORT", "d", true, t0 + chrono::Duration::seconds(1110));
+    assert_eq!(a6.cooldown_secs, 30);
 }

@@ -27,6 +27,23 @@ pub struct EngineSection {
     pub max_clock_drift_ms: i64,
     pub max_network_latency_ms: u64,
     pub rayon_threads: usize,
+    /// Max age (ms) allowed for an open position's derivatives mark price before Position Guardian
+    /// logs WARN, increments `guardian_stale_mark_total`, and forces REST derivatives refresh (Task A3).
+    #[serde(default = "default_guardian_stale_mark_ms")]
+    pub guardian_stale_mark_max_age_ms: i64,
+    /// Exponential backoff ladder (seconds) for repeated stale-signal / `-4164` entry aborts (Task B1).
+    /// Conservative default: 30s -> 60s -> 120s -> 300s (5m max).
+    #[serde(default = "default_setup_abort_backoff_secs")]
+    pub setup_abort_backoff_secs: Vec<u64>,
+    /// Explicit maximum lifetime (seconds) for a recurring setup fingerprint before forced re-evaluation (Task B2).
+    #[serde(default = "default_setup_max_ttl_secs")]
+    pub setup_max_ttl_secs: i64,
+    /// Consecutive ticks beyond stale-signal deviation required to invalidate a setup fingerprint (Task B2).
+    #[serde(default = "default_setup_sustained_invalid_ticks")]
+    pub setup_sustained_invalid_ticks: u32,
+    /// Small live-price drift buffer (bps) added above contract `min_notional` before sending order (Task B4).
+    #[serde(default = "default_min_notional_buffer_bps")]
+    pub min_notional_price_buffer_bps: Decimal,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,6 +150,26 @@ fn default_true() -> bool {
     true
 }
 
+fn default_guardian_stale_mark_ms() -> i64 {
+    10_000
+}
+
+fn default_setup_abort_backoff_secs() -> Vec<u64> {
+    vec![30, 60, 120, 300]
+}
+
+fn default_setup_max_ttl_secs() -> i64 {
+    900
+}
+
+fn default_setup_sustained_invalid_ticks() -> u32 {
+    3
+}
+
+fn default_min_notional_buffer_bps() -> Decimal {
+    Decimal::new(15, 0) // 15 bps = 0.15% price-drift cushion above Binance min_notional
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiSection {
     pub bind_addr: String,
@@ -205,6 +242,11 @@ impl EngineConfig {
                 max_clock_drift_ms: 1000,
                 max_network_latency_ms: 1500,
                 rayon_threads: 1,
+                guardian_stale_mark_max_age_ms: default_guardian_stale_mark_ms(),
+                setup_abort_backoff_secs: default_setup_abort_backoff_secs(),
+                setup_max_ttl_secs: default_setup_max_ttl_secs(),
+                setup_sustained_invalid_ticks: default_setup_sustained_invalid_ticks(),
+                min_notional_price_buffer_bps: default_min_notional_buffer_bps(),
             },
             exchange: ExchangeSection {
                 name: "binance_futures".into(),

@@ -128,6 +128,14 @@ struct PositionMetaEnvelope {
     windfall_harvested: bool,
     #[serde(default)]
     exchange_tp_ceiling_order_id: Option<String>,
+    #[serde(default)]
+    exchange_tp1_order_id: Option<String>,
+    #[serde(default)]
+    tp_unprotected: bool,
+    #[serde(default)]
+    tp1_exchange_status: Option<String>,
+    #[serde(default)]
+    reentry_seq_6h: u32,
 }
 
 /// Thread-safe SQLite WAL operational repository (single-writer model per PRD Doc 02).
@@ -253,6 +261,10 @@ impl SqliteStore {
             tp_plan: pos.tp_plan.clone(),
             windfall_harvested: pos.windfall_harvested,
             exchange_tp_ceiling_order_id: pos.exchange_tp_ceiling_order_id.clone(),
+            exchange_tp1_order_id: pos.exchange_tp1_order_id.clone(),
+            tp_unprotected: pos.tp_unprotected,
+            tp1_exchange_status: pos.tp1_exchange_status.clone(),
+            reentry_seq_6h: pos.reentry_seq_6h,
         };
         let thesis_json = serde_json::to_string(&meta)
             .map_err(|e| DomainError::Persistence(e.to_string()))?;
@@ -398,19 +410,31 @@ impl SqliteStore {
         let mut out = Vec::new();
         for row in rows {
             let tup = row.map_err(|e| DomainError::Persistence(e.to_string()))?;
-            let (thesis, tp_plan, windfall_harvested, exchange_tp_ceiling_order_id) =
-                if let Ok(env) = serde_json::from_str::<PositionMetaEnvelope>(&tup.20) {
-                    (
-                        env.thesis,
-                        env.tp_plan,
-                        env.windfall_harvested,
-                        env.exchange_tp_ceiling_order_id,
-                    )
-                } else {
-                    let (t, tp): (TradeThesis, TpPlan) = serde_json::from_str(&tup.20)
-                        .map_err(|e| DomainError::Persistence(e.to_string()))?;
-                    (t, tp, false, None)
-                };
+            let (
+                thesis,
+                tp_plan,
+                windfall_harvested,
+                exchange_tp_ceiling_order_id,
+                exchange_tp1_order_id,
+                tp_unprotected,
+                tp1_exchange_status,
+                reentry_seq_6h,
+            ) = if let Ok(env) = serde_json::from_str::<PositionMetaEnvelope>(&tup.20) {
+                (
+                    env.thesis,
+                    env.tp_plan,
+                    env.windfall_harvested,
+                    env.exchange_tp_ceiling_order_id,
+                    env.exchange_tp1_order_id,
+                    env.tp_unprotected,
+                    env.tp1_exchange_status,
+                    env.reentry_seq_6h,
+                )
+            } else {
+                let (t, tp): (TradeThesis, TpPlan) = serde_json::from_str(&tup.20)
+                    .map_err(|e| DomainError::Persistence(e.to_string()))?;
+                (t, tp, false, None, None, false, None, 1)
+            };
             let side: Side = serde_json::from_str(&tup.2)
                 .map_err(|e| DomainError::Persistence(e.to_string()))?;
             let stage: LifecycleStage = serde_json::from_str(&tup.3)
@@ -439,6 +463,10 @@ impl SqliteStore {
                 fees_paid: dec(&tup.17)?,
                 funding_paid: dec(&tup.18)?,
                 exchange_sl_order_id: tup.19,
+                exchange_tp1_order_id,
+                tp_unprotected,
+                tp1_exchange_status,
+                reentry_seq_6h,
                 exchange_tp_ceiling_order_id,
                 thesis,
                 opened_at: parse_dt(&tup.21)?,
@@ -1109,8 +1137,14 @@ impl SqliteStore {
         Ok(c as usize)
     }
 
+    /// Routine retention pruning to keep SQLite small and fast on 2-core / 60 GB VPS.
+    /// Removes aged `api_audit_logs`, `decision_logs`, `predictions`, and `notifications` while
+    /// preserving all executed `trades`, `counterfactuals`, `research_runs`, and `system_state`!
     pub fn prune_old_audit_and_decisions(&self, keep_days: i64) -> Result<usize, DomainError> {
-        let cutoff = (Utc::now() - chrono::Duration::days(keep_days)).to_rfc3339();
+        let days = keep_days.max(1);
+        let cutoff = (Utc::now() - chrono::Duration::days(days)).to_rfc3339();
+        let pred_cutoff = (Utc::now() - chrono::Duration::days(days.max(14))).to_rfc3339();
+        let notif_cutoff = (Utc::now() - chrono::Duration::days(days.max(30))).to_rfc3339();
         let conn = self
             .conn
             .lock()
@@ -1121,8 +1155,14 @@ impl SqliteStore {
         let b = conn
             .execute("DELETE FROM decision_logs WHERE created_at < ?1", params![cutoff])
             .unwrap_or(0);
+        let c = conn
+            .execute("DELETE FROM predictions WHERE created_at < ?1", params![pred_cutoff])
+            .unwrap_or(0);
+        let d = conn
+            .execute("DELETE FROM notifications WHERE created_at < ?1", params![notif_cutoff])
+            .unwrap_or(0);
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        Ok(a + b)
+        Ok(a + b + c + d)
     }
 
     pub fn resolve_prediction_in_db(

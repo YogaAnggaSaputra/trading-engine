@@ -92,6 +92,11 @@ export interface MetricsSnapshot {
   market_events_processed: number;
   ws_reconnects: number;
   api_errors: number;
+  stale_guard_aborts?: number;
+  min_notional_rejects?: number;
+  guardian_stale_mark_total?: number;
+  mfe_drift_alarms_total?: number;
+  tp1_verification_failures?: number;
   orders_submitted: number;
   orders_rejected: number;
   duplicate_orders_blocked: number;
@@ -280,6 +285,7 @@ export interface StrategyCandidateRecord {
   shadow_trades: number;
   shadow_expectancy_r: number;
   live_expectancy_r: number;
+  is_seed_baseline?: boolean;
   rejection_reason: string | null;
   updated_at: string;
 }
@@ -344,6 +350,10 @@ export interface Position {
   fees_paid: string;
   funding_paid: string;
   exchange_sl_order_id: string | null;
+  exchange_tp1_order_id?: string | null;
+  tp_unprotected?: boolean;
+  tp1_exchange_status?: string | null;
+  reentry_seq_6h?: number;
   exchange_tp_ceiling_order_id: string | null;
   thesis: TradeThesis;
   opened_at: string;

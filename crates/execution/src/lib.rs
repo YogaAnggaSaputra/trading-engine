@@ -142,6 +142,110 @@ impl ExecutionEngine {
         best_bid: Option<Decimal>,
         best_ask: Option<Decimal>,
     ) -> Result<ExecutionReport, DomainError> {
+        self.execute_entry_with_hard_sl_book_checked(
+            symbol,
+            side,
+            quantity,
+            leverage,
+            reference_price,
+            hard_sl,
+            spec,
+            idempotency_key,
+            prefer_limit,
+            best_bid,
+            best_ask,
+            Decimal::new(15, 0),
+            None,
+        )
+        .await
+    }
+
+    /// Pre-send live notional check & safe 1-lot bump guard (Task B4):
+    /// - Validates `qty * live_px >= spec.min_notional * (1 + buffer_bps / 10_000)`.
+    /// - If slightly below threshold (e.g. `4.998 < 5.0`), bumps by **at most 1 lot step** ONLY IF:
+    ///   1. total stop-out risk including conservative 20 bps round-trip friction stays `<= equity * 1%`
+    ///      (strict Nano min-notional floor cap — NEVER exceeded!), AND
+    ///   2. resulting notional stays `<= max_exposure_notional`.
+    /// - Otherwise returns `Err(...)` BEFORE sending any order to Binance!
+    pub fn validate_or_bump_min_notional(
+        spec: &ContractSpec,
+        qty: Decimal,
+        live_px: Decimal,
+        hard_sl: Decimal,
+        buffer_bps: Decimal,
+        risk_caps: Option<(Decimal, Decimal)>,
+        is_market: bool,
+    ) -> Result<Decimal, String> {
+        let rounded_px = spec.round_price(live_px);
+        let base_qty = if is_market {
+            spec.round_market_quantity(qty)
+        } else {
+            spec.round_quantity(qty)
+        };
+        if spec.status != ContractStatus::Trading || rounded_px <= Decimal::ZERO || base_qty <= Decimal::ZERO {
+            return Err(format!(
+                "Order violates contract status/precision: qty={base_qty}, px={rounded_px}, status={:?}",
+                spec.status
+            ));
+        }
+        let mult = Decimal::ONE + (buffer_bps.max(Decimal::ZERO) / Decimal::new(10_000, 0));
+        let required_notional = spec.min_notional * mult;
+        let current_notional = base_qty * rounded_px;
+
+        if base_qty >= spec.min_qty && current_notional >= required_notional {
+            return Ok(base_qty);
+        }
+
+        // Try raising qty by exactly 1 lot step strictly inside 1% risk & exposure caps!
+        let step = if is_market {
+            spec.market_lot_size.unwrap_or(spec.lot_size).normalize()
+        } else {
+            spec.lot_size.normalize()
+        };
+        if step > Decimal::ZERO {
+            if let Some((equity_usdt, max_exposure_notional)) = risk_caps {
+                let bumped = (base_qty + step).normalize();
+                let bumped_notional = bumped * rounded_px;
+                let sl_dist = (rounded_px - hard_sl).abs();
+                let friction_per_unit = rounded_px * Decimal::new(20, 4); // 20 bps RT fee + slippage
+                let total_risk_usdt = bumped * (sl_dist + friction_per_unit);
+                let max_floor_risk_usdt = equity_usdt * Decimal::new(1, 2); // HARD 1.00% min-notional floor cap!
+                if bumped >= spec.min_qty
+                    && bumped_notional >= required_notional
+                    && total_risk_usdt <= max_floor_risk_usdt
+                    && bumped_notional <= max_exposure_notional
+                {
+                    return Ok(bumped);
+                }
+                return Err(format!(
+                    "MIN_NOTIONAL_PRE_SEND_REJECT: qty={base_qty}*{rounded_px}={current_notional:.4} < required {required_notional:.4} (min={}, buf={}bps); 1-lot bump to {bumped} ({bumped_notional:.4} USDT, risk={total_risk_usdt:.4}) exceeds cap (1%={max_floor_risk_usdt:.4}, exp={max_exposure_notional:.4})",
+                    spec.min_notional, buffer_bps
+                ));
+            }
+        }
+        Err(format!(
+            "MIN_NOTIONAL_PRE_SEND_REJECT: qty={base_qty}*{rounded_px}={current_notional:.4} < required {required_notional:.4} (min={}, min_qty={}, buf={}bps)",
+            spec.min_notional, spec.min_qty, buffer_bps
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn execute_entry_with_hard_sl_book_checked(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        quantity: Decimal,
+        leverage: Decimal,
+        reference_price: Decimal,
+        hard_sl: Decimal,
+        spec: &ContractSpec,
+        idempotency_key: &str,
+        prefer_limit: bool,
+        best_bid: Option<Decimal>,
+        best_ask: Option<Decimal>,
+        min_notional_buffer_bps: Decimal,
+        bump_risk_caps: Option<(Decimal, Decimal)>,
+    ) -> Result<ExecutionReport, DomainError> {
         // Edge Case #14: Contract status & delisting guard
         if spec.status != ContractStatus::Trading {
             return Err(DomainError::RiskViolation(format!(
@@ -179,19 +283,32 @@ impl ExecutionEngine {
         let deviation = (maker_anchor - reference_price).abs();
         let max_deviation = (reference_price * Decimal::new(15, 4)).max(sl_dist / Decimal::new(4, 0));
         if deviation > max_deviation {
+            self.metrics
+                .stale_guard_aborts
+                .fetch_add(1, Ordering::Relaxed);
             return Err(DomainError::RiskViolation(format!(
-                "Stale signal entry aborted: live anchor {maker_anchor} deviates {deviation} from signal reference {reference_price} (max {max_deviation})"
+                "STALE_SIGNAL_ABORT: live anchor {maker_anchor} deviates {deviation} from signal reference {reference_price} (max {max_deviation})"
             )));
         }
-        let qty = spec.round_quantity(quantity);
         let px = spec.round_price(maker_anchor);
         let sl_px = spec.round_price(hard_sl);
-        if !spec.is_valid_order(px, qty) {
-            return Err(DomainError::Validation(format!(
-                "Order violates contract precision/min_notional: qty={qty}, px={px}, min={}",
-                spec.min_notional
-            )));
-        }
+        let qty = match Self::validate_or_bump_min_notional(
+            spec,
+            quantity,
+            px,
+            sl_px,
+            min_notional_buffer_bps,
+            bump_risk_caps,
+            !prefer_limit,
+        ) {
+            Ok(q) => q,
+            Err(reason) => {
+                self.metrics
+                    .min_notional_rejects
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(DomainError::Validation(reason));
+            }
+        };
 
         // Configure isolated margin & safe leverage before entry (leverage-management skill)
         self.exchange.set_margin_type(symbol, "ISOLATED").await?;
@@ -238,6 +355,11 @@ impl ExecutionEngine {
             }
             Err(e) => {
                 self.metrics.orders_rejected.fetch_add(1, Ordering::Relaxed);
+                if e.to_string().contains("-4164") {
+                    self.metrics
+                        .min_notional_rejects
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 return Err(e);
             }
         };
@@ -767,6 +889,150 @@ impl ExecutionEngine {
             error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed");
         }
         Ok(())
+    }
+
+    /// Computes expected exchange-side TP1 quantity respecting `tp_plan.tp1_close_pct`
+    /// (100% of remaining quantity for Nano `SingleStage100` plans).
+    pub fn expected_tp1_qty(pos: &Position, spec: &ContractSpec) -> Decimal {
+        let pct = pos.tp_plan.tp1_close_pct.clamp(Decimal::ZERO, Decimal::new(100, 0));
+        if pct >= Decimal::new(100, 0) {
+            return spec.round_quantity(pos.remaining_quantity);
+        }
+        let q = spec.round_quantity(pos.remaining_quantity * pct / Decimal::new(100, 0));
+        if q <= Decimal::ZERO || q > pos.remaining_quantity {
+            spec.round_quantity(pos.remaining_quantity)
+        } else {
+            q
+        }
+    }
+
+    /// Installs (or replaces) a verified exchange-side `TP1_` reduce-only `TAKE_PROFIT_MARKET`
+    /// order (`MARK_PRICE` trigger) AND verifies resting status via `fetch_open_orders` (Task A1/A2).
+    /// - On failure or missing verification: logs `error!`, increments `tp1_verification_failures`,
+    ///   marks `pos.tp_unprotected = true`, sets `pos.tp1_exchange_status = Some("unprotected")`,
+    ///   persists state, and returns `Ok(false)` (never drops Hard SL!).
+    pub async fn install_or_replace_exchange_tp1(
+        &self,
+        pos: &mut Position,
+        spec: &ContractSpec,
+        reason_tag: &str,
+    ) -> Result<bool, DomainError> {
+        let qty = Self::expected_tp1_qty(pos, spec);
+        let tp1_px = spec.round_price(pos.tp_plan.tp1_price);
+        if qty <= Decimal::ZERO || tp1_px <= Decimal::ZERO || pos.tp1_hit {
+            return Ok(false);
+        }
+
+        let old_tp1_id = pos.exchange_tp1_order_id.clone();
+        let key = format!(
+            "tp1_{}_{}_{}",
+            pos.position_id.simple(),
+            reason_tag,
+            Uuid::new_v4().simple()
+        );
+        let cid = Self::build_client_order_id("TP1", &key);
+        let req = OrderRequest {
+            client_order_id: cid.clone(),
+            idempotency_key: key,
+            position_id: Some(pos.position_id),
+            symbol: pos.symbol.clone(),
+            side: pos.side.exit_order_side(),
+            order_type: OrderType::TakeProfitMarket,
+            quantity: qty,
+            price: None,
+            stop_price: Some(tp1_px),
+            reduce_only: true, // HARD INVARIANT: TP1 can NEVER open an opposite position
+            time_in_force: TimeInForce::Gtc,
+            trigger_type: TriggerType::MarkPrice,
+        };
+
+        if let Err(e) = self.store.reserve_order_idempotent(&req) {
+            warn!(symbol = %pos.symbol, error = %e, "Skipped duplicate TP1 order reservation");
+            return Ok(pos.exchange_tp1_order_id.is_some() && !pos.tp_unprotected);
+        }
+
+        let place_res = self.exchange.place_order(&req, PriorityLevel::P1).await;
+        match place_res {
+            Ok(fill) => {
+                if let Err(e) = self.store.record_order_fill(&fill) {
+                    error!(symbol = %fill.symbol, cid = %fill.client_order_id, error = %e, "SQLite record_order_fill failed for TP1");
+                }
+                // Explicitly verify THIS exact TP1 order is resting via open algo orders query
+                // (never match a stale/old TP1_ order and mistakenly cancel it afterwards!).
+                let verified_resting = match self.exchange.fetch_open_orders(Some(&pos.symbol)).await {
+                    Ok(open) => open.iter().any(|o| {
+                        let cid_ok = o.client_order_id == fill.client_order_id;
+                        let qty_ok = (o.requested_qty - qty).abs() <= spec.lot_size;
+                        let px_ok = o.avg_price <= Decimal::ZERO
+                            || (o.avg_price - tp1_px).abs() <= spec.tick_size;
+                        cid_ok && qty_ok && px_ok
+                    }),
+                    Err(e) => {
+                        warn!(symbol = %pos.symbol, error = %e, "Failed verifying TP1 resting order via fetch_open_orders");
+                        false
+                    }
+                };
+                if verified_resting {
+                    if let Some(old_id) = old_tp1_id {
+                        if old_id != fill.client_order_id {
+                            let _ = self
+                                .exchange
+                                .cancel_order(&pos.symbol, &old_id, PriorityLevel::P1)
+                                .await;
+                        }
+                    }
+                    pos.exchange_tp1_order_id = Some(fill.client_order_id.clone());
+                    pos.tp_unprotected = false;
+                    pos.tp1_exchange_status = Some("resting".into());
+                    if let Err(e) = self.store.upsert_position(pos) {
+                        error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed for TP1");
+                    }
+                    info!(
+                        symbol = %pos.symbol,
+                        tp1 = %tp1_px,
+                        qty = %qty,
+                        order_id = %fill.client_order_id,
+                        "P1 Exchange-side TP1 verified RESTING on Binance"
+                    );
+                    Ok(true)
+                } else {
+                    self.metrics
+                        .tp1_verification_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    pos.tp_unprotected = true;
+                    pos.tp1_exchange_status = Some("unprotected".into());
+                    if let Err(e) = self.store.upsert_position(pos) {
+                        error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed for tp_unprotected");
+                    }
+                    error!(
+                        symbol = %pos.symbol,
+                        tp1 = %tp1_px,
+                        qty = %qty,
+                        cid = %fill.client_order_id,
+                        "ALARM: TP1 order submitted but NOT verified resting in open algo orders! Marked tp_unprotected=true"
+                    );
+                    Ok(false)
+                }
+            }
+            Err(e) => {
+                self.metrics
+                    .tp1_verification_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                pos.tp_unprotected = true;
+                pos.tp1_exchange_status = Some("failed".into());
+                if let Err(pe) = self.store.upsert_position(pos) {
+                    error!(symbol = %pos.symbol, error = %pe, "SQLite upsert_position failed for TP1 failure");
+                }
+                error!(
+                    symbol = %pos.symbol,
+                    tp1 = %tp1_px,
+                    qty = %qty,
+                    error = %e,
+                    "ALARM: Exchange rejected/failed TP1 placement! Marked tp_unprotected=true (Hard SL remains resting)"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// Installs or resizes a P1 exchange-side Windfall Ceiling (`TAKE_PROFIT_MARKET`, `reduce_only = true`,

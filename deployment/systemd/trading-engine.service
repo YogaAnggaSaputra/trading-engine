@@ -14,6 +14,7 @@ EnvironmentFile=/etc/trading-engine/env
 ExecStart=/opt/trading-engine/bin/trading-engine-daemon --config /etc/trading-engine/production.toml --json-logs
 Restart=always
 RestartSec=3
+TimeoutStopSec=25
 
 # Strict VPS Resource Budget (2 Core / 4 GB RAM -> App cap 1024 MB)
 MemoryHigh=850M

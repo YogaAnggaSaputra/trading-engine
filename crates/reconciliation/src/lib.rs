@@ -18,6 +18,15 @@ use tracing::{error, info, warn};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+/// Entry-time metadata preserved for exchange-side reconciled closes so Counterfactual
+/// Intelligence and Closed-Loop Auto-Tuner learn from Hard SL & Windfall TP fills too!
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReconciledCloseMeta {
+    pub trade_id: Uuid,
+    pub hard_sl: Decimal,
+    pub tp_plan: TpPlan,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ReconciliationReport {
     pub reconciled: bool,
@@ -27,10 +36,14 @@ pub struct ReconciliationReport {
     pub orphan_exchange_positions_adopted: usize,
     pub stale_local_positions_closed: usize,
     pub missing_sl_restored: usize,
+    #[serde(default)]
+    pub missing_tp1_restored: usize,
     pub duplicate_orders_canceled: usize,
     pub actions: Vec<String>,
     #[serde(default)]
     pub closed_trades: Vec<TradeRecord>,
+    #[serde(default)]
+    pub closed_meta: Vec<ReconciledCloseMeta>,
     pub executed_at: DateTime<Utc>,
 }
 
@@ -72,8 +85,10 @@ impl ReconciliationEngine {
         let mut orphans_adopted = 0usize;
         let mut stale_closed = 0usize;
         let mut sl_restored = 0usize;
+        let mut tp1_restored = 0usize;
         let mut dup_canceled = 0usize;
         let mut closed_trades: Vec<TradeRecord> = Vec::new();
+        let mut closed_meta: Vec<ReconciledCloseMeta> = Vec::new();
 
         // 1. Recover persisted FSM state from SQLite WAL (handles abrupt VPS restart!)
         let persisted = self.store.load_open_positions()?;
@@ -176,6 +191,8 @@ impl ReconciliationEngine {
                             .round_dp(6)
                         });
                         let regime_at_entry = pos.thesis.regime_at_entry;
+                        let entry_hard_sl = pos.hard_sl;
+                        let entry_tp_plan = pos.tp_plan.clone();
                         let mut record = PositionLifecycleFsm::finalize_trade(
                             &mut pos,
                             exit_px,
@@ -200,6 +217,11 @@ impl ReconciliationEngine {
                         if let Err(e) = self.store.upsert_position(&pos) {
                             error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed during reconciliation");
                         }
+                        closed_meta.push(ReconciledCloseMeta {
+                            trade_id: record.trade_id,
+                            hard_sl: entry_hard_sl,
+                            tp_plan: entry_tp_plan,
+                        });
                         closed_trades.push(record);
                         stale_closed += 1;
                         actions.push(format!(
@@ -262,6 +284,96 @@ impl ReconciliationEngine {
                                 ));
                             }
                         }
+
+                        // Task A2: Verify exchange-side `TP1_` reduce-only order just like Hard SL!
+                        if !local_pos.tp1_hit
+                            && local_pos.tp_plan.tp1_close_pct > Decimal::ZERO
+                            && local_pos.remaining_quantity > Decimal::ZERO
+                        {
+                            let expected_qty = ExecutionEngine::expected_tp1_qty(local_pos, &spec);
+                            let expected_px = spec.round_price(local_pos.tp_plan.tp1_price);
+                            let tp1_orders: Vec<_> = exch_orders
+                                .iter()
+                                .filter(|o| {
+                                    o.symbol == sym
+                                        && (o.client_order_id.starts_with("TP1_")
+                                            || o.client_order_id.starts_with("recon_tp1_"))
+                                })
+                                .collect();
+                            let matching = tp1_orders.iter().find(|o| {
+                                let qty_ok = (o.requested_qty - expected_qty).abs() <= spec.lot_size;
+                                let px_ok = o.avg_price <= Decimal::ZERO
+                                    || (o.avg_price - expected_px).abs() <= spec.tick_size;
+                                qty_ok && px_ok
+                            });
+                            if let Some(valid_tp1) = matching {
+                                let keep_cid = valid_tp1.client_order_id.clone();
+                                // Cancel any duplicate / stale TP1_ orders
+                                for extra in &tp1_orders {
+                                    if extra.client_order_id != keep_cid
+                                        && self
+                                            .exchange
+                                            .cancel_order(&sym, &extra.client_order_id, PriorityLevel::P1)
+                                            .await
+                                            .is_ok()
+                                    {
+                                        dup_canceled += 1;
+                                        actions.push(format!(
+                                            "Canceled duplicate/stale TP1 order {} on {sym} (kept {keep_cid})",
+                                            extra.client_order_id
+                                        ));
+                                    }
+                                }
+                                let changed = local_pos.exchange_tp1_order_id.as_deref() != Some(&keep_cid)
+                                    || local_pos.tp_unprotected
+                                    || local_pos.tp1_exchange_status.as_deref() != Some("resting");
+                                if changed {
+                                    local_pos.exchange_tp1_order_id = Some(keep_cid);
+                                    local_pos.tp_unprotected = false;
+                                    local_pos.tp1_exchange_status = Some("resting".into());
+                                    if let Err(e) = self.store.upsert_position(local_pos) {
+                                        error!(symbol = %local_pos.symbol, error = %e, "SQLite upsert_position failed updating verified TP1");
+                                    }
+                                }
+                            } else {
+                                // Missing or qty/trigger mismatch -> install & verify fresh TP1_ first, then cancel old!
+                                let stale_ids: Vec<String> = tp1_orders
+                                    .iter()
+                                    .map(|o| o.client_order_id.clone())
+                                    .collect();
+                                match self
+                                    .execution
+                                    .install_or_replace_exchange_tp1(local_pos, &spec, "recon")
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        tp1_restored += 1;
+                                        let kept = local_pos.exchange_tp1_order_id.clone();
+                                        for sid in stale_ids {
+                                            if kept.as_deref() != Some(sid.as_str())
+                                                && self
+                                                    .exchange
+                                                    .cancel_order(&sym, &sid, PriorityLevel::P1)
+                                                    .await
+                                                    .is_ok()
+                                            {
+                                                dup_canceled += 1;
+                                            }
+                                        }
+                                        actions.push(format!(
+                                            "Restored missing/mismatched TP1 on {sym} at {expected_px} (qty={expected_qty})"
+                                        ));
+                                    }
+                                    Ok(false) | Err(_) => {
+                                        local_pos.tp_unprotected = true;
+                                        local_pos.tp1_exchange_status = Some("unprotected".into());
+                                        actions.push(format!(
+                                            "ALARM: Failed verifying restored TP1 on {sym} at {expected_px} (marked tp_unprotected)"
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -313,6 +425,10 @@ impl ReconciliationEngine {
                     fees_paid: Decimal::ZERO,
                     funding_paid: Decimal::ZERO,
                     exchange_sl_order_id: None,
+                    exchange_tp1_order_id: None,
+                    tp_unprotected: false,
+                    tp1_exchange_status: None,
+                    reentry_seq_6h: 1,
                     exchange_tp_ceiling_order_id: None,
                     thesis: TradeThesis {
                         thesis_id: Uuid::new_v4(),
@@ -368,12 +484,20 @@ impl ReconciliationEngine {
             }
         }
 
-        // 5. Clean up duplicate or orphan protective SL (`HSL_`) & Windfall Ceiling (`WTP_`) orders
+        // 5. Clean up duplicate or orphan protective SL (`HSL_`), TP1 (`TP1_` / `recon_tp1_`), & Windfall Ceiling (`WTP_`) orders
         let mut sl_orders_by_sym: HashMap<Symbol, Vec<(String, DateTime<Utc>)>> = HashMap::new();
+        let mut tp1_orders_by_sym: HashMap<Symbol, Vec<(String, DateTime<Utc>)>> = HashMap::new();
         let mut wtp_orders_by_sym: HashMap<Symbol, Vec<(String, DateTime<Utc>)>> = HashMap::new();
         for ord in &exch_orders {
             if ord.client_order_id.starts_with("HSL_") {
                 sl_orders_by_sym
+                    .entry(ord.symbol.clone())
+                    .or_default()
+                    .push((ord.client_order_id.clone(), ord.timestamp));
+            } else if ord.client_order_id.starts_with("TP1_")
+                || ord.client_order_id.starts_with("recon_tp1_")
+            {
+                tp1_orders_by_sym
                     .entry(ord.symbol.clone())
                     .or_default()
                     .push((ord.client_order_id.clone(), ord.timestamp));
@@ -382,6 +506,38 @@ impl ReconciliationEngine {
                     .entry(ord.symbol.clone())
                     .or_default()
                     .push((ord.client_order_id.clone(), ord.timestamp));
+            }
+        }
+        // Cancel any lingering orphan TP1_ orders on flat symbols or positions where TP1 already filled
+        for (sym, orders) in tp1_orders_by_sym {
+            let should_clear = match book.open_positions.get(&sym) {
+                None => true,
+                Some(pos) => pos.tp1_hit,
+            };
+            if should_clear {
+                for (orphan_id, _) in orders {
+                    if self
+                        .exchange
+                        .cancel_order(&sym, &orphan_id, PriorityLevel::P1)
+                        .await
+                        .is_ok()
+                    {
+                        dup_canceled += 1;
+                        actions.push(format!(
+                            "Canceled orphan/post-hit TP1 order {orphan_id} on {sym}"
+                        ));
+                    }
+                }
+                if let Some(pos) = book.open_positions.get_mut(&sym) {
+                    if pos.tp1_hit && pos.exchange_tp1_order_id.is_some() {
+                        pos.exchange_tp1_order_id = None;
+                        pos.tp_unprotected = false;
+                        pos.tp1_exchange_status = Some("filled".into());
+                        if let Err(e) = self.store.upsert_position(pos) {
+                            error!(symbol = %pos.symbol, error = %e, "SQLite upsert_position failed clearing post-hit TP1");
+                        }
+                    }
+                }
             }
         }
         for (sym, mut orders) in sl_orders_by_sym {
@@ -491,7 +647,8 @@ impl ReconciliationEngine {
             }
         }
 
-        let total_fixes = qty_fixes + orphans_adopted + stale_closed + sl_restored + dup_canceled;
+        let total_fixes =
+            qty_fixes + orphans_adopted + stale_closed + sl_restored + tp1_restored + dup_canceled;
         if total_fixes > 0 {
             self.metrics
                 .mismatches_resolved
@@ -507,9 +664,11 @@ impl ReconciliationEngine {
             orphan_exchange_positions_adopted: orphans_adopted,
             stale_local_positions_closed: stale_closed,
             missing_sl_restored: sl_restored,
+            missing_tp1_restored: tp1_restored,
             duplicate_orders_canceled: dup_canceled,
             actions,
             closed_trades,
+            closed_meta,
             executed_at: Utc::now(),
         })
     }

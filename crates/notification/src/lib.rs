@@ -112,15 +112,30 @@ Cumulative Net PnL: ${} | Daily DD: {}%",
         confidence_0_100: f64,
         note: &str,
     ) -> String {
+        let tp1_status_label = match pos.tp1_exchange_status.as_deref() {
+            Some("resting") => format!("TERPASANG DI EXCHANGE @ {} (verified resting)", pos.tp_plan.tp1_price),
+            Some("internal_only") => "INTERNAL SAJA (Shadow/Paper — tidak ada order exchange)".into(),
+            Some("unprotected") | Some("failed") => "GAGAL TERPASANG di exchange (tp_unprotected — ALARM!)".into(),
+            _ if pos.exchange_tp1_order_id.is_some() => {
+                format!("TERPASANG DI EXCHANGE @ {}", pos.tp_plan.tp1_price)
+            }
+            _ => "INTERNAL SAJA (belum terverifikasi di exchange)".into(),
+        };
+        let wtp_label = if pos.exchange_tp_ceiling_order_id.is_some() {
+            format!("TERPASANG @ {}", pos.windfall_ceiling_price())
+        } else {
+            "TIDAK TERPASANG / internal".into()
+        };
         format!(
             "#{}/USDT {} SETUP\n\
 Entry: {}\n\
 Leverage: {}X (Range kebijakan: {}X - {}X)\n\
 Take-Profit Targets:\n\
-  1. TP1: {} — Close {}%\n\
+  1. TP1: {} — Close {}% [{}]\n\
   2. TP2: {} — Close {}%\n\
   3. TP3: {} — Remaining {}%\n\
-Stop Loss: {}\n\n\
+  Windfall Ceiling (4.5R): [{}]\n\
+Stop Loss: {} [{}]\n\n\
 Market Intelligence:\n\
 - Market Regime: {}\n\
 - Directional Confidence: {:.0}/100\n\
@@ -135,11 +150,14 @@ Market Intelligence:\n\
             limits.max_leverage_hard_cap,
             pos.tp_plan.tp1_price,
             pos.tp_plan.tp1_close_pct,
+            tp1_status_label,
             pos.tp_plan.tp2_price,
             pos.tp_plan.tp2_close_pct,
             pos.tp_plan.tp3_price,
             pos.tp_plan.tp3_close_pct,
+            wtp_label,
             pos.hard_sl,
+            if pos.exchange_sl_order_id.is_some() { "RESTING" } else { "INTERNAL" },
             regime,
             confidence_0_100,
             pos.tp_plan.expected_rr,

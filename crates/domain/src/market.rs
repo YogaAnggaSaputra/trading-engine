@@ -19,6 +19,12 @@ pub struct ContractSpec {
     pub symbol: Symbol,
     pub tick_size: Decimal,
     pub lot_size: Decimal,
+    /// Minimum order quantity from Binance `LOT_SIZE` / `MARKET_LOT_SIZE` (`minQty`).
+    #[serde(default)]
+    pub min_qty: Decimal,
+    /// Optional separate step size for `MARKET` orders (`MARKET_LOT_SIZE.stepSize`).
+    #[serde(default)]
+    pub market_lot_size: Option<Decimal>,
     pub min_notional: Decimal,
     pub max_leverage: Decimal,
     pub maintenance_margin_rate: Decimal,
@@ -34,6 +40,8 @@ impl ContractSpec {
             symbol: Symbol::new(symbol),
             tick_size: Decimal::new(1, 2),
             lot_size: Decimal::new(1, 3),
+            min_qty: Decimal::ZERO,
+            market_lot_size: None,
             min_notional: Decimal::new(5, 0),
             max_leverage: Decimal::new(20, 0),
             maintenance_margin_rate: Decimal::new(5, 3), // 0.5%
@@ -62,9 +70,19 @@ impl ContractSpec {
         ((qty / lot).floor() * lot).normalize()
     }
 
+    /// Rounds quantity down to valid exchange `MARKET_LOT_SIZE` (falling back to `LOT_SIZE`).
+    pub fn round_market_quantity(&self, qty: Decimal) -> Decimal {
+        let lot = self.market_lot_size.unwrap_or(self.lot_size).normalize();
+        if lot <= Decimal::ZERO {
+            return qty.normalize();
+        }
+        ((qty / lot).floor() * lot).normalize()
+    }
+
     pub fn is_valid_order(&self, price: Decimal, qty: Decimal) -> bool {
         self.status == ContractStatus::Trading
             && qty > Decimal::ZERO
+            && qty >= self.min_qty
             && price > Decimal::ZERO
             && (price * qty) >= self.min_notional
     }

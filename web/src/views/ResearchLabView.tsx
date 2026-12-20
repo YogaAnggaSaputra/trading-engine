@@ -687,7 +687,24 @@ export const ResearchLabView: React.FC<Props> = ({ snapshot, onRefresh, lang }) 
                   {snapshot.strategy_candidates.map((s) => (
                     <tr key={`${s.strategy_id}-v${s.version}`}>
                       <td className="mono" style={{ fontWeight: 600 }}>
-                        {s.strategy_id} <span className="ink-muted">v{s.version}</span>
+                        {s.strategy_id} <span className="ink-muted">v{s.version}</span>{' '}
+                        {s.is_seed_baseline ? (
+                          <span
+                            className="tag mono"
+                            style={{ fontSize: '0.62rem', padding: '1px 5px', marginLeft: 4 }}
+                            title={tr(lang, 'Champion bawaan awal (belum tervalidasi ulang pada Parquet live)', 'Initial built-in seed baseline (awaiting live Parquet OOS validation)')}
+                          >
+                            SEED
+                          </span>
+                        ) : s.oos_trades >= 30 ? (
+                          <span
+                            className="tag emerald mono"
+                            style={{ fontSize: '0.62rem', padding: '1px 5px', marginLeft: 4 }}
+                            title={tr(lang, 'Tervalidasi pada data historis Parquet out-of-sample', 'Validated on out-of-sample Parquet historical data')}
+                          >
+                            OOS
+                          </span>
+                        ) : null}
                       </td>
                       <td>
                         <span

@@ -370,5 +370,11 @@ pub struct ObservatorySnapshot {
     pub insufficient_capital_floor: bool,
     pub insufficient_capital_note: Option<String>,
     pub ws_fast_path_wakeups: u64,
+    /// Task B3 honest telemetry: stale/min-notional aborts per symbol (1h), active cooldowns, oldest setup age.
+    #[serde(default)]
+    pub setup_guard: crate::setup_guard::SetupGuardTelemetry,
+    /// Task B5 shadow-only telemetry: re-entry sequence (6h window) & realized outcomes. Never blocks!
+    #[serde(default)]
+    pub reentry_shadow: crate::setup_guard::ReentryShadowSummary,
     pub server_time_utc: DateTime<Utc>,
 }

@@ -1,6 +1,8 @@
 pub mod observatory;
+pub mod setup_guard;
 pub mod ws_pool;
 pub use observatory::*;
+pub use setup_guard::*;
 pub use ws_pool::*;
 
 use accountability::{AccountabilityReport, PredictionAccountabilityEngine};
@@ -174,8 +176,13 @@ pub struct EngineRuntime {
     started_at: DateTime<Utc>,
     last_daily_recap_ordinal: AtomicU64,
     insufficient_capital_notified: AtomicBool,
+    /// Per-symbol + setup-fingerprint stale/min-notional cooldown backoff, TTL & throttled log guard (Tasks B1-B3).
+    pub setup_guard: RwLock<SetupGuardManager>,
+    /// Shadow-only 6h re-entry sequence & outcome tracker (Task B5 — NEVER blocks entries!).
+    pub reentry_shadow: RwLock<ReentryShadowTracker>,
     last_contract_specs_refresh_ms: AtomicI64,
     last_deriv_oi_refresh_ms: AtomicI64,
+    last_retention_prune_ms: AtomicI64,
     trade_lock: AsyncMutex<()>,
 }
 
@@ -307,6 +314,11 @@ impl EngineRuntime {
             }
         }
 
+        let setup_guard = SetupGuardManager::new(
+            config.engine.setup_abort_backoff_secs.clone(),
+            config.engine.setup_max_ttl_secs,
+            config.engine.setup_sustained_invalid_ticks,
+        );
         Ok(Arc::new(Self {
             config,
             exchange,
@@ -351,8 +363,11 @@ impl EngineRuntime {
             started_at: now,
             last_daily_recap_ordinal: AtomicU64::new(now.ordinal() as u64),
             insufficient_capital_notified: AtomicBool::new(false),
+            setup_guard: RwLock::new(setup_guard),
+            reentry_shadow: RwLock::new(ReentryShadowTracker::default()),
             last_contract_specs_refresh_ms: AtomicI64::new(now.timestamp_millis()),
             last_deriv_oi_refresh_ms: AtomicI64::new(now.timestamp_millis()),
+            last_retention_prune_ms: AtomicI64::new(now.timestamp_millis()),
             trade_lock: AsyncMutex::new(()),
         }))
     }
@@ -1169,9 +1184,11 @@ impl EngineRuntime {
                 orphan_exchange_positions_adopted: 0,
                 stale_local_positions_closed: 0,
                 missing_sl_restored: 0,
+                missing_tp1_restored: 0,
                 duplicate_orders_canceled: 0,
                 actions: vec!["Shadow mode: skipped private exchange reconciliation".into()],
                 closed_trades: Vec::new(),
+                closed_meta: Vec::new(),
                 executed_at: Utc::now(),
             });
         }
@@ -2067,6 +2084,77 @@ impl EngineRuntime {
                             .check_auto_rollback(&record.strategy_id, exp_r);
                     }
                 }
+                // Feed exchange-side reconciled closes (Hard SL / Windfall TP / Trailing SL) into
+                // Counterfactual Intelligence, Closed-Loop Auto-Tuner & Accountability Calibration too!
+                if let Some(meta) = report.closed_meta.iter().find(|m| m.trade_id == record.trade_id) {
+                    self.reentry_shadow.write().unwrap().record_outcome(
+                        &record.symbol,
+                        record
+                            .attribution
+                            .get("reentry_seq_6h")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(1) as u32,
+                        record.r_multiple.to_f64().unwrap_or(0.0),
+                        record.net_pnl.to_f64().unwrap_or(0.0),
+                        record.exit_reason.as_report_reason(),
+                        record.closed_at,
+                    );
+                    if let Some(candles) = self
+                        .market_data
+                        .read()
+                        .unwrap()
+                        .get(&record.symbol)
+                        .and_then(|s| s.candles_by_tf.get(&Timeframe::M5))
+                        .map(|b| b.as_vec())
+                    {
+                        let post_candles = post_entry_candles(&candles, record.opened_at);
+                        let fee_r = actual_fee_r_cost(record, meta.hard_sl);
+                        let cf = evaluate_counterfactual(
+                            record,
+                            meta.hard_sl,
+                            &meta.tp_plan,
+                            &post_candles,
+                            fee_r,
+                        );
+                        let mfe_f = record.mfe_r.to_f64().unwrap_or(0.0);
+                        self.learning.write().unwrap().record_counterfactual(
+                            cf.actual_net_r,
+                            mfe_f,
+                            &cf.best_alternative,
+                            cf.regret_r,
+                        );
+                        if let Err(e) = self.store.insert_counterfactual(&StoredCounterfactual {
+                            cf_id: cf.cf_id,
+                            trade_id: cf.trade_id,
+                            symbol: cf.symbol.clone(),
+                            actual_net_r: cf.actual_net_r,
+                            mfe_r: mfe_f,
+                            tp1_full_r: cf.tp1_full_r,
+                            tp2_full_r: cf.tp2_full_r,
+                            trailing_only_r: cf.trailing_only_r,
+                            hold_tp3_r: cf.hold_tp3_r,
+                            no_trade_r: cf.no_trade_r,
+                            best_alternative: cf.best_alternative.clone(),
+                            regret_r: cf.regret_r,
+                            created_at: cf.created_at,
+                        }) {
+                            error!(symbol = %record.symbol, error = %e, "Failed persisting reconciled counterfactual to SQLite");
+                        }
+                    }
+                    let pred_prob = self
+                        .analyze_symbol(&record.symbol)
+                        .map(|a| (a.prediction.directional_confidence_0_100 / 100.0).clamp(0.05, 0.95))
+                        .unwrap_or(0.55);
+                    self.accountability
+                        .write()
+                        .unwrap()
+                        .record_resolved_with_context(
+                            record.regime,
+                            record.side,
+                            pred_prob,
+                            record.net_pnl > Decimal::ZERO,
+                        );
+                }
                 let close_body = NotificationService::format_close_report(
                     record,
                     "Closed on exchange (detected and reconciled against Binance positions)",
@@ -2167,12 +2255,46 @@ impl EngineRuntime {
             .unwrap_or(false);
 
         for sym in open_syms {
-            let Ok(analysis) = self.analyze_symbol(&sym) else {
-                continue;
-            };
-            let mark_px = *marks
+            let now = Utc::now();
+            // Task A3: Check derivatives mark price freshness independently of candles/scanner!
+            // If mark price went stale (> configured threshold, default 10s), alarm loudly & force REST refresh!
+            let stale_mark_limit_ms = self.config.engine.guardian_stale_mark_max_age_ms.max(1_000);
+            let mark_age_opt = self
+                .market_data
+                .read()
+                .unwrap()
                 .get(&sym)
-                .unwrap_or(&Decimal::new(100, 0));
+                .and_then(|s| s.mark_price_age_ms(now));
+            let mark_is_stale = mark_age_opt
+                .map(|age| age > stale_mark_limit_ms)
+                .unwrap_or(true);
+            if mark_is_stale && !is_shadow {
+                self.metrics
+                    .guardian_stale_mark_total
+                    .fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    symbol = %sym,
+                    mark_age_ms = ?mark_age_opt,
+                    threshold_ms = stale_mark_limit_ms,
+                    "ALARM: Guardian detected stale derivatives mark price on open position -> forcing REST refresh"
+                );
+                if let Ok(deriv) = self.exchange.fetch_derivatives_metrics(&sym).await {
+                    self.market_data.write().unwrap().push_derivatives(deriv);
+                }
+            }
+
+            let fresh_meta = self
+                .market_data
+                .read()
+                .unwrap()
+                .get(&sym)
+                .and_then(|s| s.latest_price_with_meta());
+            let mark_px = fresh_meta
+                .as_ref()
+                .map(|(px, _, _)| *px)
+                .or_else(|| marks.get(&sym).copied())
+                .unwrap_or(Decimal::new(100, 0));
+
             let spec = self
                 .specs
                 .read()
@@ -2186,6 +2308,226 @@ impl EngineRuntime {
                 None => continue,
             };
 
+            // Task A4: Honest MFE sanity check against M1/M5 candle extremes since entry!
+            if let Some(candle_ext) = self
+                .market_data
+                .read()
+                .unwrap()
+                .get(&sym)
+                .and_then(|s| s.best_candle_extreme_since(pos.side, pos.opened_at))
+            {
+                let ext_r = pos.unrealized_r(candle_ext);
+                if ext_r > pos.mfe_r + Decimal::new(25, 2) {
+                    self.metrics
+                        .mfe_drift_alarms_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    warn!(
+                        symbol = %sym,
+                        recorded_mfe_r = %pos.mfe_r,
+                        candle_extreme_r = %ext_r.round_dp(3),
+                        candle_extreme_px = %candle_ext,
+                        "ALARM: MFE drift > 0.25R detected vs M1/M5 candle extreme -> updating MFE honestly"
+                    );
+                    pos.mfe_r = ext_r;
+                    let ext_pnl = pos.unrealized_pnl(candle_ext);
+                    if ext_pnl > pos.peak_unrealized_pnl {
+                        pos.peak_unrealized_pnl = ext_pnl;
+                    }
+                    if let Err(e) = self.store.upsert_position(&pos) {
+                        error!(symbol = %sym, error = %e, "Failed persisting MFE-corrected position");
+                    }
+                    self.portfolio
+                        .write()
+                        .unwrap()
+                        .open_positions
+                        .insert(sym.clone(), pos.clone());
+                }
+            }
+
+            // Task A3: If `analyze_symbol` fails on an open position, DO NOT `continue` past protection!
+            // Log the exact reason and still enforce internal SL / TP1 / MFE protection from freshest mark!
+            let analysis = match self.analyze_symbol(&sym) {
+                Ok(a) => a,
+                Err(e) => {
+                    warn!(
+                        symbol = %sym,
+                        error = %e,
+                        mark_px = %mark_px,
+                        mark_src = fresh_meta.as_ref().map(|(_, s, _)| *s).unwrap_or("fallback"),
+                        "Guardian analyze_symbol failed on open position -> running fallback direct SL/TP1/MFE protection"
+                    );
+                    let cur_r = pos.unrealized_r(mark_px);
+                    if cur_r > pos.mfe_r {
+                        pos.mfe_r = cur_r;
+                    }
+                    if cur_r < pos.mae_r {
+                        pos.mae_r = cur_r;
+                    }
+                    let cur_pnl = pos.unrealized_pnl(mark_px);
+                    if cur_pnl > pos.peak_unrealized_pnl {
+                        pos.peak_unrealized_pnl = cur_pnl;
+                    }
+                    let sl_hit = match pos.side {
+                        domain::Side::Long => mark_px <= pos.active_sl,
+                        domain::Side::Short => mark_px >= pos.active_sl,
+                    };
+                    let tp1_hit_now = !pos.tp1_hit
+                        && match pos.side {
+                            domain::Side::Long => mark_px >= pos.tp_plan.tp1_price,
+                            domain::Side::Short => mark_px <= pos.tp_plan.tp1_price,
+                        };
+                    if sl_hit || tp1_hit_now {
+                        let key = format!("fb_exit_{}_{}", pos.position_id.simple(), Uuid::new_v4().simple());
+                        let qty = if sl_hit || pos.tp_plan.tp1_close_pct >= Decimal::new(100, 0) {
+                            pos.remaining_quantity
+                        } else {
+                            PositionLifecycleFsm::compute_partial_close_qty_notional_safe(
+                                &pos,
+                                pos.tp_plan.tp1_close_pct,
+                                mark_px,
+                                &spec,
+                            )
+                        };
+                        let prio = if sl_hit { PriorityLevel::P0 } else { PriorityLevel::P1 };
+                        let fill_res = if is_shadow {
+                            Ok(domain::OrderFill {
+                                client_order_id: format!("SHD_{}", &Uuid::new_v4().simple().to_string()[..16]),
+                                exchange_order_id: "SHADOW-VIRTUAL".into(),
+                                symbol: sym.clone(),
+                                side: pos.side.exit_order_side(),
+                                requested_qty: qty,
+                                filled_qty: qty,
+                                avg_price: mark_px,
+                                fee_usdt: Decimal::ZERO,
+                                status: domain::OrderStatus::Filled,
+                                timestamp: now,
+                            })
+                        } else {
+                            self.execution
+                                .execute_reduce_only_exit(
+                                    &sym,
+                                    pos.side,
+                                    qty,
+                                    Some(pos.position_id),
+                                    &spec,
+                                    &key,
+                                    prio,
+                                )
+                                .await
+                        };
+                        if let Ok(fill) = fill_res {
+                            let is_full_close = sl_hit || fill.filled_qty >= pos.remaining_quantity;
+                            if is_full_close {
+                                if !is_shadow {
+                                    let _ = self.exchange.cancel_all_orders(&sym, PriorityLevel::P1).await;
+                                }
+                                let mech = if sl_hit {
+                                    domain::ExitMechanism::HardStopLoss
+                                } else {
+                                    domain::ExitMechanism::StaticR
+                                };
+                                let regime_at_entry = pos.thesis.regime_at_entry;
+                                let rec = PositionLifecycleFsm::finalize_trade(
+                                    &mut pos,
+                                    fill.avg_price,
+                                    fill.fee_usdt,
+                                    Decimal::ZERO,
+                                    mech,
+                                    regime_at_entry,
+                                    serde_json::json!({ "guardian_fallback": true, "reason": e.to_string() }),
+                                );
+                                if let Err(pe) = self.store.upsert_position(&pos) {
+                                    error!(symbol = %sym, error = %pe, "Failed persisting fallback closed position");
+                                }
+                                if let Err(pe) = self.store.insert_trade(&rec) {
+                                    error!(symbol = %sym, error = %pe, "Failed persisting fallback closed trade");
+                                }
+                                self.portfolio.write().unwrap().record_closed_trade(&rec);
+                                self.reentry_shadow.write().unwrap().record_outcome(
+                                    &sym,
+                                    pos.reentry_seq_6h,
+                                    rec.r_multiple.to_f64().unwrap_or(0.0),
+                                    rec.net_pnl.to_f64().unwrap_or(0.0),
+                                    rec.exit_reason.as_report_reason(),
+                                    rec.closed_at,
+                                );
+                                self.persist_risk_state();
+                            } else {
+                                // Partial TP1 fill on Micro+/Standard/Institutional: NEVER cancel Hard SL or finalize!
+                                // Record partial close, mark tp1_hit, move SL to break-even (never loosen), and resize SL.
+                                PositionLifecycleFsm::apply_partial_close(
+                                    &mut pos,
+                                    fill.filled_qty,
+                                    fill.avg_price,
+                                    fill.fee_usdt,
+                                    true,
+                                    false,
+                                );
+                                if !is_shadow {
+                                    if let Some(old_tp1) = pos.exchange_tp1_order_id.take() {
+                                        let _ = self
+                                            .exchange
+                                            .cancel_order(&sym, &old_tp1, PriorityLevel::P1)
+                                            .await;
+                                    }
+                                }
+                                pos.tp_unprotected = false;
+                                pos.tp1_exchange_status = Some("filled".into());
+                                let be_sl = spec.round_price(pos.entry_price);
+                                let tighten_be = match pos.side {
+                                    domain::Side::Long => be_sl > pos.active_sl,
+                                    domain::Side::Short => be_sl < pos.active_sl,
+                                };
+                                if tighten_be {
+                                    pos.active_sl = be_sl;
+                                }
+                                if !is_shadow && pos.remaining_quantity > Decimal::ZERO {
+                                    let target_sl = pos.active_sl;
+                                    let rem_qty = pos.remaining_quantity;
+                                    if let Err(sl_e) = self
+                                        .execution
+                                        .replace_protective_sl(
+                                            &mut pos,
+                                            &spec,
+                                            target_sl,
+                                            rem_qty,
+                                            "fb_be",
+                                        )
+                                        .await
+                                    {
+                                        error!(symbol = %sym, error = %sl_e, "Failed resizing Hard SL after fallback partial TP1");
+                                    }
+                                }
+                                if let Err(pe) = self.store.upsert_position(&pos) {
+                                    error!(symbol = %sym, error = %pe, "Failed persisting fallback partial TP1 position");
+                                }
+                                self.portfolio
+                                    .write()
+                                    .unwrap()
+                                    .open_positions
+                                    .insert(sym.clone(), pos);
+                                self.persist_risk_state();
+                            }
+                        } else if let Err(ex_e) = fill_res {
+                            let em = ex_e.to_string();
+                            if em.contains("-2022") || em.contains("ReduceOnly") {
+                                let _ = self.run_reconciliation().await;
+                            }
+                        }
+                    } else {
+                        if let Err(pe) = self.store.upsert_position(&pos) {
+                            error!(symbol = %sym, error = %pe, "Failed persisting fallback position MFE");
+                        }
+                        self.portfolio
+                            .write()
+                            .unwrap()
+                            .open_positions
+                            .insert(sym.clone(), pos);
+                    }
+                    continue;
+                }
+            };
+
             let mut eval_regime = analysis.regime.clone();
             if btc_extreme_pump && pos.side == domain::Side::Short {
                 eval_regime.extreme_pump_detected = true;
@@ -2197,7 +2539,6 @@ impl EngineRuntime {
             };
 
             let old_active_sl = pos.active_sl;
-            let now = Utc::now();
             let _ = evaluate_trade_thesis(
                 &mut pos,
                 mark_px,
@@ -2270,7 +2611,9 @@ impl EngineRuntime {
 
             match exit_action {
                 ExitAction::Hold { .. } => {
-                    let _ = self.store.upsert_position(&pos);
+                    if let Err(e) = self.store.upsert_position(&pos) {
+                        error!(symbol = %sym, error = %e, "Failed persisting held position state to SQLite");
+                    }
                     self.portfolio
                         .write()
                         .unwrap()
@@ -2331,7 +2674,9 @@ impl EngineRuntime {
                         format!("Runner Promoted on {sym} (SL locked @ {locked_sl})"),
                         note,
                     );
-                    let _ = self.store.upsert_position(&pos);
+                    if let Err(e) = self.store.upsert_position(&pos) {
+                        error!(symbol = %sym, error = %e, "Failed persisting promoted runner position to SQLite");
+                    }
                     self.portfolio
                         .write()
                         .unwrap()
@@ -2482,7 +2827,9 @@ impl EngineRuntime {
                                     .install_or_replace_windfall_tp_ceiling(&mut pos, &spec, tag)
                                     .await;
                             }
-                            let _ = self.store.upsert_position(&pos);
+                            if let Err(e) = self.store.upsert_position(&pos) {
+                                error!(symbol = %sym, error = %e, "Failed persisting post-partial-TP position to SQLite");
+                            }
                             self.portfolio
                                 .write()
                                 .unwrap()
@@ -2597,7 +2944,17 @@ impl EngineRuntime {
                                     error!(symbol = %sym, error = %e, "Failed persisting partial-TP counterfactual to SQLite");
                                 }
                             }
-                            let close_body = NotificationService::format_close_report(&record, &note);
+                            self.reentry_shadow.write().unwrap().record_outcome(
+                                &sym,
+                                pos.reentry_seq_6h,
+                                record.r_multiple.to_f64().unwrap_or(0.0),
+                                record.net_pnl.to_f64().unwrap_or(0.0),
+                                record.exit_reason.as_report_reason(),
+                                record.closed_at,
+                            );
+                            let tp1_tag = pos.tp1_exchange_status.as_deref().unwrap_or("unknown");
+                            let honest_note = format!("{note} [TP1 exchange status: {tp1_tag}]");
+                            let close_body = NotificationService::format_close_report(&record, &honest_note);
                             self.notifications
                                 .emit("CLOSE", sym.clone(), Some(record.position_id), close_body);
                             self.push_live_event(
@@ -2610,6 +2967,13 @@ impl EngineRuntime {
                             self.bus.publish(EngineEvent::TradeClosed(record));
                             self.maybe_unsubscribe_ws(&sym);
                             self.persist_risk_state();
+                        }
+                    } else if let Err(e) = fill_res {
+                        let msg = e.to_string();
+                        warn!(symbol = %sym, error = %msg, "Partial close exit failed");
+                        if msg.contains("-2022") || msg.contains("ReduceOnly") {
+                            info!(symbol = %sym, "Binance -2022 ReduceOnly rejected -> triggering immediate reconciliation");
+                            let _ = self.run_reconciliation().await;
                         }
                     }
                 }
@@ -2829,7 +3193,17 @@ impl EngineRuntime {
                             );
                         }
 
-                        let body = NotificationService::format_close_report(&record, &note);
+                        self.reentry_shadow.write().unwrap().record_outcome(
+                            &sym,
+                            pos.reentry_seq_6h,
+                            record.r_multiple.to_f64().unwrap_or(0.0),
+                            record.net_pnl.to_f64().unwrap_or(0.0),
+                            record.exit_reason.as_report_reason(),
+                            record.closed_at,
+                        );
+                        let tp1_tag = pos.tp1_exchange_status.as_deref().unwrap_or("unknown");
+                        let honest_note = format!("{note} [TP1 exchange status: {tp1_tag}]");
+                        let body = NotificationService::format_close_report(&record, &honest_note);
                         self.notifications
                             .emit("CLOSE", sym.clone(), Some(record.position_id), body);
                         self.push_live_event(
@@ -2860,6 +3234,13 @@ impl EngineRuntime {
                         }
                         self.maybe_unsubscribe_ws(&sym);
                         self.persist_risk_state();
+                    } else if let Err(e) = fill_res {
+                        let msg = e.to_string();
+                        warn!(symbol = %sym, error = %msg, "Full close exit failed");
+                        if msg.contains("-2022") || msg.contains("ReduceOnly") {
+                            info!(symbol = %sym, "Binance -2022 ReduceOnly rejected -> triggering immediate reconciliation");
+                            let _ = self.run_reconciliation().await;
+                        }
                     }
                 }
             }
@@ -3662,8 +4043,12 @@ impl EngineRuntime {
                     thesis,
                     sim_entry_fee,
                 );
+                pos.tp1_exchange_status = Some("internal_only".into());
+                pos.reentry_seq_6h = self.reentry_shadow.write().unwrap().record_entry(&sym, Utc::now());
                 let _ = PositionLifecycleFsm::transition(&mut pos, domain::LifecycleStage::PreTp);
-                let _ = self.store.upsert_position(&pos);
+                if let Err(e) = self.store.upsert_position(&pos) {
+                    error!(symbol = %sym, error = %e, "Failed persisting opened shadow position to SQLite");
+                }
                 self.portfolio.write().unwrap().register_open_position(pos.clone());
                 self.ensure_ws_subscribed(&sym);
                 self.persist_risk_state();
@@ -3751,10 +4136,36 @@ impl EngineRuntime {
                     )
                 })
                 .unwrap_or((None, None));
+            let setup_fp = SetupFingerprint::from_setup(
+                &sym,
+                sig.side,
+                &sig.strategy_id,
+                analysis.regime.regime,
+                sig.entry_price,
+                sig.suggested_hard_sl,
+            );
+            if let Some((rem_secs, cd_reason)) = self
+                .setup_guard
+                .write()
+                .unwrap()
+                .check_cooldown(&setup_fp, Utc::now())
+            {
+                evaluations[eval_idx].terminal_stage = "setup_cooldown".into();
+                evaluations[eval_idx].execution_outcome = Some(format!(
+                    "cooldown ({rem_secs}s left): {cd_reason}"
+                ));
+                tournament_rows[rank_idx].outcome = "setup_cooldown".into();
+                continue;
+            }
+            let max_exp_notional = {
+                let eq_now = self.portfolio.read().unwrap().equity_usdt;
+                let prof = resolve_capital_profile(eq_now, &self.config.risk);
+                (eq_now, prof.max_affordable_notional_usdt)
+            };
             let key = format!("ent_{}_{}", sym, Uuid::new_v4().simple());
             match self
                 .execution
-                .execute_entry_with_hard_sl_book(
+                .execute_entry_with_hard_sl_book_checked(
                     &sym,
                     sig.side,
                     sizing.quantity,
@@ -3766,10 +4177,13 @@ impl EngineRuntime {
                     routing.prefer_maker_limit,
                     best_bid,
                     best_ask,
+                    self.config.engine.min_notional_price_buffer_bps,
+                    Some(max_exp_notional),
                 )
                 .await
             {
                 Ok(rep) if !rep.emergency_closed_due_to_sl_failure && rep.fill.filled_qty > Decimal::ZERO => {
+                    self.setup_guard.write().unwrap().record_entry_sent(&sym);
                     self.self_healing.write().unwrap().record_api_success();
                     let fee_rate_bps = if routing.prefer_maker_limit {
                         self.config.exchange.maker_fee_bps
@@ -3804,12 +4218,35 @@ impl EngineRuntime {
                         effective_entry_fee,
                     );
                     pos.exchange_sl_order_id = rep.exchange_sl_order_id;
+                    pos.reentry_seq_6h = self.reentry_shadow.write().unwrap().record_entry(&sym, Utc::now());
                     let _ = PositionLifecycleFsm::transition(&mut pos, domain::LifecycleStage::PreTp);
+                    // Task A1: Install & verify exchange-side `TP1_` reduce-only TAKE_PROFIT_MARKET
+                    // immediately AFTER entry fill and Hard SL are confirmed resting!
+                    match self
+                        .execution
+                        .install_or_replace_exchange_tp1(&mut pos, &spec, "init")
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) | Err(_) => {
+                            self.notifications.emit(
+                                "SYSTEM_ALERT",
+                                sym.clone(),
+                                Some(pos.position_id),
+                                format!(
+                                    "ALARM: TP1 GAGAL TERVERIFIKASI resting di exchange pada {sym} @ {} (tp_unprotected=true). Hard SL tetap aktif!",
+                                    pos.tp_plan.tp1_price
+                                ),
+                            );
+                        }
+                    }
                     let _ = self
                         .execution
                         .install_or_replace_windfall_tp_ceiling(&mut pos, &spec, "init")
                         .await;
-                    let _ = self.store.upsert_position(&pos);
+                    if let Err(e) = self.store.upsert_position(&pos) {
+                        error!(symbol = %sym, error = %e, "Failed persisting opened live position to SQLite");
+                    }
                     self.portfolio.write().unwrap().register_open_position(pos.clone());
                     self.ensure_ws_subscribed(&sym);
                     self.persist_risk_state();
@@ -3874,14 +4311,81 @@ impl EngineRuntime {
                     tournament_rows[rank_idx].outcome = "zero_fill".into();
                 }
                 Err(e) => {
-                    error!(symbol = %sym, error = %e, "Entry execution failed");
+                    let msg = e.to_string();
+                    let now_err = Utc::now();
+                    let is_stale_abort = matches!(e, DomainError::RiskViolation(_))
+                        && (msg.contains("STALE_SIGNAL_ABORT") || msg.contains("Stale signal"));
+                    let is_min_notional = msg.contains("MIN_NOTIONAL_PRE_SEND_REJECT")
+                        || msg.contains("-4164")
+                        || msg.contains("min_notional");
+
+                    if is_stale_abort || is_min_notional {
+                        // Task B1/B3/B4: Normal safety aborts are NOT `api_errors` and MUST NOT trip ExchangeApiFailure!
+                        let reason_label = if is_stale_abort {
+                            "STALE_SIGNAL_ABORT"
+                        } else if msg.contains("-4164") {
+                            "EXCHANGE_MINUS_4164_MIN_NOTIONAL"
+                        } else {
+                            "MIN_NOTIONAL_PRE_SEND_REJECT"
+                        };
+                        let act = self.setup_guard.write().unwrap().record_abort(
+                            &setup_fp,
+                            reason_label,
+                            &msg,
+                            is_stale_abort,
+                            now_err,
+                        );
+                        if act.should_log_now {
+                            if act.is_summary_log {
+                                info!(
+                                    symbol = %sym,
+                                    reason = reason_label,
+                                    abort_count = act.abort_count,
+                                    cooldown_secs = act.cooldown_secs,
+                                    invalidated = act.invalidated,
+                                    last_detail = %msg,
+                                    "Setup abort summary (throttled 1/min — NOT counted as api_error)"
+                                );
+                            } else {
+                                info!(
+                                    symbol = %sym,
+                                    reason = reason_label,
+                                    cooldown_secs = act.cooldown_secs,
+                                    detail = %msg,
+                                    "First setup abort -> engaging exponential cooldown backoff (NOT counted as api_error)"
+                                );
+                            }
+                        }
+                        evaluations[eval_idx].terminal_stage = "execution_guard".into();
+                        evaluations[eval_idx].execution_outcome = Some(format!(
+                            "{reason_label} (cd={}s, #{}): {msg}",
+                            act.cooldown_secs, act.abort_count
+                        ));
+                        tournament_rows[rank_idx].outcome = reason_label.to_lowercase();
+                        continue;
+                    }
+
+                    error!(symbol = %sym, error = %msg, "Entry execution failed");
+                    if msg.contains("-2015") || msg.contains("-2019") {
+                        let tag = if msg.contains("-2015") {
+                            "INVALID_API_KEY_OR_IP (-2015)"
+                        } else {
+                            "INSUFFICIENT_MARGIN (-2019)"
+                        };
+                        self.notifications.emit(
+                            "SYSTEM_ALERT",
+                            sym.clone(),
+                            None,
+                            format!("CRITICAL EXCHANGE ERROR {tag} on {sym}: {msg}"),
+                        );
+                    }
                     let mut healing = self.self_healing.write().unwrap();
                     let mut risk = self.risk.write().unwrap();
                     let mut md = self.market_data.write().unwrap();
                     healing.handle_trigger(
                         HealingTrigger::ExchangeApiFailure {
                             consecutive_errors: 1,
-                            detail: e.to_string(),
+                            detail: msg.clone(),
                         },
                         &mut risk,
                         &mut md,
@@ -3894,10 +4398,10 @@ impl EngineRuntime {
                         "warn",
                         Some(sym.clone()),
                         "Entry execution error",
-                        e.to_string(),
+                        msg.clone(),
                     );
                     evaluations[eval_idx].terminal_stage = "execution".into();
-                    evaluations[eval_idx].execution_outcome = Some(format!("error: {e}"));
+                    evaluations[eval_idx].execution_outcome = Some(format!("error: {msg}"));
                     tournament_rows[rank_idx].outcome = "error".into();
                 }
             }
@@ -4598,6 +5102,8 @@ impl EngineRuntime {
             insufficient_capital_floor,
             insufficient_capital_note,
             ws_fast_path_wakeups: self.ws_fast_path_wakeups.load(Ordering::Relaxed),
+            setup_guard: self.setup_guard.write().unwrap().telemetry(now_snap),
+            reentry_shadow: self.reentry_shadow.read().unwrap().summary(),
             server_time_utc: Utc::now(),
         }
     }
@@ -4770,7 +5276,14 @@ impl EngineRuntime {
                                 // Persist closed WS 5m candles to Parquet Zstd so WS universe history grows continuously!
                                 if tf == Timeframe::M5 {
                                     let tag = c.close_time.format("%Y%m%d").to_string();
-                                    let _ = self.parquet.write_candles(&sym, Timeframe::M5, &tag, std::slice::from_ref(&c));
+                                    if let Err(e) = self.parquet.write_candles(
+                                        &sym,
+                                        Timeframe::M5,
+                                        &tag,
+                                        std::slice::from_ref(&c),
+                                    ) {
+                                        warn!(symbol = %sym, error = %e, "Failed persisting closed WS 5m candle to Parquet");
+                                    }
                                 }
                                 self.bus.publish(EngineEvent::CandleClosed(c));
                             } else if let Err(e) = res {
@@ -5139,6 +5652,19 @@ impl EngineRuntime {
                     if now_ms - rt.last_contract_specs_refresh_ms.load(Ordering::Relaxed) >= 6 * 3_600_000 {
                         if let Ok(cnt) = rt.refresh_contract_specs_from_exchange().await {
                             info!(specs_refreshed = cnt, "Periodic 6h exchangeInfo contract specs refresh complete");
+                        }
+                    }
+
+                    // Daily routine SQLite & Parquet rolling retention (keeps 2-core / 60 GB VPS lean forever!)
+                    if now_ms - rt.last_retention_prune_ms.load(Ordering::Relaxed) >= 24 * 3_600_000 {
+                        rt.last_retention_prune_ms.store(now_ms, Ordering::Relaxed);
+                        match rt.store.prune_old_audit_and_decisions(14) {
+                            Ok(rows) => info!(pruned_rows = rows, "Daily SQLite retention pruning complete"),
+                            Err(e) => warn!(error = %e, "Daily SQLite retention pruning failed"),
+                        }
+                        match rt.parquet.enforce_rolling_retention() {
+                            Ok(files) => info!(pruned_files = files, "Daily Parquet rolling retention complete"),
+                            Err(e) => warn!(error = %e, "Daily Parquet rolling retention failed"),
                         }
                     }
 

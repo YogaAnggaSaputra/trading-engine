@@ -43,6 +43,16 @@ pub struct InternalMetrics {
     pub market_events_processed: AtomicU64,
     pub ws_reconnects: AtomicU64,
     pub api_errors: AtomicU64,
+    /// Stale-signal entry guard aborts (normal safety abort — strictly separated from `api_errors`!).
+    pub stale_guard_aborts: AtomicU64,
+    /// Local pre-send or exchange `-4164` min-notional rejections (separated from `api_errors`).
+    pub min_notional_rejects: AtomicU64,
+    /// Times the Position Guardian detected a stale mark cache (> threshold) on an open position.
+    pub guardian_stale_mark_total: AtomicU64,
+    /// Times MFE sanity check detected recorded MFE lagging candle extremes by > 0.25R.
+    pub mfe_drift_alarms_total: AtomicU64,
+    /// Times exchange TP1 placement or resting verification failed (`tp_unprotected`).
+    pub tp1_verification_failures: AtomicU64,
     pub orders_submitted: AtomicU64,
     pub orders_rejected: AtomicU64,
     pub duplicate_orders_blocked: AtomicU64,
@@ -59,6 +69,16 @@ pub struct MetricsSnapshot {
     pub market_events_processed: u64,
     pub ws_reconnects: u64,
     pub api_errors: u64,
+    #[serde(default)]
+    pub stale_guard_aborts: u64,
+    #[serde(default)]
+    pub min_notional_rejects: u64,
+    #[serde(default)]
+    pub guardian_stale_mark_total: u64,
+    #[serde(default)]
+    pub mfe_drift_alarms_total: u64,
+    #[serde(default)]
+    pub tp1_verification_failures: u64,
     pub orders_submitted: u64,
     pub orders_rejected: u64,
     pub duplicate_orders_blocked: u64,
@@ -97,6 +117,11 @@ impl InternalMetrics {
             market_events_processed: self.market_events_processed.load(Ordering::Relaxed),
             ws_reconnects: self.ws_reconnects.load(Ordering::Relaxed),
             api_errors: self.api_errors.load(Ordering::Relaxed),
+            stale_guard_aborts: self.stale_guard_aborts.load(Ordering::Relaxed),
+            min_notional_rejects: self.min_notional_rejects.load(Ordering::Relaxed),
+            guardian_stale_mark_total: self.guardian_stale_mark_total.load(Ordering::Relaxed),
+            mfe_drift_alarms_total: self.mfe_drift_alarms_total.load(Ordering::Relaxed),
+            tp1_verification_failures: self.tp1_verification_failures.load(Ordering::Relaxed),
             orders_submitted: self.orders_submitted.load(Ordering::Relaxed),
             orders_rejected: self.orders_rejected.load(Ordering::Relaxed),
             duplicate_orders_blocked: self.duplicate_orders_blocked.load(Ordering::Relaxed),

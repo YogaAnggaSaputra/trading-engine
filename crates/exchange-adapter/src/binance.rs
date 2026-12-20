@@ -329,6 +329,32 @@ impl BinanceFuturesAdapter {
         &self,
         method: reqwest::Method,
         path: &str,
+        params: Vec<(String, String)>,
+        weight: u32,
+        priority: PriorityLevel,
+    ) -> Result<Value, DomainError> {
+        let res = self
+            .signed_request_once(method.clone(), path, params.clone(), weight, priority)
+            .await;
+        // Auto-recover from Binance `-1021` (timestamp outside recvWindow) by resyncing server clock
+        // and retrying ONCE (prevents transient NTP drift from dropping live P0/P1 orders!).
+        if let Err(DomainError::Exchange(ref msg)) = res {
+            if msg.contains("-1021") || msg.contains("Timestamp for this request") {
+                warn!(path, "Binance -1021 timestamp drift detected; resyncing clock offset & retrying once");
+                if self.sync_clock_offset().await.is_ok() {
+                    return self
+                        .signed_request_once(method, path, params, weight, priority)
+                        .await;
+                }
+            }
+        }
+        res
+    }
+
+    async fn signed_request_once(
+        &self,
+        method: reqwest::Method,
+        path: &str,
         mut params: Vec<(String, String)>,
         weight: u32,
         priority: PriorityLevel,
@@ -889,6 +915,8 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
             };
             let mut tick_size = Decimal::new(1, 2);
             let mut lot_size = Decimal::new(1, 3);
+            let mut min_qty = Decimal::ZERO;
+            let mut market_lot_size: Option<Decimal> = None;
             let mut min_notional = Decimal::new(5, 0);
             if let Some(filters) = s["filters"].as_array() {
                 for f in filters {
@@ -901,6 +929,21 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                         "LOT_SIZE" => {
                             if let Some(q) = f["stepSize"].as_str().and_then(|x| Decimal::from_str(x).ok()) {
                                 lot_size = q.normalize();
+                            }
+                            if let Some(mq) = f["minQty"].as_str().and_then(|x| Decimal::from_str(x).ok()) {
+                                min_qty = mq.normalize();
+                            }
+                        }
+                        "MARKET_LOT_SIZE" => {
+                            if let Some(mq) = f["stepSize"].as_str().and_then(|x| Decimal::from_str(x).ok()) {
+                                if mq > Decimal::ZERO {
+                                    market_lot_size = Some(mq.normalize());
+                                }
+                            }
+                            if let Some(mmq) = f["minQty"].as_str().and_then(|x| Decimal::from_str(x).ok()) {
+                                if mmq > min_qty {
+                                    min_qty = mmq.normalize();
+                                }
                             }
                         }
                         "MIN_NOTIONAL" => {
@@ -916,6 +959,8 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                 symbol: Symbol::new(sym),
                 tick_size,
                 lot_size,
+                min_qty,
+                market_lot_size,
                 min_notional,
                 max_leverage: Decimal::new(20, 0),
                 maintenance_margin_rate: Decimal::new(5, 3),
@@ -1263,20 +1308,48 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
     }
 
     async fn set_leverage(&self, symbol: &Symbol, leverage: Decimal) -> Result<(), DomainError> {
-        let lev_int = leverage.trunc().normalize().to_string();
-        let _ = self
-            .signed_request(
-                reqwest::Method::POST,
-                "/fapi/v1/leverage",
-                vec![
-                    ("symbol".into(), symbol.as_str().to_string()),
-                    ("leverage".into(), lev_int),
-                ],
-                1,
-                PriorityLevel::P1,
-            )
-            .await?;
-        Ok(())
+        let requested = leverage.trunc().to_string().parse::<i64>().unwrap_or(1).max(1);
+        // Step down strictly below requested leverage only if Binance rejects `-4028 Leverage is not valid`
+        // (never raises leverage above caller's cap!).
+        let mut candidates = vec![requested];
+        for step in [20i64, 10, 5, 3, 2, 1] {
+            if step < requested {
+                candidates.push(step);
+            }
+        }
+        let mut last_err = None;
+        for lev in candidates {
+            let res = self
+                .signed_request(
+                    reqwest::Method::POST,
+                    "/fapi/v1/leverage",
+                    vec![
+                        ("symbol".into(), symbol.as_str().to_string()),
+                        ("leverage".into(), lev.to_string()),
+                    ],
+                    1,
+                    PriorityLevel::P1,
+                )
+                .await;
+            match res {
+                Ok(_) => {
+                    if lev < requested {
+                        warn!(
+                            symbol = %symbol,
+                            requested_lev = requested,
+                            applied_lev = lev,
+                            "Binance rejected -4028 leverage; stepped down safely"
+                        );
+                    }
+                    return Ok(());
+                }
+                Err(DomainError::Exchange(msg)) if msg.contains("-4028") => {
+                    last_err = Some(DomainError::Exchange(msg));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| DomainError::Exchange("failed setting leverage".into())))
     }
 
     async fn place_order(
@@ -1837,7 +1910,18 @@ fn parse_order_fill(v: &Value) -> OrderFill {
                 if cum_quote > Decimal::ZERO && exec_qty > Decimal::ZERO {
                     cum_quote / exec_qty
                 } else {
-                    parse_dec_val(&v["price"])
+                    let p = parse_dec_val(&v["price"]);
+                    if p > Decimal::ZERO {
+                        p
+                    } else {
+                        // Conditional Algo Orders store trigger level in `triggerPrice` / `stopPrice`
+                        let trig = parse_dec_val(&v["triggerPrice"]);
+                        if trig > Decimal::ZERO {
+                            trig
+                        } else {
+                            parse_dec_val(&v["stopPrice"])
+                        }
+                    }
                 }
             }
         },

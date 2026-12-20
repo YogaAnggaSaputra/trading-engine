@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily Verified SQLite Backup for Trading Engine
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=trader
+Group=trader
+ExecStart=/opt/trading-engine/scripts/backup-db.sh /var/backups/trading-engine /var/lib/trading-engine/engine.db
+Nice=19
+IOSchedulingClass=idle
+MemoryMax=128M

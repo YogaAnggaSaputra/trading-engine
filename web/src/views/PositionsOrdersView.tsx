@@ -210,6 +210,25 @@ export const PositionsOrdersView: React.FC<Props> = ({ snapshot, onInspectMarket
                           <div style={{ fontSize: '0.72rem' }}>
                             SL: <span className={pos.exchange_sl_order_id ? 'ink-emerald' : 'ink-scarlet'}>{pos.exchange_sl_order_id ? 'AKTIF' : 'NONE'}</span>
                             {' · '}
+                            TP1:{' '}
+                            <span
+                              className={
+                                pos.tp_unprotected
+                                  ? 'ink-scarlet'
+                                  : pos.exchange_tp1_order_id
+                                    ? 'ink-emerald'
+                                    : 'ink-amber'
+                              }
+                            >
+                              {pos.tp_unprotected
+                                ? 'UNPROTECTED!'
+                                : pos.exchange_tp1_order_id
+                                  ? 'RESTING'
+                                  : pos.tp1_exchange_status === 'internal_only'
+                                    ? 'INTERNAL'
+                                    : '—'}
+                            </span>
+                            {' · '}
                             WTP: <span className={pos.exchange_tp_ceiling_order_id ? 'ink-cobalt' : 'ink-muted'}>{pos.exchange_tp_ceiling_order_id ? 'AKTIF' : '—'}</span>
                           </div>
                         </div>

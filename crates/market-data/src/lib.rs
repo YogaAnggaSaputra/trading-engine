@@ -223,21 +223,96 @@ impl SymbolMarketState {
         }
     }
 
-    pub fn latest_price(&self) -> Option<Decimal> {
-        if let Some(d) = self.derivatives.latest() {
-            if d.mark_price > Decimal::ZERO {
-                return Some(d.mark_price);
+    /// Returns the freshest valid price across ALL market-data sources comparing timestamps
+    /// (`derivatives.mark_price`, `order_book.mid`, `M1.close`, `M5.close`) — NEVER blind fixed priority!
+    /// Open/in-progress candles whose `close_time` is in the future relative to `now` are clamped to
+    /// `open_time.min(now)` so a future bar-end timestamp NEVER beats a live WS mark or order book mid.
+    pub fn latest_price_with_meta(&self) -> Option<(Decimal, &'static str, DateTime<Utc>)> {
+        self.latest_price_with_meta_at(Utc::now())
+    }
+
+    pub fn latest_price_with_meta_at(&self, now: DateTime<Utc>) -> Option<(Decimal, &'static str, DateTime<Utc>)> {
+        let mut best: Option<(Decimal, &'static str, DateTime<Utc>, u8)> = None;
+        let mut consider = |px: Decimal, src: &'static str, ts: DateTime<Utc>, prio: u8| {
+            if px <= Decimal::ZERO || ts <= DateTime::<Utc>::UNIX_EPOCH {
+                return;
             }
+            let effective_ts = ts.min(now);
+            let better = match best {
+                None => true,
+                Some((_, _, bts, bprio)) => effective_ts > bts || (effective_ts == bts && prio > bprio),
+            };
+            if better {
+                best = Some((px, src, effective_ts, prio));
+            }
+        };
+        if let Some(d) = self.derivatives.latest() {
+            consider(d.mark_price, "derivatives_mark", d.timestamp, 4);
         }
         if let Some(book) = &self.order_book {
             if let Some(mid) = book.to_snapshot(1).mid_price() {
-                return Some(mid);
+                consider(mid, "order_book_mid", book.updated_at, 3);
             }
         }
-        self.candles_by_tf
-            .get(&Timeframe::M5)
-            .and_then(|b| b.latest())
-            .map(|c| c.close)
+        if let Some(c1) = self.candles_by_tf.get(&Timeframe::M1).and_then(|b| b.latest()) {
+            let ts = if c1.close_time > now {
+                c1.open_time.min(now)
+            } else {
+                c1.close_time
+            };
+            consider(c1.close, "candle_1m", ts, 2);
+        }
+        if let Some(c5) = self.candles_by_tf.get(&Timeframe::M5).and_then(|b| b.latest()) {
+            let ts = if c5.close_time > now {
+                c5.open_time.min(now)
+            } else {
+                c5.close_time
+            };
+            consider(c5.close, "candle_5m", ts, 1);
+        }
+        best.map(|(px, src, ts, _)| (px, src, ts))
+    }
+
+    pub fn latest_price(&self) -> Option<Decimal> {
+        self.latest_price_with_meta().map(|(px, _, _)| px)
+    }
+
+    /// Age (ms) of the latest derivatives mark price update, or `None` if absent/epoch.
+    pub fn mark_price_age_ms(&self, now: DateTime<Utc>) -> Option<i64> {
+        let d = self.derivatives.latest()?;
+        if d.mark_price <= Decimal::ZERO || d.timestamp <= DateTime::<Utc>::UNIX_EPOCH {
+            return None;
+        }
+        Some((now - d.timestamp).num_milliseconds().max(0))
+    }
+
+    /// Returns the most favorable candle extreme (highest high for Long, lowest low for Short)
+    /// across M1 & M5 candles that OPENED at or after `opened_at` for honest MFE sanity checking (Task A4).
+    /// Filtering by `open_time >= opened_at` avoids attributing pre-entry wicks inside the entry bar to MFE.
+    pub fn best_candle_extreme_since(&self, side: domain::Side, opened_at: DateTime<Utc>) -> Option<Decimal> {
+        let mut best: Option<Decimal> = None;
+        for tf in [Timeframe::M1, Timeframe::M5] {
+            if let Some(buf) = self.candles_by_tf.get(&tf) {
+                for c in buf.iter() {
+                    if c.open_time < opened_at {
+                        continue;
+                    }
+                    let ext = match side {
+                        domain::Side::Long => c.high,
+                        domain::Side::Short => c.low,
+                    };
+                    if ext <= Decimal::ZERO {
+                        continue;
+                    }
+                    best = Some(match (best, side) {
+                        (None, _) => ext,
+                        (Some(cur), domain::Side::Long) => cur.max(ext),
+                        (Some(cur), domain::Side::Short) => cur.min(ext),
+                    });
+                }
+            }
+        }
+        best
     }
 }
 
