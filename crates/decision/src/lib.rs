@@ -121,11 +121,13 @@ pub fn evaluate_entry_decision_full(
     // Preserves ALL shock, liquidity-trap, Hawkes cascade, and trend-flow conflict penalties unconditionally,
     // while preventing Sideways/Transition range/sweep/squeeze strategies from being falsely blocked solely
     // because the 3-state directional prior assigns high weight to `sideways_consolidation`.
-    let max_uncert = if mode == OperationalMode::Selective {
-        limits.max_uncertainty_for_entry * 0.85
-    } else {
-        limits.max_uncertainty_for_entry
-    };
+    // Selective mode (entered after consecutive losses) must not tighten the
+    // uncertainty limit below the configured base: the mode only exits on a
+    // winning trade, so a stricter uncertainty gate makes that trade rarer
+    // and locks the engine out (observed 2026-12-21/22: limit 0.4675 held
+    // every evaluation for >24h). Selective stays stricter via the fused
+    // score minimum (62 vs 50) instead.
+    let max_uncert = limits.max_uncertainty_for_entry;
     let has_hard_uncertainty_penalty = prediction.evidence_notes.iter().any(|n| {
         n.contains("Market shock")
             || n.contains("microstructure/liquidity uncertainty")

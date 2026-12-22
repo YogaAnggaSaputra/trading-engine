@@ -3709,6 +3709,32 @@ impl EngineRuntime {
                 .and_then(|s| s.derivatives.latest())
                 .map(|d| (d.next_funding_time - Utc::now()).num_seconds());
 
+            // Setup cooldown gate: a setup that already aborted deterministically
+            // (stale signal, min-notional, internal sizing rejection) is not
+            // re-evaluated until its backoff expires. Without this, internal
+            // risk-gateway rejections looped every scan cycle (XLM 989x,
+            // AAVE 1167x, SOL 532x on 2026-12-21/22).
+            if let Some(sig_ref) = signal.as_ref() {
+                let fp = SetupFingerprint::from_setup(
+                    &sym,
+                    sig_ref.side,
+                    &sig_ref.strategy_id,
+                    analysis.regime.regime,
+                    sig_ref.entry_price,
+                    sig_ref.suggested_hard_sl,
+                );
+                if let Some((rem_secs, cd_reason)) =
+                    self.setup_guard.write().unwrap().check_cooldown(&fp, Utc::now())
+                {
+                    trace.terminal_stage = "setup_cooldown".into();
+                    trace.decision_reason_code = Some("SETUP_COOLDOWN".into());
+                    trace.decision_explanation =
+                        Some(format!("cooldown ({rem_secs}s left): {cd_reason}"));
+                    evaluations.push(trace);
+                    continue;
+                }
+            }
+
             let maker_bps = self.config.exchange.maker_fee_bps.to_f64().unwrap_or(2.0);
             let taker_bps = self.config.exchange.taker_fee_bps.to_f64().unwrap_or(5.0);
             let mode = self.risk.read().unwrap().mode();
@@ -3835,6 +3861,26 @@ impl EngineRuntime {
             trace.risk_approved = Some(approval.approved);
             if !approval.approved {
                 let rej = approval.rejection_reason.unwrap_or_default();
+                // Deterministic internal rejections (sizing below contract
+                // minimum) will repeat identically next cycle; feed them into
+                // the same setup_guard backoff as stale-signal aborts.
+                if rej.contains("min_notional") || rej.contains("contract spec") {
+                    let fp = SetupFingerprint::from_setup(
+                        &sym,
+                        sig.side,
+                        &sig.strategy_id,
+                        analysis.regime.regime,
+                        sig.entry_price,
+                        sig.suggested_hard_sl,
+                    );
+                    self.setup_guard.write().unwrap().record_abort(
+                        &fp,
+                        "internal_sizing_reject",
+                        &rej,
+                        false,
+                        Utc::now(),
+                    );
+                }
                 trace.terminal_stage = "risk".into();
                 trace.risk_rejection_reason = Some(rej.clone());
                 if sig.confidence_0_100 >= 55.0 {
