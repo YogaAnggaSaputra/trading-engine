@@ -131,6 +131,18 @@ pub struct EngineSection {
     /// out-of-sample/paper evidence justifies enabling. Absent key = false.
     #[serde(default)]
     pub momentum_entries_enabled: bool,
+    /// TRUE shadow mode. Default FALSE. When true, ALL entry execution
+    /// (legacy suite, pullback watchlist, and momentum) is blocked at the
+    /// tournament execution choke point while scanning, classification,
+    /// ranking, sizing, and decision/no-trade logging continue, and
+    /// would-be entries are persisted to decision_logs as ShadowEnter /
+    /// SHADOW_MODE_ENTRY_BLOCKED. Existing-position protection
+    /// (guardian/reconciliation/exits) is unaffected. This is the safe
+    /// way to soak on live data: unlike momentum_entries_enabled=false
+    /// (which only gates momentum and leaves legacy live), shadow_mode
+    /// guarantees zero entry orders. Absent key = false.
+    #[serde(default)]
+    pub shadow_mode: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -492,6 +504,7 @@ impl EngineConfig {
                 setup_sustained_invalid_ticks: default_setup_sustained_invalid_ticks(),
                 min_notional_price_buffer_bps: default_min_notional_buffer_bps(),
                 momentum_entries_enabled: false,
+                shadow_mode: false,
             },
             exchange: ExchangeSection {
                 name: "binance_futures".into(),
@@ -599,6 +612,17 @@ mod tests {
     #[test] fn paper_on_prod_forbidden_live_testnet_allowed() { let mut c=ok_cfg(); c.exchange.testnet=false; assert!(c.validate().is_err()); let mut c=ok_cfg(); c.engine.mode=ExecutionMode::Live; assert!(c.validate().is_ok()); }
     #[test] fn tradfi_default_off() { assert!(!ok_cfg().exchange.allow_tradfi_perpetuals); }
     #[test] fn momentum_entries_default_off() { assert!(!ok_cfg().engine.momentum_entries_enabled); }
+    #[test] fn shadow_mode_default_off_and_absent_key_is_false() {
+        assert!(!ok_cfg().engine.shadow_mode);
+        // Absent key in TOML must parse as false (serde default).
+        let toml_src = include_str!("../../../config/default.toml");
+        let cfg: EngineConfig = toml::from_str(toml_src).unwrap();
+        assert!(!cfg.engine.shadow_mode);
+        let stripped = toml_src.replace("shadow_mode = false\n", "");
+        assert_ne!(stripped, toml_src);
+        let cfg2: EngineConfig = toml::from_str(&stripped).unwrap();
+        assert!(!cfg2.engine.shadow_mode);
+    }
     #[test] fn anchors_not_reset_by_balance_drop() {
         let now = Utc::now();
         let mut a = DrawdownAnchors::new(Decimal::new(1000,0), now);

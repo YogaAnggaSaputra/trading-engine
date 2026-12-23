@@ -7,6 +7,8 @@ mode = "paper" # Flip to "live" AND testnet=false together ONLY after Gate 1-5 v
 # Safety gate: momentum evaluated/logged as shadow only, no execution
 # (backtest Run3: no gross edge). Legacy entries unaffected.
 momentum_entries_enabled = false
+# TRUE shadow: block ALL entry execution (legacy+momentum), keep scanning/logging.
+shadow_mode = false
 initial_equity_usdt = "1000"
 scan_interval_ms = 10000
 position_guardian_interval_ms = 250

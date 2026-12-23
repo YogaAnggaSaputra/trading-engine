@@ -109,6 +109,11 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    if cfg.engine.shadow_mode {
+        tracing::warn!("==============================================================");
+        tracing::warn!("SHADOW MODE ACTIVE (engine.shadow_mode=true): ALL entry execution BLOCKED (legacy + pullback + momentum). Scanning/classification/ranking/sizing/logging continue; would-be entries persisted to decision_logs. Existing-position protection unaffected. NO entry orders will be sent.");
+        tracing::warn!("==============================================================");
+    }
     if cfg.risk.kill_switch_enabled {
         tracing::error!("kill_switch_enabled=true in config: RiskGateway starts in Emergency, NO new entries will be approved");
     }

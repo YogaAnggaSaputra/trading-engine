@@ -7573,3 +7573,50 @@ async fn regression_second_pass_tp1_orphan_future_candle_and_entry_bar_mfe() {
     let a6 = guard.record_abort(&fp, "STALE_SIGNAL_ABORT", "d", true, t0 + chrono::Duration::seconds(1110));
     assert_eq!(a6.cooldown_secs, 30);
 }
+
+
+/// TRUE shadow mode: with engine.shadow_mode=true (even in Live mode),
+/// a scan cycle must send zero entry orders and open zero positions,
+/// while decision logging continues and would-be entries persist as
+/// ShadowEnter/SHADOW_MODE_ENTRY_BLOCKED (deduped per window).
+#[tokio::test]
+async fn shadow_mode_blocks_legacy_entry_and_persists_decisions() {
+    let tmp = std::env::temp_dir().join(format!("qengine_shadow_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.mode = domain::ExecutionMode::Live;
+    cfg.exchange.testnet = true;
+    cfg.engine.shadow_mode = true;
+    cfg.engine.momentum_entries_enabled = false;
+    isolate_host_resources(&mut cfg);
+    cfg.validate().unwrap();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(10_000, 0),
+        &["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+    rt.run_entry_scan_cycle().await.unwrap();
+    assert_eq!(rt.portfolio.read().unwrap().open_positions.len(), 0,
+        "shadow_mode must open zero positions");
+    assert!(paper.fetch_open_orders(None).await.unwrap().is_empty(),
+        "shadow_mode must send zero orders");
+    assert!(paper.fetch_open_positions().await.unwrap().is_empty());
+
+    // Would-be LEGACY entry persists (this is the hole momentum gate left).
+    let sym = Symbol::new("BTCUSDT");
+    assert!(rt.persist_shadow_decision(&sym, Side::Long, "trend_continuation",
+        Decimal::new(100_000,0), Decimal::new(99_000,0), Decimal::new(102_000,0),
+        None, serde_json::json!({"shadow_mode": true, "family": "legacy"})));
+    // Dedup: same (symbol,side,strategy) inside window does not re-persist.
+    assert!(!rt.persist_shadow_decision(&sym, Side::Long, "trend_continuation",
+        Decimal::new(100_100,0), Decimal::new(99_100,0), Decimal::new(102_100,0),
+        None, serde_json::json!({"shadow_mode": true, "family": "legacy"})));
+    let rows = store.list_recent_decisions(Some("ShadowEnter"), 10).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].reason_code, "SHADOW_MODE_ENTRY_BLOCKED");
+    assert_eq!(rows[0].evidence_json["family"], "legacy");
+    let _ = std::fs::remove_dir_all(&tmp);
+}

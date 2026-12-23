@@ -212,6 +212,10 @@ pub struct EngineRuntime {
     momentum_dedup: RwLock<momentum::entry::SignalDedup>,
     /// Per-(symbol, side, setup) momentum cooldowns.
     momentum_cooldowns: RwLock<momentum::entry::Cooldowns>,
+    /// Last persisted shadow decision per (symbol|side|strategy) key,
+    /// epoch secs. Bounds decision_logs growth during shadow soak:
+    /// a repeated would-be entry persists at most once per window.
+    shadow_last_persisted: RwLock<HashMap<String, i64>>,
 }
 
 /// Cached momentum classification for one symbol (runtime wiring).
@@ -228,6 +232,21 @@ pub struct MomentumSnapshot {
 pub fn tradfi_scan_blocked(requires_tradfi_agreement: bool, allow_tradfi_perpetuals: bool) -> bool {
     requires_tradfi_agreement && !allow_tradfi_perpetuals
 }
+
+/// TRUE shadow gate: when `shadow_mode` is on, NO entry execution is
+/// allowed for any strategy family (legacy, pullback, momentum).
+/// Returns the block reason code, or None when execution may proceed.
+/// Applied at the single tournament execution choke point, before both
+/// the Shadow-virtual and live order paths. Protection of existing
+/// positions never passes through this gate.
+pub fn shadow_entry_block_reason(shadow_mode: bool) -> Option<&'static str> {
+    if shadow_mode { Some("SHADOW_MODE_ENTRY_BLOCKED") } else { None }
+}
+
+/// Minimum seconds between persisted shadow decisions for the same
+/// (symbol, side, strategy): one analyzable record per signal
+/// half-life window instead of one per 5s scan cycle.
+pub const SHADOW_PERSIST_WINDOW_SECS: i64 = 900;
 
 /// Finalize/cancel-all is allowed only when the fill covers the remaining
 /// quantity (within one lot) or a flat re-query proves the exchange
@@ -558,6 +577,7 @@ impl EngineRuntime {
             momentum_cooldowns: RwLock::new(momentum::entry::Cooldowns::new(
                 momentum::entry::CooldownConfig::default(),
             )),
+            shadow_last_persisted: RwLock::new(HashMap::new()),
         }))
     }
 
@@ -3961,6 +3981,71 @@ impl EngineRuntime {
         Ok(())
     }
 
+    /// Persist a would-be entry blocked by true shadow mode into the
+    /// existing decision_logs table (no migration needed), at most once
+    /// per SHADOW_PERSIST_WINDOW_SECS per (symbol, side, strategy) so a
+    /// 24h soak yields analyzable records without flooding the DB.
+    /// Returns true when a record was written.
+    pub fn persist_shadow_decision(
+        &self,
+        sym: &Symbol,
+        side: domain::Side,
+        strategy_id: &str,
+        entry_price: Decimal,
+        hard_sl: Decimal,
+        tp1_price: Decimal,
+        sizing: Option<&capital_management::SizingPlan>,
+        mut evidence: serde_json::Value,
+    ) -> bool {
+        let now = Utc::now();
+        let key = format!("{}|{:?}|{}", sym.as_str(), side, strategy_id);
+        {
+            let mut seen = self.shadow_last_persisted.write().unwrap();
+            if let Some(&last) = seen.get(&key) {
+                if now.timestamp() - last < SHADOW_PERSIST_WINDOW_SECS {
+                    return false;
+                }
+            }
+            seen.insert(key, now.timestamp());
+            // Bound memory: drop stale keys opportunistically.
+            if seen.len() > 4096 {
+                let cutoff = now.timestamp() - SHADOW_PERSIST_WINDOW_SECS;
+                seen.retain(|_, &mut t| t >= cutoff);
+            }
+        }
+        if let Some(obj) = evidence.as_object_mut() {
+            obj.insert("side".into(), serde_json::json!(format!("{side:?}")));
+            obj.insert("strategy_id".into(), serde_json::json!(strategy_id));
+            obj.insert("entry".into(), serde_json::json!(entry_price.to_string()));
+            obj.insert("sl".into(), serde_json::json!(hard_sl.to_string()));
+            obj.insert("tp1".into(), serde_json::json!(tp1_price.to_string()));
+            if let Some(sz) = sizing {
+                obj.insert("qty".into(), serde_json::json!(sz.quantity.to_string()));
+                obj.insert("notional".into(), serde_json::json!(sz.notional_usdt.to_string()));
+                obj.insert("leverage".into(), serde_json::json!(sz.leverage.to_string()));
+                obj.insert("risk_pct".into(), serde_json::json!(sz.risk_pct_of_equity.to_string()));
+            }
+        }
+        let rec = DecisionLogRecord {
+            decision_id: Uuid::new_v4(),
+            symbol: sym.clone(),
+            action: "ShadowEnter".into(),
+            reason_code: "SHADOW_MODE_ENTRY_BLOCKED".into(),
+            explanation: format!(
+                "shadow_mode=true: would-be {side:?} entry via {strategy_id} at {entry_price} blocked, no order sent"
+            ),
+            evidence_json: evidence,
+            created_at: now,
+        };
+        match self.store.insert_decision_log(&rec) {
+            Ok(()) => true,
+            Err(e) => {
+                error!(symbol = %sym, error = %e, "Failed persisting shadow decision");
+                false
+            }
+        }
+    }
+
     /// Evaluates top ranked opportunities for new autonomous entry (P3 priority).
     pub async fn run_entry_scan_cycle(&self) -> Result<(), DomainError> {
         let cycle_started = Utc::now();
@@ -4379,6 +4464,23 @@ impl EngineRuntime {
                                     signal_id = %entry.signal_id,
                                     "Momentum signal shadow-logged (momentum_entries_enabled=false, no execution)"
                                 );
+                                if self.config.engine.shadow_mode {
+                                    self.persist_shadow_decision(
+                                        &sym,
+                                        entry.side,
+                                        &format!("momentum_{}", entry.setup.as_str()),
+                                        Decimal::try_from(entry.entry_price).unwrap_or(Decimal::ZERO),
+                                        Decimal::try_from(entry.sl_reference).unwrap_or(Decimal::ZERO),
+                                        Decimal::ZERO,
+                                        None,
+                                        serde_json::json!({
+                                            "shadow_mode": true,
+                                            "family": "momentum",
+                                            "setup": entry.setup.as_str(),
+                                            "signal_id": entry.signal_id,
+                                        }),
+                                    );
+                                }
                                 return None;
                             }
                             let cooldown_ok = self.momentum_cooldowns.read().unwrap().check(
@@ -4993,6 +5095,9 @@ impl EngineRuntime {
                 spec,
                 mut sizing,
                 kelly_ctx,
+                fused_score,
+                net_ev_r,
+                tournament_score,
                 ..
             } = contender;
 
@@ -5026,6 +5131,50 @@ impl EngineRuntime {
                 if let Some(new_sz) = recheck.sizing {
                     sizing = new_sz;
                 }
+            }
+
+            // TRUE SHADOW MODE (config [engine] shadow_mode): block ALL
+            // entry execution — legacy, pullback, momentum — at this
+            // single choke point, before both virtual and live paths.
+            // Scanning/classification/ranking/sizing already ran; the
+            // would-be entry is persisted for soak analysis. Existing
+            // positions and their protection are untouched.
+            if let Some(reason) =
+                shadow_entry_block_reason(self.config.engine.shadow_mode)
+            {
+                let note = format!(
+                    "SHADOW MODE entry blocked [Rank #{}]: {} {} {} entry={} sl={} tp1={} qty={} notional={} lev={}x (no order sent)",
+                    rank_idx + 1, sym, sig.side, sig.strategy_id,
+                    sig.entry_price, sig.suggested_hard_sl, plan.tp1_price,
+                    sizing.quantity, sizing.notional_usdt, sizing.leverage
+                );
+                info!(symbol = %sym, side = %sig.side, shadow_mode = true, "{note}");
+                self.persist_shadow_decision(
+                    &sym,
+                    sig.side,
+                    &sig.strategy_id,
+                    sig.entry_price,
+                    sig.suggested_hard_sl,
+                    plan.tp1_price,
+                    Some(&sizing),
+                    serde_json::json!({
+                        "shadow_mode": true,
+                        "family": if sig.strategy_id.starts_with("momentum_") { "momentum" } else { "legacy" },
+                        "tournament_rank": rank_idx + 1,
+                        "fused_score": fused_score,
+                        "net_ev_r": net_ev_r,
+                        "tournament_score": tournament_score,
+                        "expected_rr": plan.expected_rr.to_string(),
+                        "regime": format!("{:?}", analysis.regime.regime),
+                    }),
+                );
+                shadow_signals += 1;
+                evaluations[eval_idx].terminal_stage = "shadow".into();
+                evaluations[eval_idx].execution_outcome =
+                    Some(format!("shadow_mode_blocked: {reason}"));
+                tournament_rows[rank_idx].selected = true;
+                tournament_rows[rank_idx].outcome = "shadow_blocked".into();
+                continue;
             }
 
             // Shadow Virtual Portfolio: simulate realistic live-data entry & open a virtual Position
@@ -6781,6 +6930,14 @@ mod runtime_wiring_tests {
 
     fn dec(v: i64) -> Decimal {
         Decimal::new(v, 0)
+    }
+
+    #[test]
+    fn shadow_gate_blocks_all_entry_families() {
+        // Gate is strategy-agnostic: it sits before both virtual and
+        // live execution, so legacy/pullback/momentum all block.
+        assert_eq!(shadow_entry_block_reason(true), Some("SHADOW_MODE_ENTRY_BLOCKED"));
+        assert_eq!(shadow_entry_block_reason(false), None);
     }
 
     #[test]
