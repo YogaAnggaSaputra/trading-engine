@@ -1,0 +1,11 @@
+[package]
+name = "momentum"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain.workspace = true
+rust_decimal.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

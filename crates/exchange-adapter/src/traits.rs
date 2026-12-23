@@ -50,6 +50,18 @@ pub trait ExchangeAdapter: Send + Sync {
     /// Fetches open order IDs on the exchange.
     async fn fetch_open_orders(&self, symbol: Option<&Symbol>) -> Result<Vec<OrderFill>, DomainError>;
 
+    /// Query one order by client id from merged ordinary+algo open orders.
+    /// Ok(None) = proven absent from resting orders; Err = unknown state
+    /// (caller must NOT retry-submit blindly after a timeout).
+    async fn fetch_order_by_client_id(
+        &self,
+        symbol: &Symbol,
+        client_order_id: &str,
+    ) -> Result<Option<OrderFill>, DomainError> {
+        let orders = self.fetch_open_orders(Some(symbol)).await?;
+        Ok(orders.into_iter().find(|o| &o.client_order_id == client_order_id))
+    }
+
     /// Sets margin type (`ISOLATED` or `CROSSED`) on futures contract before entry.
     async fn set_margin_type(&self, symbol: &Symbol, margin_type: &str) -> Result<(), DomainError>;
 

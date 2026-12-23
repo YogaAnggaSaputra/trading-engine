@@ -141,6 +141,28 @@ pub struct AdaptiveLearningEngine {
     self_tuning: SelfTuningState,
     missed_opportunities: Vec<MissedOpportunityRecord>,
     suspended: HashMap<String, String>,
+    /// Post-suspension shadow outcomes (net R) per strategy, bounded.
+    shadow_by_strategy: HashMap<String, VecDeque<f64>>,
+    /// Remaining probation trades after rehabilitation (weight-capped).
+    probation_trades: HashMap<String, u32>,
+}
+
+/// Minimum shadow trades before a suspended strategy can rehabilitate.
+pub const REHAB_MIN_SHADOW_TRADES: usize = 20;
+/// Shadow window evaluated for rehabilitation expectancy.
+pub const REHAB_SHADOW_WINDOW: usize = 20;
+pub const REHAB_PROBATION_TRADES: u32 = 10;
+pub const REHAB_PROBATION_WEIGHT_CAP: f64 = 0.75;
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct RehabStatus {
+    pub strategy_id: String,
+    pub suspended: bool,
+    pub shadow_trades: usize,
+    pub shadow_expectancy_r: f64,
+    pub probation_trades_remaining: u32,
+    /// True when this recording just unsuspended the strategy.
+    pub unsuspended_now: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -199,12 +221,15 @@ impl AdaptiveLearningEngine {
         }
 
         // Anti-Strategy Decay detection: if last 10 trades have negative expectancy < -0.25R
-        if entry.len() >= 10 {
+        let decay_exp = if entry.len() >= 10 {
             let recent = &entry[entry.len() - 10..];
-            let recent_exp =
-                recent.iter().map(|s| s.r_multiple).sum::<f64>() / (recent.len() as f64);
-            if recent_exp < -0.25 {
-                self.suspended.insert(
+            Some(recent.iter().map(|s| s.r_multiple).sum::<f64>() / (recent.len() as f64))
+        } else {
+            None
+        };
+        if let Some(recent_exp) = decay_exp {
+            if recent_exp < -0.25 && !self.suspended.contains_key(&trade.strategy_id) {
+                self.suspend_strategy(
                     trade.strategy_id.clone(),
                     format!(
                         "Strategy decay detected in {:?}: rolling 10-trade expectancy {:+.2}R",
@@ -212,6 +237,10 @@ impl AdaptiveLearningEngine {
                     ),
                 );
             }
+        }
+        // Probation countdown after rehabilitation.
+        if let Some(remaining) = self.probation_trades.get_mut(&trade.strategy_id) {
+            *remaining = remaining.saturating_sub(1);
         }
     }
 
@@ -317,7 +346,8 @@ impl AdaptiveLearningEngine {
         self.self_tuning.clone()
     }
 
-    /// Empirical Bayes session multiplier in `[0.82, 1.18]` (prior pseudo-count n0=6 -> neutral 1.0).
+    /// Empirical Bayes session multiplier in `[0.90, 1.10]` (Phase 5 tighter
+    /// bound; prior pseudo-count n0=6 -> neutral 1.0).
     /// NEVER blocks entries outside named kill zones (`kill-zones` skill compliance).
     pub fn session_weight(&self, session: TradingSession) -> f64 {
         let Some(samples) = self.history_by_session.get(&session) else {
@@ -330,10 +360,10 @@ impl AdaptiveLearningEngine {
         let n = recent.len() as f64;
         let sum_r: f64 = recent.iter().sum();
         let shrunk_exp = sum_r / (n + 6.0);
-        (1.0 + shrunk_exp * 0.25).clamp(0.82, 1.18)
+        (1.0 + shrunk_exp * 0.25).clamp(0.90, 1.10)
     }
 
-    /// Empirical Bayes per-symbol multiplier in `[0.78, 1.16]` (prior pseudo-count n0=6).
+    /// Empirical Bayes per-symbol multiplier in `[0.88, 1.10]` (Phase 5 tighter bound).
     pub fn symbol_weight(&self, symbol: &Symbol) -> f64 {
         let Some(samples) = self.history_by_symbol.get(symbol) else {
             return 1.0;
@@ -345,7 +375,7 @@ impl AdaptiveLearningEngine {
         let n = recent.len() as f64;
         let sum_r: f64 = recent.iter().sum();
         let shrunk_exp = sum_r / (n + 6.0);
-        (1.0 + shrunk_exp * 0.28).clamp(0.78, 1.16)
+        (1.0 + shrunk_exp * 0.28).clamp(0.88, 1.10)
     }
 
     pub fn record_missed_opportunity(
@@ -370,7 +400,58 @@ impl AdaptiveLearningEngine {
     }
 
     pub fn suspend_strategy(&mut self, strategy_id: impl Into<String>, reason: impl Into<String>) {
-        self.suspended.insert(strategy_id.into(), reason.into());
+        let strategy_id = strategy_id.into();
+        // Rehabilitation evidence counts only post-suspension shadow trades.
+        self.shadow_by_strategy.remove(&strategy_id);
+        self.probation_trades.remove(&strategy_id);
+        self.suspended.insert(strategy_id, reason.into());
+    }
+
+    /// Record a shadow (non-executed) outcome for a strategy. A suspended
+    /// strategy rehabilitates when its most recent >=20 shadow trades have
+    /// positive net expectancy; it then returns on probation (weight
+    /// capped) rather than at full weight. Bounded: shadow history is
+    /// capped and probation always expires by trade count.
+    pub fn record_shadow_trade(&mut self, strategy_id: &str, net_r: f64) -> RehabStatus {
+        if net_r.is_finite() {
+            let hist = self.shadow_by_strategy.entry(strategy_id.to_string()).or_default();
+            hist.push_back(net_r);
+            while hist.len() > 100 {
+                hist.pop_front();
+            }
+        }
+        let mut unsuspended_now = false;
+        if self.is_strategy_suspended(strategy_id) {
+            let status = self.rehab_status(strategy_id);
+            if status.shadow_trades >= REHAB_MIN_SHADOW_TRADES && status.shadow_expectancy_r > 0.0 {
+                self.suspended.remove(strategy_id);
+                self.shadow_by_strategy.remove(strategy_id);
+                self.probation_trades.insert(strategy_id.to_string(), REHAB_PROBATION_TRADES);
+                unsuspended_now = true;
+            }
+        }
+        let mut status = self.rehab_status(strategy_id);
+        status.unsuspended_now = unsuspended_now;
+        status
+    }
+
+    pub fn rehab_status(&self, strategy_id: &str) -> RehabStatus {
+        let hist = self.shadow_by_strategy.get(strategy_id);
+        let (n, exp) = match hist {
+            Some(h) if !h.is_empty() => {
+                let window: Vec<f64> = h.iter().rev().take(REHAB_SHADOW_WINDOW).copied().collect();
+                (h.len(), window.iter().sum::<f64>() / window.len() as f64)
+            }
+            _ => (0, 0.0),
+        };
+        RehabStatus {
+            strategy_id: strategy_id.to_string(),
+            suspended: self.is_strategy_suspended(strategy_id),
+            shadow_trades: n,
+            shadow_expectancy_r: exp,
+            probation_trades_remaining: self.probation_trades.get(strategy_id).copied().unwrap_or(0),
+            unsuspended_now: false,
+        }
     }
 
     pub fn performance_weight(&self, strategy_id: &str, regime: MarketRegime) -> f64 {
@@ -386,7 +467,12 @@ impl AdaptiveLearningEngine {
         let recent = &samples[samples.len().saturating_sub(25)..];
         let exp_r = recent.iter().map(|s| s.r_multiple).sum::<f64>() / (recent.len() as f64);
         // Bounded adaptive multiplier in [0.40, 1.35] so no strategy ever explodes leverage/weight
-        (1.0 + exp_r * 0.35).clamp(0.40, 1.35)
+        let weight = (1.0 + exp_r * 0.35).clamp(0.40, 1.35);
+        if self.probation_trades.get(strategy_id).copied().unwrap_or(0) > 0 {
+            weight.min(REHAB_PROBATION_WEIGHT_CAP)
+        } else {
+            weight
+        }
     }
 
     pub fn summary(&self) -> AdaptiveLearningSummary {
@@ -536,5 +622,63 @@ impl AdaptiveLearningEngine {
             symbol_stats,
             self_tuning: self.self_tuning.clone(),
         }
+    }
+}
+
+#[cfg(test)]
+mod rehab_tests {
+    use super::*;
+
+    #[test]
+    fn suspended_strategy_rehabilitates_after_20_positive_shadow_trades() {
+        let mut e = AdaptiveLearningEngine::new();
+        e.suspend_strategy("breakout", "decay");
+        for i in 0..19 {
+            let s = e.record_shadow_trade("breakout", 0.5);
+            assert!(s.suspended && !s.unsuspended_now, "trade {i}");
+        }
+        let s = e.record_shadow_trade("breakout", 0.5);
+        assert!(s.unsuspended_now);
+        assert!(!e.is_strategy_suspended("breakout"));
+        assert_eq!(s.probation_trades_remaining, REHAB_PROBATION_TRADES);
+    }
+
+    #[test]
+    fn negative_shadow_expectancy_keeps_suspension() {
+        let mut e = AdaptiveLearningEngine::new();
+        e.suspend_strategy("breakout", "decay");
+        for _ in 0..30 {
+            e.record_shadow_trade("breakout", -0.2);
+        }
+        assert!(e.is_strategy_suspended("breakout"));
+        // Recovery in the most recent window rehabilitates.
+        let mut unsuspended = false;
+        for _ in 0..20 {
+            unsuspended |= e.record_shadow_trade("breakout", 0.4).unsuspended_now;
+        }
+        assert!(unsuspended);
+        assert!(!e.is_strategy_suspended("breakout"));
+    }
+
+    #[test]
+    fn shadow_before_suspension_does_not_count() {
+        let mut e = AdaptiveLearningEngine::new();
+        for _ in 0..25 {
+            e.record_shadow_trade("breakout", 1.0);
+        }
+        e.suspend_strategy("breakout", "decay");
+        assert_eq!(e.rehab_status("breakout").shadow_trades, 0);
+        assert!(e.is_strategy_suspended("breakout"));
+    }
+
+    #[test]
+    fn session_and_symbol_weights_are_tightly_bounded() {
+        let mut e = AdaptiveLearningEngine::new();
+        e.history_by_session.insert(TradingSession::NewYork, vec![5.0; 40]);
+        assert!(e.session_weight(TradingSession::NewYork) <= 1.10);
+        e.history_by_session.insert(TradingSession::Asia, vec![-5.0; 40]);
+        assert!(e.session_weight(TradingSession::Asia) >= 0.90);
+        e.history_by_symbol.insert(Symbol::new("SOLUSDT"), vec![-5.0; 25]);
+        assert!(e.symbol_weight(&Symbol::new("SOLUSDT")) >= 0.88);
     }
 }

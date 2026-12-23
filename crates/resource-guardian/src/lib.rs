@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use domain::{PriorityLevel, ResourceBudgetSection, StorageSection};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use sysinfo::{Disks, System};
 use utoipa::ToSchema;
 
@@ -84,10 +85,26 @@ impl ResourceGuardian {
             })
             .unwrap_or(64);
 
-        let (disk_free_gb, disk_used_gb) = self
+        // Measure the filesystem that actually holds engine storage.
+        // Picking the first enumerated disk (or a small root overlay /
+        // tmpfs) reports storage_critical on hosts where the data disk
+        // has ample space, pausing P3 scans forever.
+        let storage_path = PathBuf::from(&self.storage.sqlite_path);
+        let storage_target = if storage_path.is_absolute() {
+            storage_path
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("/"))
+                .join(storage_path)
+        };
+        let candidates: Vec<(PathBuf, u64)> = self
             .disks
             .list()
-            .first()
+            .iter()
+            .map(|d| (d.mount_point().to_path_buf(), d.total_space()))
+            .collect();
+        let (disk_free_gb, disk_used_gb) = pick_disk_idx(&candidates, &storage_target)
+            .and_then(|i| self.disks.list().get(i))
             .map(|d| {
                 let total = d.total_space() as f64 / 1e9;
                 let avail = d.available_space() as f64 / 1e9;
@@ -162,5 +179,55 @@ impl ResourceGuardian {
                 ResourcePressure::Elevated | ResourcePressure::Critical => ThrottleDecision::Pause,
             },
         }
+    }
+}
+
+/// Index of the disk whose mount point is the longest prefix of
+/// `target` (the filesystem actually holding `target`); ties and the
+/// no-prefix case fall back to the largest disk. Never blindly the
+/// first enumerated disk, which may be a tiny tmpfs/root overlay.
+fn pick_disk_idx(candidates: &[(PathBuf, u64)], target: &Path) -> Option<usize> {
+    let mut best: Option<(usize, usize, u64)> = None; // (idx, mount_len, total)
+    for (i, (mount, total)) in candidates.iter().enumerate() {
+        if target.starts_with(mount) {
+            let len = mount.as_os_str().len();
+            let better = match best {
+                None => true,
+                Some((_, bl, bt)) => len > bl || (len == bl && *total > bt),
+            };
+            if better {
+                best = Some((i, len, *total));
+            }
+        }
+    }
+    if let Some((i, _, _)) = best {
+        return Some(i);
+    }
+    candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, (_, total))| *total)
+        .map(|(i, _)| i)
+}
+
+#[cfg(test)]
+mod disk_pick_tests {
+    use super::*;
+
+    #[test]
+    fn picks_disk_holding_storage_not_first_or_root_overlay() {
+        // Tiny root overlay + tmpfs enumerated before the data disk.
+        let cands = vec![
+            (PathBuf::from("/"), 7_500_000_000),
+            (PathBuf::from("/tmp"), 512_000_000),
+            (PathBuf::from("/home/hatch"), 150_000_000_000),
+        ];
+        let target = Path::new("/home/hatch/workspace/engine/data/engine.db");
+        assert_eq!(pick_disk_idx(&cands, target), Some(2));
+        // Storage genuinely on the root disk still measures root.
+        assert_eq!(pick_disk_idx(&cands, Path::new("/data/engine.db")), Some(0));
+        // No prefix match (relative target): largest disk, not first.
+        assert_eq!(pick_disk_idx(&cands, Path::new("data/engine.db")), Some(2));
+        assert_eq!(pick_disk_idx(&[], target), None);
     }
 }

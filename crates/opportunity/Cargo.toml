@@ -4,8 +4,10 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+chrono.workspace = true
 domain.workspace = true
 liquidity.workspace = true
+momentum.workspace = true
 prediction.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

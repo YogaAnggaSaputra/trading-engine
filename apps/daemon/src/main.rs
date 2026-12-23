@@ -31,11 +31,16 @@ struct Args {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
-    let cfg = if args.config.exists() {
-        EngineConfig::from_file(&args.config).context("loading EngineConfig")?
-    } else {
-        EngineConfig::default_paper()
-    };
+    // Missing config is a HARD ERROR: silently falling back to paper
+    // defaults on an operator typo is config dishonesty (Phase 0).
+    if !args.config.exists() {
+        anyhow::bail!(
+            "config file not found: {} (pass --config <path>; no silent paper fallback)",
+            args.config.display()
+        );
+    }
+    let cfg = EngineConfig::from_file(&args.config).context("loading EngineConfig")?;
+    cfg.validate().context("validating EngineConfig")?;
 
     let _log_guard = init_logging(&cfg.storage.logs_dir, args.json_logs);
 
@@ -104,9 +109,25 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    if cfg.risk.kill_switch_enabled {
+        tracing::error!("kill_switch_enabled=true in config: RiskGateway starts in Emergency, NO new entries will be approved");
+    }
+    if !cfg.api.enable_openapi {
+        warn!("api.enable_openapi=false is NOT yet wired in crates/api: /openapi.json will still be served");
+    }
+    if !cfg.notification.store_in_db {
+        warn!("notification.store_in_db=false is NOT yet wired in crates/notification: notifications may still be stored");
+    }
+    if cfg.exchange.allow_tradfi_perpetuals {
+        warn!("allow_tradfi_perpetuals=true: TradFi perps included in specs; requires signed Binance TradFi agreement");
+    }
     let rt = EngineRuntime::new(cfg.clone(), exchange, store, parquet)?;
     if let Err(e) = rt.bootstrap().await {
-        warn!(error = %e, "Startup bootstrap finished with warnings; continuing in self-healing mode");
+        // Live: never enter trading loops against unknown exchange state.
+        if cfg.engine.mode == ExecutionMode::Live {
+            anyhow::bail!("startup bootstrap/reconciliation failed in LIVE mode, refusing to trade: {e}");
+        }
+        warn!(error = %e, "Startup bootstrap finished with warnings; continuing in self-healing mode (paper/shadow only)");
     }
 
     // Configure least-privilege Muse OpenAPI token from environment.

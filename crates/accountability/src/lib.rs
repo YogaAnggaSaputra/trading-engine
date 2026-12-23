@@ -270,6 +270,22 @@ impl PredictionAccountabilityEngine {
         self.calibration_multiplier()
     }
 
+    /// Record a resolved prediction labelled by realized net R (after
+    /// costs), not by any favourable tick: a trade that moved the right
+    /// way but lost money net of fees/slippage/funding is a miss
+    /// (AUDIT Phase 6 feedback label).
+    pub fn record_resolved_net_r(
+        &mut self,
+        regime: MarketRegime,
+        side: Side,
+        predicted_prob: f64,
+        net_r: f64,
+    ) {
+        if net_r.is_finite() {
+            self.record_resolved_with_context(regime, side, predicted_prob, net_r > 0.0);
+        }
+    }
+
     pub fn report(&self) -> AccountabilityReport {
         let resolved_n = self.resolved.len();
         let hits = self.resolved.iter().filter(|(_, y)| *y).count();
@@ -311,5 +327,22 @@ impl PredictionAccountabilityEngine {
             calibration_bins: bins,
             context_calibrations,
         }
+    }
+}
+
+#[cfg(test)]
+mod net_r_label_tests {
+    use super::*;
+
+    #[test]
+    fn favourable_but_net_negative_is_a_miss() {
+        let mut e = PredictionAccountabilityEngine::new();
+        // Predicted long with high confidence; price ticked up but net R
+        // after costs is negative => miss, calibration must see it.
+        e.record_resolved_net_r(MarketRegime::Trending, Side::Long, 0.9, -0.15);
+        e.record_resolved_net_r(MarketRegime::Trending, Side::Long, 0.9, 1.2);
+        let report = e.report();
+        assert_eq!(report.total_resolved, 2);
+        assert!((report.directional_accuracy - 0.5).abs() < 1e-9);
     }
 }

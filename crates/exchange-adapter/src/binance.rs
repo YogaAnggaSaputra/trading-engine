@@ -301,9 +301,9 @@ impl BinanceFuturesAdapter {
             .await
             .map_err(|e| DomainError::Exchange(format!("read body: {e}")))?;
         if status.as_u16() == 429 || status.as_u16() == 418 {
-            let fallback_secs = if status.as_u16() == 418 { 60 } else { 15 };
-            let retry_secs = retry_after_hdr.unwrap_or(fallback_secs).clamp(5, 120);
-            self.rate_limiter.record_rate_limit_backoff(retry_secs);
+            let fallback_secs = if status.as_u16() == 418 { 3600 } else { 15 };
+            let retry_secs = retry_after_hdr.unwrap_or(fallback_secs).clamp(5, 86_400);
+            self.rate_limiter.record_rate_limit_backoff_kind(retry_secs, status.as_u16() == 418);
             warn!(
                 status = status.as_u16(),
                 path,
@@ -411,9 +411,9 @@ impl BinanceFuturesAdapter {
             .await
             .map_err(|e| DomainError::Exchange(format!("read signed body: {e}")))?;
         if status.as_u16() == 429 || status.as_u16() == 418 {
-            let fallback_secs = if status.as_u16() == 418 { 60 } else { 15 };
-            let retry_secs = retry_after_hdr.unwrap_or(fallback_secs).clamp(5, 120);
-            self.rate_limiter.record_rate_limit_backoff(retry_secs);
+            let fallback_secs = if status.as_u16() == 418 { 3600 } else { 15 };
+            let retry_secs = retry_after_hdr.unwrap_or(fallback_secs).clamp(5, 86_400);
+            self.rate_limiter.record_rate_limit_backoff_kind(retry_secs, status.as_u16() == 418);
             warn!(
                 status = status.as_u16(),
                 path,
@@ -1248,38 +1248,41 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
             params.push(("symbol".into(), s.as_str().to_string()));
         }
         let v = self
-            .signed_request(
-                reqwest::Method::GET,
-                "/fapi/v1/openOrders",
-                params,
-                5,
-                PriorityLevel::P1,
-            )
+            .signed_request(reqwest::Method::GET, "/fapi/v1/openOrders", params, 5, PriorityLevel::P1)
             .await?;
-        let arr = v.as_array().cloned().unwrap_or_default();
-        let mut orders: Vec<OrderFill> = arr.iter().map(parse_order_fill).collect();
-        // Conditional SL/TP live on the Algo Order API and do not appear in
-        // /fapi/v1/openOrders; merge them so reconciliation can see the
-        // resting Hard SL instead of re-placing it every cycle.
+        let arr = v.as_array().ok_or_else(|| DomainError::Exchange("openOrders: expected array".into()))?;
+        let mut orders: Vec<OrderFill> = arr.iter().map(parse_order_fill).collect::<Result<_, _>>()?;
+        // Conditional SL/TP live on Algo API. Algo-fetch failure PROPAGATES:
+        // swallowing it made reconciliation place duplicate protection.
         let mut algo_params = vec![];
         if let Some(s) = symbol {
             algo_params.push(("symbol".into(), s.as_str().to_string()));
         }
-        if let Ok(av) = self
-            .signed_request(
-                reqwest::Method::GET,
-                "/fapi/v1/openAlgoOrders",
-                algo_params,
-                5,
-                PriorityLevel::P1,
-            )
+        let av = self
+            .signed_request(reqwest::Method::GET, "/fapi/v1/openAlgoOrders", algo_params, 5, PriorityLevel::P1)
             .await
-        {
-            if let Some(aarr) = av.as_array() {
-                orders.extend(aarr.iter().map(parse_order_fill));
-            }
-        }
+            .map_err(|e| DomainError::Exchange(format!("openAlgoOrders fetch failed (protection state unknown): {e}")))?;
+        let aarr = av.as_array().ok_or_else(|| DomainError::Exchange("openAlgoOrders: expected array".into()))?;
+        orders.extend(aarr.iter().map(parse_order_fill).collect::<Result<Vec<_>, _>>()?);
         Ok(orders)
+    }
+
+    async fn fetch_order_by_client_id(&self, symbol: &Symbol, client_order_id: &str) -> Result<Option<OrderFill>, DomainError> {
+        // Resting (ordinary+algo) first; error = unknown, propagate.
+        let orders = self.fetch_open_orders(Some(symbol)).await?;
+        if let Some(found) = orders.into_iter().find(|o| o.client_order_id == client_order_id) {
+            return Ok(Some(found));
+        }
+        // Not resting: check ordinary terminal state. -2013 = proven absent.
+        match self.signed_request(
+            reqwest::Method::GET, "/fapi/v1/order",
+            vec![("symbol".into(), symbol.as_str().to_string()),
+                 ("origClientOrderId".into(), client_order_id.to_string())],
+            1, PriorityLevel::P1).await {
+            Ok(q) => Ok(Some(parse_order_fill(&q)?)),
+            Err(e) if e.to_string().contains("-2013") => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     async fn set_margin_type(&self, symbol: &Symbol, margin_type: &str) -> Result<(), DomainError> {
@@ -1429,17 +1432,11 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         let v = self
             .signed_request(reqwest::Method::POST, endpoint, params, 1, priority)
             .await?;
-        let mut fill = parse_order_fill(&v);
-        // Backfill compact Algo Order API responses (which may omit symbol/origQty/clientOrderId)
-        if fill.client_order_id.is_empty() {
-            fill.client_order_id = req.client_order_id.clone();
-        }
-        if fill.symbol.as_str().is_empty() {
-            fill.symbol = req.symbol.clone();
-        }
-        if fill.requested_qty <= Decimal::ZERO {
-            fill.requested_qty = req.quantity;
-        }
+        // Strict parse, NO backfill from the request: cid/symbol/qty
+        // "confirmation" must come from the exchange, not ourselves.
+        // Compact algo responses are proven via fetch_open_orders
+        // verify_resting with the exact requested client id.
+        let mut fill = parse_order_fill(&v)?;
         // Market RESULT responses can carry avgPrice=0 and cumQuote=0.
         // Re-read the order so entry price is never recorded as zero
         // (a zero entry price collapses portfolio equity math and trips
@@ -1458,9 +1455,10 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                 )
                 .await
             {
-                let qfill = parse_order_fill(&q);
-                if qfill.avg_price > Decimal::ZERO {
-                    fill.avg_price = qfill.avg_price;
+                if let Ok(qfill) = parse_order_fill(&q) {
+                    if qfill.avg_price > Decimal::ZERO {
+                        fill.avg_price = qfill.avg_price;
+                    }
                 }
             }
         }
@@ -1539,7 +1537,7 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                 error = %bulk_err,
                 "Bulk algoOpenOrders cancel declined; falling back to individual openAlgoOrders cleanup"
             );
-            if let Ok(av) = self
+            let av = self
                 .signed_request(
                     reqwest::Method::GET,
                     "/fapi/v1/openAlgoOrders",
@@ -1548,6 +1546,7 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                     priority,
                 )
                 .await
+                .map_err(|e| DomainError::Exchange(format!("cancel_all: openAlgoOrders fetch failed: {e}")))?;
             {
                 if let Some(aarr) = av.as_array() {
                     for item in aarr {
@@ -1562,15 +1561,15 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                         } else {
                             continue;
                         }
-                        let _ = self
-                            .signed_request(
+                        self.signed_request(
                                 reqwest::Method::DELETE,
                                 "/fapi/v1/algoOrder",
                                 cancel_params,
                                 1,
                                 priority,
                             )
-                            .await;
+                            .await
+                            .map_err(|e| DomainError::Exchange(format!("cancel_all: algo cancel failed: {e}")))?;
                     }
                 }
             }
@@ -1614,10 +1613,10 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         let arr = v.as_array().cloned().unwrap_or_default();
         let mut out = Vec::with_capacity(arr.len());
         for item in &arr {
-            let side = if item["side"].as_str() == Some("SELL") {
-                OrderSide::Sell
-            } else {
-                OrderSide::Buy
+            let side = match item["side"].as_str() {
+                Some("SELL") => OrderSide::Sell,
+                Some("BUY") => OrderSide::Buy,
+                _ => continue, // malformed fill: never guess side
             };
             let qty = parse_dec_val(&item["qty"]);
             let px = parse_dec_val(&item["price"]);
@@ -1637,6 +1636,10 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
                     .timestamp_millis_opt(ts_ms)
                     .single()
                     .unwrap_or_else(Utc::now),
+                order_type: None,
+                reduce_only: None,
+                trigger_price: None,
+                exchange_algo_id: None,
             });
         }
         Ok(out)
@@ -1858,32 +1861,50 @@ fn parse_dec_val(v: &Value) -> Decimal {
     }
 }
 
-fn parse_order_fill(v: &Value) -> OrderFill {
-    let status = match v["status"]
-        .as_str()
-        .or_else(|| v["algoStatus"].as_str())
-        .unwrap_or("NEW")
-    {
-        "FILLED" | "FINISHED" => OrderStatus::Filled,
-        "PARTIALLY_FILLED" => OrderStatus::PartiallyFilled,
-        "CANCELED" => OrderStatus::Canceled,
-        "REJECTED" => OrderStatus::Rejected,
-        "EXPIRED" => OrderStatus::Expired,
-        _ => OrderStatus::New,
+/// Strict order parser. Missing/invalid side is an ERROR (never default
+/// Buy); missing/unrecognised status is Unknown (never default New).
+/// Order type / reduceOnly / trigger / algo id are carried through so
+/// resting verification can check them; unreported = None = mismatch.
+fn parse_order_fill(v: &Value) -> Result<OrderFill, DomainError> {
+    let side = match v["side"].as_str() {
+        Some("BUY") => OrderSide::Buy,
+        Some("SELL") => OrderSide::Sell,
+        other => return Err(DomainError::Exchange(format!("order payload missing/invalid side: {other:?}"))),
     };
-    let side = if v["side"].as_str() == Some("SELL") {
-        OrderSide::Sell
-    } else {
-        OrderSide::Buy
+    let status = match v["status"].as_str().or_else(|| v["algoStatus"].as_str()) {
+        Some("NEW") => OrderStatus::New,
+        Some("FILLED") | Some("FINISHED") => OrderStatus::Filled,
+        Some("PARTIALLY_FILLED") => OrderStatus::PartiallyFilled,
+        Some("CANCELED") | Some("CANCELLED") => OrderStatus::Canceled,
+        Some("REJECTED") => OrderStatus::Rejected,
+        Some("EXPIRED") => OrderStatus::Expired,
+        _ => OrderStatus::Unknown,
     };
-    OrderFill {
-        client_order_id: v["clientOrderId"]
-            .as_str()
-            .or_else(|| v["clientAlgoId"].as_str())
-            .unwrap_or_default()
-            .to_string(),
+    let order_type = match v["type"].as_str().or_else(|| v["orderType"].as_str()) {
+        Some("MARKET") => Some(OrderType::Market),
+        Some("LIMIT") => Some(OrderType::Limit),
+        Some("STOP_MARKET") => Some(OrderType::StopMarket),
+        Some("TAKE_PROFIT_MARKET") => Some(OrderType::TakeProfitMarket),
+        _ => None,
+    };
+    let reduce_only = match &v["reduceOnly"] {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) if s.eq_ignore_ascii_case("true") => Some(true),
+        Value::String(s) if s.eq_ignore_ascii_case("false") => Some(false),
+        _ => None,
+    };
+    let trigger_raw = {
+        let t = parse_dec_val(&v["triggerPrice"]);
+        if t > Decimal::ZERO { t } else { parse_dec_val(&v["stopPrice"]) }
+    };
+    let trigger_price = if trigger_raw > Decimal::ZERO { Some(trigger_raw) } else { None };
+    let algo_id = if v["algoId"].is_null() { None }
+        else { Some(v["algoId"].to_string().trim_matches('"').to_string()) };
+    Ok(OrderFill {
+        client_order_id: v["clientOrderId"].as_str()
+            .or_else(|| v["clientAlgoId"].as_str()).unwrap_or_default().to_string(),
         exchange_order_id: if v["orderId"].is_null() {
-            v["algoId"].to_string().trim_matches('"').to_string()
+            algo_id.clone().unwrap_or_default()
         } else {
             v["orderId"].to_string().trim_matches('"').to_string()
         },
@@ -1891,48 +1912,57 @@ fn parse_order_fill(v: &Value) -> OrderFill {
         side,
         requested_qty: {
             let orig = parse_dec_val(&v["origQty"]);
-            if orig > Decimal::ZERO {
-                orig
-            } else {
-                parse_dec_val(&v["quantity"])
-            }
+            if orig > Decimal::ZERO { orig } else { parse_dec_val(&v["quantity"]) }
         },
         filled_qty: parse_dec_val(&v["executedQty"]),
         avg_price: {
-            // Binance market-order RESULT responses often carry avgPrice=0;
-            // derive the true fill price from cumQuote / executedQty.
             let avg = parse_dec_val(&v["avgPrice"]);
-            if avg > Decimal::ZERO {
-                avg
-            } else {
+            if avg > Decimal::ZERO { avg } else {
                 let cum_quote = parse_dec_val(&v["cumQuote"]);
                 let exec_qty = parse_dec_val(&v["executedQty"]);
                 if cum_quote > Decimal::ZERO && exec_qty > Decimal::ZERO {
                     cum_quote / exec_qty
                 } else {
-                    let p = parse_dec_val(&v["price"]);
-                    if p > Decimal::ZERO {
-                        p
-                    } else {
-                        // Conditional Algo Orders store trigger level in `triggerPrice` / `stopPrice`
-                        let trig = parse_dec_val(&v["triggerPrice"]);
-                        if trig > Decimal::ZERO {
-                            trig
-                        } else {
-                            parse_dec_val(&v["stopPrice"])
-                        }
-                    }
+                    // Limit price only; trigger is NOT avg price anymore.
+                    parse_dec_val(&v["price"])
                 }
             }
         },
         fee_usdt: Decimal::ZERO,
         status,
-        timestamp: v["updateTime"]
-            .as_i64()
+        timestamp: v["updateTime"].as_i64()
             .or_else(|| v["createTime"].as_i64())
             .or_else(|| v["time"].as_i64())
             .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
             .unwrap_or_else(Utc::now),
+        order_type,
+        reduce_only,
+        trigger_price,
+        exchange_algo_id: algo_id,
+    })
+}
+
+#[cfg(test)]
+mod parser_tests {
+    use super::*;
+    #[test] fn missing_side_is_error_not_buy() {
+        let v = serde_json::json!({"status":"NEW","symbol":"BTCUSDT"});
+        assert!(parse_order_fill(&v).is_err());
+    }
+    #[test] fn missing_status_is_unknown_not_new() {
+        let v = serde_json::json!({"side":"SELL","symbol":"BTCUSDT"});
+        assert_eq!(parse_order_fill(&v).unwrap().status, OrderStatus::Unknown);
+    }
+    #[test] fn algo_fields_carried() {
+        let v = serde_json::json!({"side":"SELL","algoStatus":"NEW","symbol":"BTCUSDT",
+            "clientAlgoId":"HSL_x","algoId":42,"type":"STOP_MARKET","reduceOnly":true,
+            "triggerPrice":"90000","quantity":"1.5","executedQty":"0"});
+        let f = parse_order_fill(&v).unwrap();
+        assert_eq!(f.order_type, Some(OrderType::StopMarket));
+        assert_eq!(f.reduce_only, Some(true));
+        assert_eq!(f.trigger_price, Some(Decimal::new(90000,0)));
+        assert_eq!(f.exchange_algo_id.as_deref(), Some("42"));
+        assert_eq!(f.status, OrderStatus::New);
     }
 }
 

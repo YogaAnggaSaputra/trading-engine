@@ -10,6 +10,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use strategy::{SetupGrade, StrategySignal, GRADE_A_CONFLUENCE_MIN};
 use utoipa::ToSchema;
+
+/// Adaptive-momentum entry guards (Phase 4): signal dedup, cooldown
+/// scoped per (symbol, side, setup) with impulse re-arm, per-setup
+/// sizing-feasibility pre-check, and shadow-rehabilitation eligibility
+/// for auto-suspended strategies. Rehabilitation *eligibility* only —
+/// adaptive-learning (other owner) records shadow stats and a human
+/// reactivates; nothing here auto-activates a strategy.
+pub mod momentum_entry {
+    pub use momentum::entry::{
+        setups_for_stage, stage_allows_setup, CooldownConfig, Cooldowns, EntrySignal,
+        SetupKind, SignalDedup,
+    };
+    pub use momentum::rehab::{eligible_for_reactivation, RehabConfig, ShadowStats};
+    pub use momentum::sizing::{
+        check_sizing, should_recheck, BindingConstraint, InfeasibleCacheEntry, SizingFeasible,
+        SizingInput,
+    };
+    pub use momentum::NoTradeReason;
+}
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

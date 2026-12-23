@@ -74,6 +74,24 @@ use validation::{
     deflated_sharpe_ratio, probabilistic_sharpe_ratio, run_walk_forward_validation,
 };
 
+/// Isolate a scan-cycle test from host resource pressure. ResourceGuardian
+/// pauses P3 entry scans on Critical pressure, which includes
+/// storage_critical (free disk < min_free_storage_gb, default 15 GB) and
+/// process RAM over app_ram_budget_mb — not just CPU/RAM percentages.
+/// Raising only cpu/ram critical thresholds left these tests failing on
+/// hosts with <15 GB free (e.g. the VPS after backup+build) with zero
+/// decisions recorded, masquerading as a scan regression.
+fn isolate_host_resources(cfg: &mut EngineConfig) {
+    cfg.resources.cpu_throttle_threshold_pct = 99.9;
+    cfg.resources.cpu_critical_threshold_pct = 100.0;
+    cfg.resources.ram_throttle_threshold_pct = 99.9;
+    cfg.resources.ram_critical_threshold_pct = 100.0;
+    cfg.resources.total_vps_ram_mb = 1_048_576;
+    cfg.resources.app_ram_budget_mb = 1_048_576;
+    cfg.resources.worker_ram_budget_mb = 1_048_576;
+    cfg.storage.min_free_storage_gb = 0.0;
+}
+
 proptest! {
     /// Invariant 1: Hard Stop Loss can NEVER be widened for Long or Short positions.
     #[test]
@@ -1087,8 +1105,20 @@ async fn regression_reconciliation_sl_tracking_and_bounded_accountability() {
     let rep = recon.reconcile_all(&mut book, &HashMap::new()).await.unwrap();
     assert_eq!(rep.duplicate_orders_canceled, 2, "Must cancel 1 orphan ETH HSL + 1 duplicate BTC HSL");
     assert_eq!(rep.missing_tp1_restored, 1, "Task A2 reconciliation must restore missing BTC TP1_ reduce-only order");
+    assert_eq!(rep.missing_wtp_restored, 1, "Reconciliation must restore missing BTC WTP_ windfall ceiling");
     let remaining_orders = paper.fetch_open_orders(None).await.unwrap();
-    assert_eq!(remaining_orders.len(), 2, "Must keep tracked HSL_ and restored TP1_");
+    // 3, not 2: tracked HSL_ (full qty @88k) + restored TP1_ (40% @93k)
+    // + restored WTP_ windfall ceiling (full remaining qty at the
+    // ceiling price) are three distinct protective roles, verified
+    // resting individually -- not a duplicate of TP1_/HSL_.
+    assert_eq!(remaining_orders.len(), 3, "Must keep tracked HSL_ and restored TP1_ + WTP_");
+    for prefix in ["HSL_", "TP1_", "WTP_"] {
+        assert_eq!(
+            remaining_orders.iter().filter(|o| o.client_order_id.starts_with(prefix)).count(),
+            1,
+            "exactly one {prefix} protective order must rest"
+        );
+    }
     assert!(
         remaining_orders.iter().any(|o| o.client_order_id == tracked_sl),
         "MUST keep the actively tracked SL order even when duplicate sorts higher alphabetically!"
@@ -3114,8 +3144,7 @@ async fn stale_deep_candidates_refresh_continuously_and_shadow_mode_skips_privat
     let tmp = std::env::temp_dir().join(format!("qengine_stale_scan_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut cfg = EngineConfig::default_paper();
-    cfg.resources.cpu_critical_threshold_pct = 101.0;
-    cfg.resources.ram_critical_threshold_pct = 101.0;
+    isolate_host_resources(&mut cfg);
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3209,8 +3238,7 @@ async fn uncertainty_top2_margin_depth20_snapshot_and_quarantined_scan_fallback(
     let tmp = std::env::temp_dir().join(format!("qengine_quarantine_fb_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut cfg = EngineConfig::default_paper();
-    cfg.resources.cpu_critical_threshold_pct = 101.0;
-    cfg.resources.ram_critical_threshold_pct = 101.0;
+    isolate_host_resources(&mut cfg);
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -3445,8 +3473,7 @@ async fn regression_observatory_tailscale_gate_and_live_pipeline_trace() {
     let tmp = std::env::temp_dir().join(format!("obs_ui_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&tmp).unwrap();
     let mut cfg = EngineConfig::default_paper();
-    cfg.resources.cpu_critical_threshold_pct = 101.0;
-    cfg.resources.ram_critical_threshold_pct = 101.0;
+    isolate_host_resources(&mut cfg);
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -4544,8 +4571,7 @@ async fn pure_market_driven_empty_universe_no_vip_bias_and_btc_benchmark() {
     // Config with `universe = []` MUST validate cleanly
     let mut cfg = EngineConfig::default_paper();
     cfg.exchange.universe.clear();
-    cfg.resources.cpu_critical_threshold_pct = 99.9;
-    cfg.resources.ram_critical_threshold_pct = 99.9;
+    isolate_host_resources(&mut cfg);
     cfg.validate().expect("Empty universe = [] must be valid for 100% market-driven mode");
 
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
@@ -4701,8 +4727,7 @@ async fn tier_aware_market_scanner_nano_to_institutional_progression() {
     std::fs::create_dir_all(&tmp).unwrap();
     cfg.exchange.universe.clear();
     cfg.engine.initial_equity_usdt = Decimal::new(6, 0);
-    cfg.resources.cpu_critical_threshold_pct = 99.9;
-    cfg.resources.ram_critical_threshold_pct = 99.9;
+    isolate_host_resources(&mut cfg);
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let syms: Vec<String> = vec![
@@ -6122,8 +6147,7 @@ async fn ws_disconnect_marks_all_data_stale_and_blocks_entry_until_live_recovery
     let mut cfg = EngineConfig::default_paper();
     cfg.engine.mode = domain::ExecutionMode::Shadow;
     cfg.engine.stale_data_max_age_ms = 15_000;
-    cfg.resources.cpu_critical_threshold_pct = 101.0;
-    cfg.resources.ram_critical_threshold_pct = 101.0;
+    isolate_host_resources(&mut cfg);
     let store = SqliteStore::open(tmp.join("e.db")).unwrap();
     let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
     let paper = Arc::new(PaperExchangeAdapter::new(
@@ -6758,6 +6782,12 @@ fn maturity_wave2_walk_forward_custom_candidate_and_tradfi_config_toggle() {
     use validation::run_walk_forward_validation_with_strategies;
 
     let mut cfg = EngineConfig::default_paper();
+    // Intentional overhaul default: TradFi perpetuals OFF (they need a
+    // signed agreement; historically excluded upstream). Toggling on
+    // is an explicit opt-in, respected by the opportunity scanner
+    // (see opportunity tradfi_toggle_tests) and runtime scan gate.
+    assert!(!cfg.exchange.allow_tradfi_perpetuals);
+    cfg.exchange.allow_tradfi_perpetuals = true;
     assert!(cfg.exchange.allow_tradfi_perpetuals);
     cfg.exchange.allow_tradfi_perpetuals = false;
     assert!(!cfg.exchange.allow_tradfi_perpetuals);

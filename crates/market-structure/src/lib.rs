@@ -270,6 +270,28 @@ fn evaluate_tf_bias(candles: &[Candle]) -> StructureBias {
     }
 }
 
+/// Signed directional efficiency over the last `window_bars` **closed**
+/// bars: `(P_t - P_{t-w}) / sum |dP|` in [-1, 1] (Kaufman). Sign is the
+/// net direction; a forming final bar never contributes. Mirrors
+/// `momentum::signed_directional_efficiency` for callers that already
+/// depend on market-structure.
+pub fn signed_directional_efficiency(candles: &[Candle], window_bars: usize) -> Option<f64> {
+    let bars = match candles.last() {
+        Some(last) if !last.is_closed => &candles[..candles.len() - 1],
+        _ => candles,
+    };
+    if window_bars == 0 || bars.len() <= window_bars {
+        return None;
+    }
+    let w = &bars[bars.len() - 1 - window_bars..];
+    let closes: Vec<f64> = w.iter().map(|c| c.close.to_f64().unwrap_or(0.0)).collect();
+    let denom: f64 = closes.windows(2).map(|p| (p[1] - p[0]).abs()).sum();
+    if denom <= 0.0 {
+        return Some(0.0);
+    }
+    Some(((closes[closes.len() - 1] - closes[0]) / denom).clamp(-1.0, 1.0))
+}
+
 pub fn analyze_market_structure(ltf: &[Candle], htf: &[Candle]) -> StructureAnalysis {
     if ltf.len() < 10 {
         let px = ltf.last().map(|c| c.close).unwrap_or(Decimal::ZERO);
@@ -391,17 +413,13 @@ pub fn analyze_market_structure(ltf: &[Candle], htf: &[Candle]) -> StructureAnal
         && !bull_trap_detected
         && !bear_trap_detected;
 
-    // Momentum strength & exhaustion
-    let recent_5 = &ltf[ltf.len().saturating_sub(5)..];
-    let net_move = (recent_5.last().unwrap().close - recent_5.first().unwrap().open)
-        .to_f64()
-        .unwrap_or(0.0);
-    let sum_abs: f64 = recent_5
-        .iter()
-        .map(|c| (c.close - c.open).abs().to_f64().unwrap_or(0.0))
-        .sum::<f64>()
-        .max(1e-9);
-    let efficiency = (net_move.abs() / sum_abs).clamp(0.0, 1.0);
+    // Momentum strength & exhaustion. Signed, closed-bar directional
+    // efficiency (previously unsigned, body-based, and included the
+    // forming bar — AUDIT §3.1).
+    let efficiency = signed_directional_efficiency(closed_ltf, 5)
+        .unwrap_or(0.0)
+        .abs()
+        .clamp(0.0, 1.0);
     let momentum_score = (efficiency * 100.0).clamp(0.0, 100.0);
 
     // Exhaustion: large wick rejection or shrinking body after extended run

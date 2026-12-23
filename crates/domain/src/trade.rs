@@ -136,6 +136,24 @@ pub enum OrderStatus {
     Canceled,
     Rejected,
     Expired,
+    /// Exchange payload omitted / carried an unrecognised status. NEVER
+    /// treat as resting or filled: protection verification must fail.
+    Unknown,
+}
+
+impl OrderStatus {
+    pub fn is_resting(self) -> bool {
+        matches!(self, OrderStatus::New | OrderStatus::PartiallyFilled)
+    }
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            OrderStatus::Filled
+                | OrderStatus::Canceled
+                | OrderStatus::Rejected
+                | OrderStatus::Expired
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -150,6 +168,44 @@ pub struct OrderFill {
     pub fee_usdt: Decimal,
     pub status: OrderStatus,
     pub timestamp: DateTime<Utc>,
+    /// Exchange-reported order type; `None` = not reported (verification
+    /// of conditional protection must fail, not assume).
+    #[serde(default)]
+    pub order_type: Option<OrderType>,
+    /// Exchange-reported reduceOnly flag; `None` = not reported.
+    #[serde(default)]
+    pub reduce_only: Option<bool>,
+    /// Conditional trigger price (STOP/TP), distinct from avg/limit price.
+    #[serde(default)]
+    pub trigger_price: Option<Decimal>,
+    /// Binance Algo-API id for conditional orders, when distinct from
+    /// `exchange_order_id`.
+    #[serde(default)]
+    pub exchange_algo_id: Option<String>,
+}
+
+impl Default for OrderFill {
+    /// Explicit unknown placeholder for struct-update syntax
+    /// (`OrderFill { ..Default::default() }`); status is Unknown so it
+    /// can never pass resting/filled checks by accident.
+    fn default() -> Self {
+        Self {
+            client_order_id: String::new(),
+            exchange_order_id: String::new(),
+            symbol: Symbol(String::new()),
+            side: OrderSide::Buy,
+            requested_qty: Decimal::ZERO,
+            filled_qty: Decimal::ZERO,
+            avg_price: Decimal::ZERO,
+            fee_usdt: Decimal::ZERO,
+            status: OrderStatus::Unknown,
+            timestamp: Utc::now(),
+            order_type: None,
+            reduce_only: None,
+            trigger_price: None,
+            exchange_algo_id: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

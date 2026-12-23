@@ -1,3 +1,4 @@
+pub mod momentum_wiring;
 pub mod observatory;
 pub mod setup_guard;
 pub mod ws_pool;
@@ -8,9 +9,13 @@ pub use ws_pool::*;
 use accountability::{AccountabilityReport, PredictionAccountabilityEngine};
 use adaptive_learning::{AdaptiveLearningEngine, AdaptiveLearningSummary, TradingSession};
 use backtesting::{run_backtest, BacktestConfig, BacktestReport};
-use capital_management::{resolve_capital_profile, AdaptiveCapitalProfile, CapitalTier, KellyVolContext};
+use capital_management::{
+    check_sizing_feasibility, resolve_capital_profile, AdaptiveCapitalProfile, CachedFeasibilityRejection,
+    CapitalTier, FeasibilityCache, FeasibilityInputs, KellyVolContext,
+};
 use chrono::{Datelike, DateTime, Utc};
 use counterfactual::{actual_fee_r_cost, evaluate_counterfactual, post_entry_candles};
+use decision::ranking::{ev_gate, MomentumStage as RankingStage, RankingInputs};
 use decision::{evaluate_entry_decision_full, TradeAction};
 use derivatives::{analyze_derivatives_with_history, DerivativesAnalysis};
 use domain::{
@@ -23,6 +28,7 @@ use exchange_adapter::{
     parse_binance_ws_payload, BinanceFuturesAdapter, BinanceUserDataEvent, BinanceWsMessage,
     ExchangeAdapter, ParsedBinanceStreamEvent, WsControlCmd,
 };
+use execution::protection::{evaluate_close, CloseOutcome};
 use execution::{decide_entry_order_routing, ExecutionEngine};
 use exit_intelligence::{
     adapt_tp_plan_for_notional, build_predictive_tp_plan, compute_plan_net_ev_r,
@@ -32,6 +38,7 @@ use liquidity::{analyze_liquidity_for_notional, LiquidityAnalysis};
 use market_data::MarketDataStore;
 use market_structure::{analyze_market_structure, StructureAnalysis};
 use notification::NotificationService;
+use observability::feedback::NoTradeReason as ObsNoTradeReason;
 use observability::{InternalMetrics, MetricsSnapshot};
 use opportunity::{
     is_excluded_stable_or_fiat_pair, HierarchicalScanner, MarketBreadthContext, OpportunityInput,
@@ -183,7 +190,137 @@ pub struct EngineRuntime {
     last_contract_specs_refresh_ms: AtomicI64,
     last_deriv_oi_refresh_ms: AtomicI64,
     last_retention_prune_ms: AtomicI64,
-    trade_lock: AsyncMutex<()>,
+    /// Guardian + reconciliation lock (protection path; never queued behind entry scans).
+    guardian_lock: AsyncMutex<()>,
+    /// Entry-scan lock (discovery/evaluation/tournament).
+    scan_lock: AsyncMutex<()>,
+    last_scan_cycle_ms: AtomicI64,
+    last_guardian_tick_ms: AtomicI64,
+    last_ws_frame_ms: AtomicI64,
+    /// Persisted drawdown anchors (`drawdown_anchors_v1`); merged on
+    /// bootstrap balance sync, never reset to current balance.
+    pub drawdown_anchors: RwLock<domain::DrawdownAnchors>,
+    /// Per-(symbol, side, setup) sizing-feasibility rejection cache.
+    feasibility_cache: RwLock<FeasibilityCache>,
+    /// Latest momentum classification per deep-scanned symbol (stage,
+    /// momentum side, velocity_atr, extension_atr) for tournament/mix.
+    momentum_cache: RwLock<HashMap<Symbol, MomentumSnapshot>>,
+    /// Last cycle each symbol occupied a momentum funnel slot (rotation lane).
+    funnel_last_selected: RwLock<HashMap<String, u64>>,
+    funnel_cycle: AtomicU64,
+    /// Momentum entry dedup (live signal ids until expiry).
+    momentum_dedup: RwLock<momentum::entry::SignalDedup>,
+    /// Per-(symbol, side, setup) momentum cooldowns.
+    momentum_cooldowns: RwLock<momentum::entry::Cooldowns>,
+}
+
+/// Cached momentum classification for one symbol (runtime wiring).
+#[derive(Debug, Clone, Copy)]
+pub struct MomentumSnapshot {
+    pub class: momentum::MomentumClass,
+    pub side: Option<domain::Side>,
+    pub velocity_atr: f64,
+    pub extension_atr: f64,
+}
+
+/// TradFi scan gate: restricted contracts are skipped unless the operator
+/// explicitly enabled them in config (signed agreement is then assumed).
+pub fn tradfi_scan_blocked(requires_tradfi_agreement: bool, allow_tradfi_perpetuals: bool) -> bool {
+    requires_tradfi_agreement && !allow_tradfi_perpetuals
+}
+
+/// Finalize/cancel-all is allowed only when the fill covers the remaining
+/// quantity (within one lot) or a flat re-query proves the exchange
+/// position is gone despite a partial reported fill. A no-fill is never
+/// finalized here (reconciliation owns exchange-side closes).
+pub fn close_may_finalize(outcome: &CloseOutcome, exchange_flat: Option<bool>) -> bool {
+    match outcome {
+        CloseOutcome::FullyClosed => true,
+        CloseOutcome::PartiallyClosed { .. } | CloseOutcome::Overfilled { .. } => {
+            exchange_flat == Some(true)
+        }
+        CloseOutcome::NoFill => false,
+    }
+}
+
+/// After a failed `replace_protective_sl`: if the exchange SL id changed,
+/// the new SL verified resting and only the old-cancel failed, so the
+/// attempted price stands; otherwise the old SL is still the protection
+/// and `active_sl` must revert to the pre-attempt price.
+pub fn sl_price_after_replace_error(
+    old_sl_id: &Option<String>,
+    current_sl_id: &Option<String>,
+    revert_price: Decimal,
+    attempted_price: Decimal,
+) -> Decimal {
+    if current_sl_id.is_some() && current_sl_id != old_sl_id {
+        attempted_price
+    } else {
+        revert_price
+    }
+}
+
+/// Merge a bootstrap balance into persisted anchors and return the
+/// (peak, day, week) anchors to apply to the portfolio book. Peak/day/
+/// week are never reset to the current balance except on calendar roll.
+pub fn merge_bootstrap_anchors(
+    anchors: &mut domain::DrawdownAnchors,
+    balance: Decimal,
+    now: DateTime<Utc>,
+) -> (Decimal, Decimal, Decimal) {
+    anchors.merge_balance(balance, Decimal::ZERO, now);
+    (
+        anchors.peak_equity_usdt,
+        anchors.day_start_equity_usdt,
+        anchors.week_start_equity_usdt,
+    )
+}
+
+/// Map momentum class to the decision-ranking stage.
+pub fn ranking_stage(class: momentum::MomentumClass) -> RankingStage {
+    match class {
+        momentum::MomentumClass::Early => RankingStage::Early,
+        momentum::MomentumClass::Established => RankingStage::Established,
+        momentum::MomentumClass::Exhausted => RankingStage::Exhausted,
+        momentum::MomentumClass::None => RankingStage::Unknown,
+    }
+}
+
+/// Tournament stage multiplier. Exhausted aligned with the trade side is
+/// blocked before this; exhausted counter-trend (reversal) stays neutral
+/// instead of the crate's 0.0 no-chase factor.
+pub fn stage_tournament_multiplier(class: momentum::MomentumClass, aligned: bool) -> f64 {
+    match class {
+        momentum::MomentumClass::Early => 1.10,
+        momentum::MomentumClass::Established => 1.15,
+        momentum::MomentumClass::Exhausted => {
+            if aligned {
+                0.20
+            } else {
+                1.0
+            }
+        }
+        momentum::MomentumClass::None => 0.85,
+    }
+}
+
+/// Order ranked symbols so at least `min_ignition` ignition-lane symbols
+/// are inside the evaluated set (anti-starvation), preserving ranked
+/// order otherwise. Lanes come from the caller.
+pub fn evaluated_mix_order(
+    ranked: &[(String, momentum::discovery::Lane)],
+    evaluated_size: usize,
+    min_ignition: usize,
+) -> Vec<String> {
+    let selection: Vec<momentum::discovery::FunnelSelection> = ranked
+        .iter()
+        .map(|(symbol, lane)| momentum::discovery::FunnelSelection {
+            symbol: symbol.clone(),
+            lane: *lane,
+        })
+        .collect();
+    let symbols: Vec<String> = ranked.iter().map(|(s, _)| s.clone()).collect();
+    momentum::discovery::select_evaluated_mix(&selection, &symbols, evaluated_size, min_ignition)
 }
 
 impl EngineRuntime {
@@ -195,12 +332,13 @@ impl EngineRuntime {
     ) -> Result<Arc<Self>, DomainError> {
         let (bus, _critical_rx) = EventBus::new(1024, 256);
         let metrics = InternalMetrics::shared();
-        let execution = Arc::new(ExecutionEngine::new(
+        let execution = Arc::new(ExecutionEngine::new_with_protection(
             exchange.clone(),
             store.clone(),
             metrics.clone(),
             config.engine.max_network_latency_ms,
             config.exchange.use_exchange_side_hard_sl,
+            config.protection.clone(),
         ));
         let reconciliation = Arc::new(ReconciliationEngine::new(
             exchange.clone(),
@@ -231,6 +369,43 @@ impl EngineRuntime {
                 portfolio.restore_persisted_state(&persisted, now);
             }
         }
+        // Drawdown anchors: persisted `drawdown_anchors_v1` wins; fall back
+        // to the restored portfolio anchors so a first run after upgrade
+        // does not reset peak/day/week to initial equity.
+        let drawdown_anchors = match store.get_system_state(domain::DRAWDOWN_ANCHORS_STATE_KEY) {
+            Ok(Some(raw)) => match domain::DrawdownAnchors::from_json(&raw) {
+                Ok(a) => a,
+                Err(e) => {
+                    error!(error = %e, "Persisted drawdown_anchors_v1 unparseable; seeding from portfolio anchors");
+                    domain::DrawdownAnchors {
+                        peak_equity_usdt: portfolio.peak_equity_usdt,
+                        day_start_equity_usdt: portfolio.day_start_equity_usdt,
+                        week_start_equity_usdt: portfolio.week_start_equity_usdt,
+                        day_key: domain::DrawdownAnchors::day_key(now),
+                        week_key: domain::DrawdownAnchors::week_key(now),
+                        updated_at: now,
+                    }
+                }
+            },
+            _ => domain::DrawdownAnchors {
+                peak_equity_usdt: portfolio.peak_equity_usdt,
+                day_start_equity_usdt: portfolio.day_start_equity_usdt,
+                week_start_equity_usdt: portfolio.week_start_equity_usdt,
+                day_key: domain::DrawdownAnchors::day_key(now),
+                week_key: domain::DrawdownAnchors::week_key(now),
+                updated_at: now,
+            },
+        };
+        // Anchors are authoritative for the book's drawdown references.
+        if drawdown_anchors.peak_equity_usdt > Decimal::ZERO {
+            portfolio.peak_equity_usdt = drawdown_anchors.peak_equity_usdt.max(portfolio.equity_usdt);
+        }
+        if drawdown_anchors.day_start_equity_usdt > Decimal::ZERO {
+            portfolio.day_start_equity_usdt = drawdown_anchors.day_start_equity_usdt;
+        }
+        if drawdown_anchors.week_start_equity_usdt > Decimal::ZERO {
+            portfolio.week_start_equity_usdt = drawdown_anchors.week_start_equity_usdt;
+        }
         let mut risk = RiskGateway::new(config.risk.clone());
         if let Ok(Some(raw_ks)) = store.get_system_state("kill_switch_override") {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw_ks) {
@@ -245,7 +420,8 @@ impl EngineRuntime {
         }
         let resource_guardian =
             ResourceGuardian::new(config.resources.clone(), config.storage.clone());
-        let scanner = HierarchicalScanner::new(config.scanner.clone());
+        let scanner = HierarchicalScanner::new(config.scanner.clone())
+            .with_allow_tradfi_perpetuals(config.exchange.allow_tradfi_perpetuals);
 
         let mut specs_map = HashMap::new();
         for s in &config.exchange.universe {
@@ -368,7 +544,20 @@ impl EngineRuntime {
             last_contract_specs_refresh_ms: AtomicI64::new(now.timestamp_millis()),
             last_deriv_oi_refresh_ms: AtomicI64::new(now.timestamp_millis()),
             last_retention_prune_ms: AtomicI64::new(now.timestamp_millis()),
-            trade_lock: AsyncMutex::new(()),
+            guardian_lock: AsyncMutex::new(()),
+            scan_lock: AsyncMutex::new(()),
+            last_scan_cycle_ms: AtomicI64::new(0),
+            last_guardian_tick_ms: AtomicI64::new(0),
+            last_ws_frame_ms: AtomicI64::new(0),
+            drawdown_anchors: RwLock::new(drawdown_anchors),
+            feasibility_cache: RwLock::new(FeasibilityCache::new()),
+            momentum_cache: RwLock::new(HashMap::new()),
+            funnel_last_selected: RwLock::new(HashMap::new()),
+            funnel_cycle: AtomicU64::new(0),
+            momentum_dedup: RwLock::new(momentum::entry::SignalDedup::new()),
+            momentum_cooldowns: RwLock::new(momentum::entry::Cooldowns::new(
+                momentum::entry::CooldownConfig::default(),
+            )),
         }))
     }
 
@@ -376,6 +565,41 @@ impl EngineRuntime {
     /// (global + regime/side context), pullback watchlist, evolution records, and per-symbol cooldowns
     /// into SQLite `system_state` so restarts NEVER wipe risk/learning memory!
     pub fn persist_risk_state(&self) {
+        // Keep persisted drawdown anchors in step with the live book:
+        // peak only rises, day/week follow the book (calendar rollover and
+        // external-transfer adjustments happen in the book), keys refresh.
+        {
+            let (book_peak, book_day, book_week) = {
+                let book = self.portfolio.read().unwrap();
+                (
+                    book.peak_equity_usdt,
+                    book.day_start_equity_usdt,
+                    book.week_start_equity_usdt,
+                )
+            };
+            let now = Utc::now();
+            let mut anchors = self.drawdown_anchors.write().unwrap();
+            anchors.peak_equity_usdt = anchors.peak_equity_usdt.max(book_peak);
+            if book_day > Decimal::ZERO {
+                anchors.day_start_equity_usdt = book_day;
+            }
+            if book_week > Decimal::ZERO {
+                anchors.week_start_equity_usdt = book_week;
+            }
+            anchors.day_key = domain::DrawdownAnchors::day_key(now);
+            anchors.week_key = domain::DrawdownAnchors::week_key(now);
+            anchors.updated_at = now;
+            match anchors.to_json() {
+                Ok(json) => {
+                    if let Err(e) =
+                        self.store.set_system_state(domain::DRAWDOWN_ANCHORS_STATE_KEY, &json)
+                    {
+                        error!(error = %e, "Failed persisting drawdown_anchors_v1 to SQLite");
+                    }
+                }
+                Err(e) => error!(error = %e, "Failed serializing drawdown anchors"),
+            }
+        }
         let risk_state = self.portfolio.read().unwrap().to_persisted_state();
         if let Ok(json) = serde_json::to_string(&risk_state) {
             if let Err(e) = self.store.set_system_state("portfolio_risk_state", &json) {
@@ -981,7 +1205,19 @@ impl EngineRuntime {
                 realized_profit,
                 ..
             } => {
-                if matches!(order_status.as_str(), "FILLED" | "EXPIRED") {
+                // PARTIALLY_FILLED / CANCELED / REJECTED on a protective or
+                // entry order (or any order while a position is open) can
+                // leave protection/quantity stale: reconcile, don't wait
+                // for the periodic tick.
+                let protective_or_entry = ["HSL_", "TP1_", "WTP_", "ENT_"]
+                    .iter()
+                    .any(|p| client_order_id.starts_with(p));
+                let has_open = self.portfolio.read().unwrap().open_positions.contains_key(&symbol);
+                if matches!(
+                    order_status.as_str(),
+                    "FILLED" | "EXPIRED" | "PARTIALLY_FILLED" | "CANCELED" | "REJECTED"
+                ) && (has_open || protective_or_entry)
+                {
                     self.push_live_event(
                         "execution",
                         if realized_profit >= Decimal::ZERO {
@@ -993,8 +1229,9 @@ impl EngineRuntime {
                         format!("Exchange {order_type} {order_status} ({client_order_id})"),
                         format!("qty={filled_qty} @ {avg_price} | rp={realized_profit} USDT"),
                     );
-                    if self.portfolio.read().unwrap().open_positions.contains_key(&symbol) {
-                        let _ = self.run_reconciliation().await;
+                    if let Err(e) = self.run_reconciliation().await {
+                        warn!(symbol = %symbol, status = %order_status, error = %e,
+                            "User-data triggered reconciliation failed");
                     }
                 }
             }
@@ -1093,11 +1330,19 @@ impl EngineRuntime {
         if self.config.engine.mode != domain::ExecutionMode::Shadow {
             if let Ok(bal) = self.exchange.fetch_account_balance().await {
                 if bal.total_wallet_balance > Decimal::ZERO {
+                    // Merge into persisted anchors: NEVER reset peak/day/week
+                    // to the current balance (that would mask drawdown).
+                    let (peak, day, week) = {
+                        let mut anchors = self.drawdown_anchors.write().unwrap();
+                        merge_bootstrap_anchors(&mut anchors, bal.total_wallet_balance, Utc::now())
+                    };
                     let mut book = self.portfolio.write().unwrap();
                     book.equity_usdt = bal.total_wallet_balance;
-                    book.peak_equity_usdt = bal.total_wallet_balance;
-                    book.day_start_equity_usdt = bal.total_wallet_balance;
-                    book.week_start_equity_usdt = bal.total_wallet_balance;
+                    book.peak_equity_usdt = peak.max(bal.total_wallet_balance);
+                    book.day_start_equity_usdt = day;
+                    book.week_start_equity_usdt = week;
+                    drop(book);
+                    self.persist_risk_state();
                     let profile = resolve_capital_profile(bal.total_wallet_balance, &self.config.risk);
                     info!(
                         wallet_balance_usdt = %bal.total_wallet_balance,
@@ -1185,6 +1430,9 @@ impl EngineRuntime {
                 stale_local_positions_closed: 0,
                 missing_sl_restored: 0,
                 missing_tp1_restored: 0,
+                missing_wtp_restored: 0,
+                unknown_entry_orders_canceled: 0,
+                failures: 0,
                 duplicate_orders_canceled: 0,
                 actions: vec!["Shadow mode: skipped private exchange reconciliation".into()],
                 closed_trades: Vec::new(),
@@ -1576,6 +1824,109 @@ impl EngineRuntime {
 
     /// Runs Hierarchical Market Scanner (Broad -> Candidate -> Deep -> Smart Opportunity Cost Ranked)
     /// enriched with Alt/BTC Relative Strength, Market Breadth, BTC Stress Gate, and Pairwise Lower-Tail Deduplication.
+    /// Momentum features + stage classification for one symbol from its
+    /// M5 candles; caches the snapshot for tournament/mix. `None` =
+    /// insufficient history (caller keeps the existing pipeline fallback).
+    pub fn momentum_snapshot(&self, sym: &Symbol) -> Option<MomentumSnapshot> {
+        let candles = self
+            .market_data
+            .read()
+            .unwrap()
+            .get(sym)
+            .and_then(|st| st.candles_by_tf.get(&Timeframe::M5))
+            .map(|b| b.as_vec())
+            .unwrap_or_default();
+        let features = momentum::compute_features(&candles, &momentum::FeatureConfig::default())?;
+        let class = features.stage(&momentum::StageConfig::default());
+        let snap = MomentumSnapshot {
+            class,
+            side: features.side,
+            velocity_atr: features.velocity_atr.unwrap_or(0.0),
+            extension_atr: features.extension_atr.unwrap_or(0.0),
+        };
+        self.momentum_cache.write().unwrap().insert(sym.clone(), snap);
+        Some(snap)
+    }
+
+    /// Sizing-feasibility pre-check (per symbol/side/setup, cached
+    /// rejections) before tournament. `Err(code)` = skip this setup;
+    /// other sides/setups for the symbol are unaffected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sizing_feasibility_gate(
+        &self,
+        sym: &Symbol,
+        side: domain::Side,
+        setup_id: &str,
+        entry_price: Decimal,
+        hard_sl: Decimal,
+        spec: &ContractSpec,
+        equity_usdt: Decimal,
+        cap_profile: &AdaptiveCapitalProfile,
+        friction_bps: f64,
+    ) -> Result<(), String> {
+        let sl_dist_pct = if entry_price > Decimal::ZERO {
+            ((entry_price - hard_sl).abs() / entry_price).to_f64().unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let now_unix = Utc::now().timestamp();
+        {
+            let cache = self.feasibility_cache.read().unwrap();
+            if let Some(reason) = cache.active_rejection(
+                sym.as_str(),
+                side,
+                setup_id,
+                now_unix,
+                sl_dist_pct,
+                equity_usdt,
+                cap_profile.max_affordable_notional_usdt,
+            ) {
+                return Err(format!("cached:{}", reason.code()));
+            }
+        }
+        let available_margin = self
+            .portfolio
+            .read()
+            .unwrap()
+            .snapshot(&HashMap::new())
+            .available_margin_usdt;
+        let inputs = FeasibilityInputs {
+            equity_usdt,
+            risk_budget_usdt: equity_usdt * cap_profile.effective_max_risk_per_trade_pct
+                / Decimal::new(100, 0),
+            hard_risk_cap_pct: self.config.risk.max_risk_per_trade_pct,
+            entry_price,
+            hard_sl,
+            min_notional_usdt: spec.min_notional,
+            cap_notional_usdt: cap_profile.max_affordable_notional_usdt,
+            available_margin_usdt: available_margin,
+            max_leverage: cap_profile.effective_max_leverage.min(spec.max_leverage),
+            friction_bps,
+        };
+        let verdict = check_sizing_feasibility(&inputs);
+        if verdict.feasible {
+            self.feasibility_cache
+                .write()
+                .unwrap()
+                .clear(sym.as_str(), side, setup_id);
+            Ok(())
+        } else {
+            self.feasibility_cache.write().unwrap().record_rejection(
+                sym.as_str(),
+                side,
+                setup_id,
+                CachedFeasibilityRejection {
+                    reason: verdict.reason,
+                    sl_dist_pct,
+                    equity_usdt,
+                    cap_notional_usdt: cap_profile.max_affordable_notional_usdt,
+                    cached_at_unix: now_unix,
+                },
+            );
+            Err(verdict.reason.code().to_string())
+        }
+    }
+
     pub async fn scan_opportunities(&self) -> Result<Vec<RankedOpportunity>, DomainError> {
         let now_refresh = Utc::now();
         // Keep BTC benchmark fresh BEFORE evaluating BTC shock gate & cross-asset correlations
@@ -1649,10 +2000,6 @@ impl EngineRuntime {
             / Decimal::new(100, 0))
         .to_f64()
         .unwrap_or(0.0);
-        let max_aff_f64 = cap_profile
-            .max_affordable_notional_usdt
-            .to_f64()
-            .unwrap_or(0.0);
 
         // 100% Pure Market-Driven Tier-Aware Selection (Nano -> Micro -> Mini -> Small -> Standard -> Institutional):
         // ZERO hardcoded VIP pair injection — majors (BTC, ETH, SOL, XRP, DOGE, etc.) compete on equal footing
@@ -1665,6 +2012,43 @@ impl EngineRuntime {
             btc_live_shock,
         );
         *self.last_breadth.write().unwrap() = breadth.clone();
+        // Adaptive Momentum funnel: cross-sectional ignition scoring +
+        // lane quotas (20/15/10/5 scaled to candidate_limit) order the
+        // deep-probe pool. Fresh ignition can outrank slow majors;
+        // rotation guarantees longest-unseen symbols re-enter.
+        let candidates = {
+            let cycle = self.funnel_cycle.fetch_add(1, Ordering::Relaxed) + 1;
+            let total = candidates.len().max(1) as f64;
+            let scale = |share: f64| ((total * share).round() as usize).max(1);
+            let quotas = momentum::discovery::FunnelQuotas {
+                ignition: scale(0.40),
+                established: scale(0.30),
+                liquidity: scale(0.20),
+                rotation: scale(0.10),
+            };
+            let last = self.funnel_last_selected.read().unwrap().clone();
+            let (ordered, assignments) =
+                momentum_wiring::funnel_reorder(candidates, &last, quotas);
+            {
+                let mut last = self.funnel_last_selected.write().unwrap();
+                for sym in assignments.keys() {
+                    last.insert(sym.clone(), cycle);
+                }
+            }
+            let lane_count = |lane: momentum::discovery::Lane| {
+                assignments.values().filter(|a| a.lane == lane).count()
+            };
+            info!(
+                cycle,
+                ignition = lane_count(momentum::discovery::Lane::Ignition),
+                established = lane_count(momentum::discovery::Lane::Established),
+                liquidity = lane_count(momentum::discovery::Lane::Liquidity),
+                rotation = lane_count(momentum::discovery::Lane::Rotation),
+                top_ignition = ordered.first().map(|c| c.symbol.as_str()).unwrap_or("-"),
+                "Momentum funnel quotas ordered deep-probe pool"
+            );
+            ordered
+        };
         let rs_map: HashMap<Symbol, f64> = candidates
             .iter()
             .map(|c| (c.symbol.clone(), c.relative_strength_vs_btc))
@@ -1692,6 +2076,7 @@ impl EngineRuntime {
         let mut skipped_quarantined = 0usize;
         let mut skipped_tradfi = 0usize;
         let mut skipped_size_infeasible = 0usize;
+        let mut skipped_exhausted = 0usize;
 
         while cursor < max_deep_probe && inputs.len() < target_viable {
             let batch_size = if cursor == 0 {
@@ -1743,29 +2128,18 @@ impl EngineRuntime {
                     skipped_quarantined += 1;
                     continue;
                 }
-                if specs_snap
-                    .get(sym)
-                    .map(|sp| sp.requires_tradfi_agreement)
-                    .unwrap_or(false)
-                {
+                if tradfi_scan_blocked(
+                    specs_snap
+                        .get(sym)
+                        .map(|sp| sp.requires_tradfi_agreement)
+                        .unwrap_or(false),
+                    self.config.exchange.allow_tradfi_perpetuals,
+                ) {
                     skipped_tradfi += 1;
                     continue;
                 }
                 if let Ok(a) = self.analyze_symbol(sym) {
                     if a.features.last_price <= 0.0 || a.features.atr_pct <= 0.0 {
-                        continue;
-                    }
-                    let min_notional = specs_snap
-                        .get(sym)
-                        .map(|sp| sp.min_notional.to_f64().unwrap_or(5.0))
-                        .unwrap_or(5.0);
-                    let sl_pct = (a.features.atr_pct * 1.8).max(0.004);
-                    if min_notional > max_aff_f64 {
-                        skipped_size_infeasible += 1;
-                        continue;
-                    }
-                    if risk_budget > 0.0 && risk_budget / sl_pct < min_notional * 1.05 {
-                        skipped_size_infeasible += 1;
                         continue;
                     }
                     let max_corr = self.portfolio.read().unwrap().max_correlation_with_open(sym);
@@ -1837,6 +2211,84 @@ impl EngineRuntime {
                     } else {
                         1.8
                     };
+                    // Momentum stage (deep candidates): log stage + reason
+                    // every cycle; exhausted aligned with the trade side
+                    // blocks chase entries. No snapshot = insufficient
+                    // history, existing pipeline continues as fallback.
+                    match self.momentum_snapshot(sym) {
+                        Some(snap) => {
+                            let aligned = snap.side.is_some()
+                                && effective_side.is_some()
+                                && snap.side == effective_side;
+                            info!(
+                                symbol = %sym,
+                                momentum_stage = snap.class.as_str(),
+                                momentum_side = ?snap.side,
+                                velocity_atr = snap.velocity_atr,
+                                extension_atr = snap.extension_atr,
+                                no_trade_reason = if snap.class == momentum::MomentumClass::Exhausted && aligned {
+                                    momentum::NoTradeReason::ExhaustedNoChase.as_str()
+                                } else if snap.class == momentum::MomentumClass::None {
+                                    momentum::NoTradeReason::Chop.as_str()
+                                } else {
+                                    "none"
+                                },
+                                "Momentum classification (deep candidate)"
+                            );
+                            if snap.class == momentum::MomentumClass::Exhausted && aligned {
+                                skipped_exhausted += 1;
+                                continue;
+                            }
+                        }
+                        None => {
+                            info!(
+                                symbol = %sym,
+                                no_trade_reason = momentum::NoTradeReason::InsufficientHistory.as_str(),
+                                "Momentum features unavailable; pipeline fallback"
+                            );
+                        }
+                    }
+                    // Sizing-feasibility pre-check per candidate (cached).
+                    {
+                        let entry_dec =
+                            Decimal::try_from(a.features.last_price).unwrap_or(Decimal::ONE);
+                        let sl_dist_dec = Decimal::try_from(
+                            (a.features.atr * 1.8).max(a.features.last_price * 0.004),
+                        )
+                        .unwrap_or(Decimal::ONE);
+                        let gate_side = effective_side.unwrap_or(domain::Side::Long);
+                        let hard_sl_dec = match gate_side {
+                            domain::Side::Long => (entry_dec - sl_dist_dec).max(Decimal::new(1, 8)),
+                            domain::Side::Short => entry_dec + sl_dist_dec,
+                        };
+                        let spec_for_gate = specs_snap
+                            .get(sym)
+                            .cloned()
+                            .unwrap_or_else(|| ContractSpec::default_usdt_perp(sym.as_str()));
+                        let friction_bps = self.config.exchange.taker_fee_bps.to_f64().unwrap_or(5.0)
+                            * 2.0
+                            + a.liquidity.spread_bps
+                            + a.liquidity.effective_slippage_bps();
+                        if let Err(code) = self.sizing_feasibility_gate(
+                            sym,
+                            gate_side,
+                            "scan_atr18",
+                            entry_dec,
+                            hard_sl_dec,
+                            &spec_for_gate,
+                            live_eq,
+                            &cap_profile,
+                            friction_bps,
+                        ) {
+                            skipped_size_infeasible += 1;
+                            info!(
+                                symbol = %sym, side = ?gate_side, reason = %code,
+                                no_trade_reason = ObsNoTradeReason::MinNotionalExceedsRisk.code(),
+                                "Sizing feasibility pre-check rejected deep candidate"
+                            );
+                            continue;
+                        }
+                    }
                     viable_syms.push(sym.clone());
                     funding_rates_bps.insert(sym.clone(), a.derivatives.funding_rate_bps);
                     alpha_context_map.insert(
@@ -1877,6 +2329,14 @@ impl EngineRuntime {
             .taker_fee_bps
             .to_f64()
             .unwrap_or(5.0);
+        info!(
+            skipped_tradfi,
+            skipped_size_infeasible,
+            skipped_exhausted,
+            skipped_quarantined,
+            viable = viable_syms.len(),
+            "Scan funnel no-trade accounting (tradfi/size/exhausted/quarantine)"
+        );
         let ranked = self.scanner.rank_opportunities_smart_v4(
             &inputs,
             &breadth,
@@ -2038,7 +2498,7 @@ impl EngineRuntime {
     }
 
     pub async fn run_reconciliation(&self) -> Result<ReconciliationReport, DomainError> {
-        let _guard = self.trade_lock.lock().await;
+        let _guard = self.guardian_lock.lock().await;
         let specs = self.specs.read().unwrap().clone();
         let mut book = self.portfolio.read().unwrap().clone();
         let report = self.reconciliation.reconcile_all(&mut book, &specs).await?;
@@ -2196,8 +2656,107 @@ impl EngineRuntime {
     /// Real-Time Position Guardian tick (P0/P1/P2 priority):
     /// Monitors every active position's thesis, profit protection, adaptive trailing, and 13 exit triggers.
     /// Also refreshes operational mode & daily rollover even when flat so mode recovery never deadlocks!
+    /// Flat re-query: `Some(true)` only when the exchange reports no
+    /// position (or dust <= 1 lot) for `sym`; `None` when unknown.
+    async fn exchange_flat(&self, sym: &Symbol, lot_size: Decimal) -> Option<bool> {
+        match self.exchange.fetch_open_positions().await {
+            Ok(positions) => Some(
+                positions
+                    .iter()
+                    .filter(|p| &p.symbol == sym)
+                    .all(|p| p.quantity.abs() <= lot_size.abs()),
+            ),
+            Err(e) => {
+                warn!(symbol = %sym, error = %e, "Flat re-query failed; treating exchange state as unknown");
+                None
+            }
+        }
+    }
+
+    /// Replace protective SL; on error log + alarm and revert `active_sl`
+    /// to `revert_price` unless the new SL verified resting (id changed).
+    /// Returns true when the attempted price is the live protection.
+    async fn replace_sl_or_alarm(
+        &self,
+        pos: &mut Position,
+        spec: &ContractSpec,
+        target_sl: Decimal,
+        qty: Decimal,
+        tag: &str,
+        revert_price: Decimal,
+    ) -> bool {
+        let old_sl_id = pos.exchange_sl_order_id.clone();
+        match self
+            .execution
+            .replace_protective_sl(pos, spec, target_sl, qty, tag)
+            .await
+        {
+            Ok(()) => true,
+            Err(e) => {
+                let live_price = sl_price_after_replace_error(
+                    &old_sl_id,
+                    &pos.exchange_sl_order_id,
+                    revert_price,
+                    target_sl,
+                );
+                pos.active_sl = live_price;
+                error!(
+                    symbol = %pos.symbol, error = %e, tag,
+                    attempted_sl = %target_sl, live_sl = %live_price,
+                    "ALARM: replace_protective_sl failed; active_sl NOT advanced past verified protection"
+                );
+                self.notifications.emit(
+                    "SYSTEM_ALERT",
+                    pos.symbol.clone(),
+                    Some(pos.position_id),
+                    format!(
+                        "ALARM: SL replace ({tag}) failed on {}: {e}. Live active_sl={} (attempted {}).",
+                        pos.symbol, live_price, target_sl
+                    ),
+                );
+                self.push_live_event(
+                    "guardian",
+                    "danger",
+                    Some(pos.symbol.clone()),
+                    format!("SL replace failed on {} ({tag})", pos.symbol),
+                    format!("{e} | live active_sl={live_price}, attempted={target_sl}"),
+                );
+                live_price == target_sl
+            }
+        }
+    }
+
+    /// Cancel the resting exchange TP1 after an internal partial TP1 fill
+    /// so a stale-quantity TP1 cannot double-close the runner.
+    async fn cancel_resting_exchange_tp1(&self, pos: &mut Position) {
+        if let Some(old_tp1) = pos.exchange_tp1_order_id.take() {
+            match self
+                .exchange
+                .cancel_order(&pos.symbol, &old_tp1, PriorityLevel::P1)
+                .await
+            {
+                Ok(()) => {
+                    pos.tp1_exchange_status = Some("canceled_after_partial_fill".into());
+                }
+                Err(e) => {
+                    error!(symbol = %pos.symbol, tp1 = %old_tp1, error = %e,
+                        "ALARM: failed cancelling resting exchange TP1 after partial TP1 fill; reconciliation must clean");
+                    pos.tp1_exchange_status = Some("cancel_failed".into());
+                    self.notifications.emit(
+                        "SYSTEM_ALERT",
+                        pos.symbol.clone(),
+                        Some(pos.position_id),
+                        format!("ALARM: resting TP1 cancel failed on {} ({old_tp1}): {e}", pos.symbol),
+                    );
+                }
+            }
+        }
+    }
+
     pub async fn run_position_guardian_tick(&self) -> Result<(), DomainError> {
-        let _guard = self.trade_lock.lock().await;
+        self.last_guardian_tick_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let _guard = self.guardian_lock.lock().await;
         let (mode, breaker) = self.refresh_operational_mode(Utc::now());
         let open_syms: Vec<Symbol> = self
             .portfolio
@@ -2389,6 +2948,7 @@ impl EngineRuntime {
                             )
                         };
                         let prio = if sl_hit { PriorityLevel::P0 } else { PriorityLevel::P1 };
+                        let remaining_before = pos.remaining_quantity;
                         let fill_res = if is_shadow {
                             Ok(domain::OrderFill {
                                 client_order_id: format!("SHD_{}", &Uuid::new_v4().simple().to_string()[..16]),
@@ -2401,6 +2961,10 @@ impl EngineRuntime {
                                 fee_usdt: Decimal::ZERO,
                                 status: domain::OrderStatus::Filled,
                                 timestamp: now,
+                                order_type: Some(domain::OrderType::Market),
+                                reduce_only: Some(true),
+                                trigger_price: None,
+                                exchange_algo_id: None,
                             })
                         } else {
                             self.execution
@@ -2416,8 +2980,34 @@ impl EngineRuntime {
                                 .await
                         };
                         if let Ok(fill) = fill_res {
-                            let is_full_close = sl_hit || fill.filled_qty >= pos.remaining_quantity;
-                            if is_full_close {
+                            // Finalize/cancel-all ONLY on a fill covering the
+                            // remaining qty or a flat re-query; intent
+                            // (sl_hit) alone never finalizes a partial fill.
+                            let outcome =
+                                evaluate_close(remaining_before, fill.filled_qty, spec.lot_size);
+                            let flat = if !matches!(outcome, CloseOutcome::FullyClosed)
+                                && !is_shadow
+                                && fill.filled_qty > Decimal::ZERO
+                            {
+                                self.exchange_flat(&sym, spec.lot_size).await
+                            } else {
+                                None
+                            };
+                            let is_full_close = close_may_finalize(&outcome, flat);
+                            if !is_full_close
+                                && matches!(outcome, CloseOutcome::NoFill)
+                            {
+                                error!(symbol = %sym, sl_hit,
+                                    "ALARM: guardian fallback exit filled ZERO; position left open, NOT finalized");
+                                self.notifications.emit(
+                                    "SYSTEM_ALERT", sym.clone(), Some(pos.position_id),
+                                    format!("ALARM: fallback exit on {sym} filled zero; position still open."),
+                                );
+                                if let Err(pe) = self.store.upsert_position(&pos) {
+                                    error!(symbol = %sym, error = %pe, "Failed persisting fallback no-fill position");
+                                }
+                                self.portfolio.write().unwrap().open_positions.insert(sym.clone(), pos);
+                            } else if is_full_close {
                                 if !is_shadow {
                                     let _ = self.exchange.cancel_all_orders(&sym, PriorityLevel::P1).await;
                                 }
@@ -2453,50 +3043,50 @@ impl EngineRuntime {
                                 );
                                 self.persist_risk_state();
                             } else {
-                                // Partial TP1 fill on Micro+/Standard/Institutional: NEVER cancel Hard SL or finalize!
-                                // Record partial close, mark tp1_hit, move SL to break-even (never loosen), and resize SL.
+                                // Partial fill (TP1 or SL): NEVER cancel-all or
+                                // finalize. Record the partial, cancel any
+                                // resting exchange TP1 (stale qty), resize SL.
+                                let is_tp1_partial = tp1_hit_now && !sl_hit;
+                                error!(symbol = %sym, outcome = ?outcome,
+                                    filled = %fill.filled_qty, remaining_before = %remaining_before,
+                                    "ALARM: guardian fallback exit only PARTIALLY filled; position remains open");
+                                self.notifications.emit(
+                                    "SYSTEM_ALERT", sym.clone(), Some(pos.position_id),
+                                    format!("ALARM: fallback exit on {sym} partially filled ({}/{}); runner remains open.", fill.filled_qty, remaining_before),
+                                );
+                                let pre_partial_sl = pos.active_sl;
                                 PositionLifecycleFsm::apply_partial_close(
                                     &mut pos,
                                     fill.filled_qty,
                                     fill.avg_price,
                                     fill.fee_usdt,
-                                    true,
+                                    is_tp1_partial,
                                     false,
                                 );
                                 if !is_shadow {
-                                    if let Some(old_tp1) = pos.exchange_tp1_order_id.take() {
-                                        let _ = self
-                                            .exchange
-                                            .cancel_order(&sym, &old_tp1, PriorityLevel::P1)
-                                            .await;
-                                    }
+                                    self.cancel_resting_exchange_tp1(&mut pos).await;
                                 }
-                                pos.tp_unprotected = false;
-                                pos.tp1_exchange_status = Some("filled".into());
-                                let be_sl = spec.round_price(pos.entry_price);
-                                let tighten_be = match pos.side {
-                                    domain::Side::Long => be_sl > pos.active_sl,
-                                    domain::Side::Short => be_sl < pos.active_sl,
-                                };
-                                if tighten_be {
-                                    pos.active_sl = be_sl;
+                                if is_tp1_partial {
+                                    pos.tp_unprotected = false;
+                                    if pos.tp1_exchange_status.is_none() {
+                                        pos.tp1_exchange_status = Some("filled".into());
+                                    }
+                                    let be_sl = spec.round_price(pos.entry_price);
+                                    let tighten_be = match pos.side {
+                                        domain::Side::Long => be_sl > pos.active_sl,
+                                        domain::Side::Short => be_sl < pos.active_sl,
+                                    };
+                                    if tighten_be {
+                                        pos.active_sl = be_sl;
+                                    }
                                 }
                                 if !is_shadow && pos.remaining_quantity > Decimal::ZERO {
                                     let target_sl = pos.active_sl;
                                     let rem_qty = pos.remaining_quantity;
-                                    if let Err(sl_e) = self
-                                        .execution
-                                        .replace_protective_sl(
-                                            &mut pos,
-                                            &spec,
-                                            target_sl,
-                                            rem_qty,
-                                            "fb_be",
-                                        )
-                                        .await
-                                    {
-                                        error!(symbol = %sym, error = %sl_e, "Failed resizing Hard SL after fallback partial TP1");
-                                    }
+                                    self.replace_sl_or_alarm(
+                                        &mut pos, &spec, target_sl, rem_qty, "fb_be", pre_partial_sl,
+                                    )
+                                    .await;
                                 }
                                 if let Err(pe) = self.store.upsert_position(&pos) {
                                     error!(symbol = %sym, error = %pe, "Failed persisting fallback partial TP1 position");
@@ -2511,7 +3101,11 @@ impl EngineRuntime {
                         } else if let Err(ex_e) = fill_res {
                             let em = ex_e.to_string();
                             if em.contains("-2022") || em.contains("ReduceOnly") {
-                                let _ = self.run_reconciliation().await;
+                                // Cannot call run_reconciliation here: guardian
+                                // holds guardian_lock (re-entrant deadlock).
+                                // Periodic/user-data reconciliation will run.
+                                error!(symbol = %sym, error = %em,
+                                    "ALARM: fallback exit ReduceOnly rejected; reconciliation deferred to periodic/user-data path");
                             }
                         }
                     } else {
@@ -2585,10 +3179,13 @@ impl EngineRuntime {
                     format!("{} -> {} ({})", old_active_sl, new_sl, prot.reason),
                 );
                 if !is_shadow {
-                    let _ = self
-                        .execution
-                        .replace_protective_sl(&mut pos, &spec, new_sl, rem_qty, "trail")
-                        .await;
+                    // On failure active_sl reverts to old_active_sl inside
+                    // the helper; the tightened price is never persisted
+                    // as if it were verified exchange protection.
+                    self.replace_sl_or_alarm(
+                        &mut pos, &spec, new_sl, rem_qty, "trail", old_active_sl,
+                    )
+                    .await;
                 }
             }
 
@@ -2636,6 +3233,7 @@ impl EngineRuntime {
                         pos.tp2_hit = true;
                     }
                     pos.stage = domain::LifecycleStage::PostTp;
+                    let sl_before_promo = pos.active_sl;
                     let locked_sl = profit_protection::promote_runner_stop(
                         &mut pos,
                         mark_px,
@@ -2644,11 +3242,13 @@ impl EngineRuntime {
                         trail_atr_mult,
                     );
                     let rem_qty = pos.remaining_quantity;
-                    if !is_shadow && locked_sl != old_active_sl {
-                        let _ = self
-                            .execution
-                            .replace_protective_sl(&mut pos, &spec, locked_sl, rem_qty, "promo")
-                            .await;
+                    if !is_shadow && locked_sl != sl_before_promo {
+                        // promote_runner_stop already advanced active_sl;
+                        // verify on exchange, revert on failure.
+                        self.replace_sl_or_alarm(
+                            &mut pos, &spec, locked_sl, rem_qty, "promo", sl_before_promo,
+                        )
+                        .await;
                     }
                     let update_body = NotificationService::format_update_report(
                         &pos,
@@ -2695,6 +3295,8 @@ impl EngineRuntime {
                         &pos, close_pct, mark_px, &spec,
                     );
                     let is_windfall = label.contains("Windfall");
+                    let remaining_before = pos.remaining_quantity;
+                    let sl_before_partial = pos.active_sl;
                     let key = format!("tp_{}_{}", pos.position_id.simple(), Uuid::new_v4().simple());
                     let fill_res = if is_shadow {
                         let sim_fee = ((close_qty * mark_px)
@@ -2712,6 +3314,10 @@ impl EngineRuntime {
                             fee_usdt: sim_fee,
                             status: domain::OrderStatus::Filled,
                             timestamp: Utc::now(),
+                            order_type: Some(domain::OrderType::Market),
+                            reduce_only: Some(true),
+                            trigger_price: None,
+                            exchange_algo_id: None,
                         })
                     } else if !is_windfall && !eval_regime.shock_detected {
                         // Calm TP1/TP2 partial exit: try Post-Only Limit (2 bps Maker fee) at top-of-book
@@ -2755,8 +3361,39 @@ impl EngineRuntime {
                             .await
                     };
                     if let Ok(fill) = fill_res {
-                        let is_tp1 = label.contains("TP1");
-                        let is_tp2 = label.contains("TP2");
+                        if fill.filled_qty <= Decimal::ZERO {
+                            // Zero fill must not mark TP1/TP2 hit or finalize.
+                            error!(symbol = %sym, label = %label,
+                                "ALARM: partial-close exit filled ZERO; position unchanged, NOT finalized");
+                            self.notifications.emit(
+                                "SYSTEM_ALERT", sym.clone(), Some(pos.position_id),
+                                format!("ALARM: partial exit ({label}) on {sym} filled zero; position still open."),
+                            );
+                            if let Err(e) = self.store.upsert_position(&pos) {
+                                error!(symbol = %sym, error = %e, "Failed persisting partial no-fill position");
+                            }
+                            self.portfolio.write().unwrap().open_positions.insert(sym, pos);
+                            continue;
+                        }
+                        let outcome =
+                            evaluate_close(remaining_before, fill.filled_qty, spec.lot_size);
+                        let flat = if !matches!(outcome, CloseOutcome::FullyClosed) && !is_shadow {
+                            self.exchange_flat(&sym, spec.lot_size).await
+                        } else {
+                            None
+                        };
+                        let may_finalize = close_may_finalize(&outcome, flat);
+                        if !may_finalize
+                            && matches!(outcome, CloseOutcome::PartiallyClosed { .. })
+                            && fill.filled_qty < close_qty - spec.lot_size.abs()
+                        {
+                            error!(symbol = %sym, filled = %fill.filled_qty, intended = %close_qty,
+                                "ALARM: partial-close under-filled; runner remains open, TP stage not marked complete");
+                        }
+                        let is_tp1 = label.contains("TP1")
+                            && fill.filled_qty >= close_qty - spec.lot_size.abs();
+                        let is_tp2 = label.contains("TP2")
+                            && fill.filled_qty >= close_qty - spec.lot_size.abs();
                         let effective_fee = if fill.fee_usdt > Decimal::ZERO {
                             fill.fee_usdt
                         } else {
@@ -2773,6 +3410,11 @@ impl EngineRuntime {
                             is_tp1,
                             is_tp2,
                         );
+                        if label.contains("TP1") && !is_shadow && !may_finalize {
+                            // Resting exchange TP1 now has stale qty and
+                            // could double-close the runner: cancel it.
+                            self.cancel_resting_exchange_tp1(&mut pos).await;
+                        }
                         if is_windfall {
                             pos.windfall_harvested = true;
                             // Immediately snap ultra-tight 0.45x ATR trailing SL on the runner!
@@ -2802,10 +3444,10 @@ impl EngineRuntime {
                             rem_pct,
                             continuation_score,
                             reversal_score,
-                            if pos.remaining_quantity > Decimal::ZERO {
-                                "Maintain Remaining Position"
-                            } else {
+                            if may_finalize {
                                 "Full Close Completed"
+                            } else {
+                                "Maintain Remaining Position"
                             },
                             sl_mode_label,
                             &note,
@@ -2813,19 +3455,27 @@ impl EngineRuntime {
                         self.notifications
                             .emit("UPDATE", sym.clone(), Some(pos.position_id), body);
 
-                        if pos.remaining_quantity > Decimal::ZERO {
+                        if !may_finalize {
                             let new_sl = pos.active_sl;
                             let rem_qty = pos.remaining_quantity;
                             let tag = if is_windfall { "windfall" } else { "post_tp" };
                             if !is_shadow {
-                                let _ = self
-                                    .execution
-                                    .replace_protective_sl(&mut pos, &spec, new_sl, rem_qty, tag)
-                                    .await;
-                                let _ = self
+                                self.replace_sl_or_alarm(
+                                    &mut pos, &spec, new_sl, rem_qty, tag, sl_before_partial,
+                                )
+                                .await;
+                                if let Err(e) = self
                                     .execution
                                     .install_or_replace_windfall_tp_ceiling(&mut pos, &spec, tag)
-                                    .await;
+                                    .await
+                                {
+                                    error!(symbol = %sym, error = %e,
+                                        "ALARM: windfall TP ceiling install/replace failed after partial close");
+                                    self.notifications.emit(
+                                        "SYSTEM_ALERT", sym.clone(), Some(pos.position_id),
+                                        format!("ALARM: WTP ceiling failed on {sym}: {e}"),
+                                    );
+                                }
                             }
                             if let Err(e) = self.store.upsert_position(&pos) {
                                 error!(symbol = %sym, error = %e, "Failed persisting post-partial-TP position to SQLite");
@@ -2972,12 +3622,13 @@ impl EngineRuntime {
                         let msg = e.to_string();
                         warn!(symbol = %sym, error = %msg, "Partial close exit failed");
                         if msg.contains("-2022") || msg.contains("ReduceOnly") {
-                            info!(symbol = %sym, "Binance -2022 ReduceOnly rejected -> triggering immediate reconciliation");
-                            let _ = self.run_reconciliation().await;
+                            error!(symbol = %sym,
+                                "ALARM: partial exit ReduceOnly rejected; reconciliation deferred (guardian_lock held)");
                         }
                     }
                 }
                 ExitAction::FullClose { mechanism, note } => {
+                    let remaining_before = pos.remaining_quantity;
                     let key = format!("close_{}_{}", pos.position_id.simple(), Uuid::new_v4().simple());
                     let prio = match mechanism {
                         domain::ExitMechanism::HardStopLoss
@@ -3000,6 +3651,10 @@ impl EngineRuntime {
                             fee_usdt: sim_fee,
                             status: domain::OrderStatus::Filled,
                             timestamp: Utc::now(),
+                            order_type: Some(domain::OrderType::Market),
+                            reduce_only: Some(true),
+                            trigger_price: None,
+                            exchange_algo_id: None,
                         })
                     } else if matches!(mechanism, domain::ExitMechanism::StaticR)
                         && !eval_regime.shock_detected
@@ -3043,8 +3698,66 @@ impl EngineRuntime {
                             .await
                     };
                     if let Ok(fill) = fill_res {
+                        // Finalize/cancel-all ONLY when filled >= remaining
+                        // (within a lot) or flat re-query proves closure.
+                        let outcome =
+                            evaluate_close(remaining_before, fill.filled_qty, spec.lot_size);
+                        let flat = if !matches!(outcome, CloseOutcome::FullyClosed)
+                            && !is_shadow
+                            && fill.filled_qty > Decimal::ZERO
+                        {
+                            self.exchange_flat(&sym, spec.lot_size).await
+                        } else {
+                            None
+                        };
+                        if !close_may_finalize(&outcome, flat) {
+                            error!(symbol = %sym, outcome = ?outcome,
+                                filled = %fill.filled_qty, remaining_before = %remaining_before,
+                                mechanism = ?mechanism,
+                                "ALARM: full-close exit did NOT fully fill; position remains open, NOT finalized, orders NOT cancelled");
+                            self.notifications.emit(
+                                "SYSTEM_ALERT", sym.clone(), Some(pos.position_id),
+                                format!(
+                                    "ALARM: full close ({mechanism:?}) on {sym} filled {}/{}; runner remains open with protection intact.",
+                                    fill.filled_qty, remaining_before
+                                ),
+                            );
+                            if fill.filled_qty > Decimal::ZERO {
+                                let fee = if fill.fee_usdt > Decimal::ZERO {
+                                    fill.fee_usdt
+                                } else {
+                                    ((fill.filled_qty * fill.avg_price)
+                                        * self.config.exchange.taker_fee_bps
+                                        / Decimal::new(10_000, 0))
+                                    .round_dp(6)
+                                };
+                                PositionLifecycleFsm::apply_partial_close(
+                                    &mut pos, fill.filled_qty, fill.avg_price, fee, false, false,
+                                );
+                                if !is_shadow && pos.remaining_quantity > Decimal::ZERO {
+                                    let target_sl = pos.active_sl;
+                                    let rem_qty = pos.remaining_quantity;
+                                    self.replace_sl_or_alarm(
+                                        &mut pos, &spec, target_sl, rem_qty,
+                                        "post_partial_full_close", target_sl,
+                                    )
+                                    .await;
+                                }
+                            }
+                            if let Err(e) = self.store.upsert_position(&pos) {
+                                error!(symbol = %sym, error = %e, "Failed persisting under-filled full-close position");
+                            }
+                            self.portfolio.write().unwrap().open_positions.insert(sym, pos);
+                            self.persist_risk_state();
+                            continue;
+                        }
                         if !is_shadow {
-                            let _ = self.exchange.cancel_all_orders(&sym, PriorityLevel::P1).await;
+                            if let Err(e) =
+                                self.exchange.cancel_all_orders(&sym, PriorityLevel::P1).await
+                            {
+                                error!(symbol = %sym, error = %e,
+                                    "ALARM: cancel-all after verified full close failed; reconciliation must clean resting orders");
+                            }
                             // Sync realized funding income paid/earned during position lifetime
                             if let Ok(fund_inc) = self
                                 .exchange
@@ -3238,8 +3951,8 @@ impl EngineRuntime {
                         let msg = e.to_string();
                         warn!(symbol = %sym, error = %msg, "Full close exit failed");
                         if msg.contains("-2022") || msg.contains("ReduceOnly") {
-                            info!(symbol = %sym, "Binance -2022 ReduceOnly rejected -> triggering immediate reconciliation");
-                            let _ = self.run_reconciliation().await;
+                            error!(symbol = %sym,
+                                "ALARM: full exit ReduceOnly rejected; reconciliation deferred (guardian_lock held)");
                         }
                     }
                 }
@@ -3343,7 +4056,9 @@ impl EngineRuntime {
             return Ok(());
         }
 
-        let _guard = self.trade_lock.lock().await;
+        self.last_scan_cycle_ms
+            .store(Utc::now().timestamp_millis(), Ordering::Relaxed);
+        let _guard = self.scan_lock.lock().await;
         // Refresh daily/weekly rollover, CLI kill-switch override, and operational mode EVEN WHEN FLAT!
         let (active_mode, _) = self.refresh_operational_mode(cycle_started);
         let (cap_floor_hit, cap_floor_note) = self.check_insufficient_capital_floor();
@@ -3400,9 +4115,62 @@ impl EngineRuntime {
             }
         }
         let mut candidate_syms = wl_syms;
-        for opp in ranked {
-            if !candidate_syms.contains(&opp.symbol) {
-                candidate_syms.push(opp.symbol);
+        {
+            // Ignition quota in the evaluated mix: guarantee >=2
+            // ignition-lane symbols inside the 8 evaluated slots when
+            // available (anti-starvation), ranked order otherwise.
+            // Lane from the momentum cache filled during deep scan.
+            let ranked_syms: Vec<Symbol> = ranked
+                .into_iter()
+                .map(|opp| opp.symbol)
+                .filter(|sym| !candidate_syms.contains(sym))
+                .collect();
+            let lanes: Vec<(String, momentum::discovery::Lane)> = {
+                let cache = self.momentum_cache.read().unwrap();
+                ranked_syms
+                    .iter()
+                    .map(|sym| {
+                        let lane = match cache.get(sym) {
+                            Some(snap)
+                                if snap.class == momentum::MomentumClass::Early
+                                    || snap.velocity_atr >= 1.0 =>
+                            {
+                                momentum::discovery::Lane::Ignition
+                            }
+                            Some(snap)
+                                if snap.class == momentum::MomentumClass::Established =>
+                            {
+                                momentum::discovery::Lane::Established
+                            }
+                            _ => momentum::discovery::Lane::Liquidity,
+                        };
+                        (sym.as_str().to_string(), lane)
+                    })
+                    .collect()
+            };
+            let mix = evaluated_mix_order(&lanes, 8, 2);
+            info!(
+                cycle_id,
+                evaluated_mix = ?mix,
+                ignition_in_mix = lanes
+                    .iter()
+                    .filter(|(sym, lane)| {
+                        *lane == momentum::discovery::Lane::Ignition && mix.contains(sym)
+                    })
+                    .count(),
+                "Evaluated mix with ignition quota (min 2 of 8)"
+            );
+            for sym_s in &mix {
+                let sym = Symbol::new(sym_s.clone());
+                if !candidate_syms.contains(&sym) {
+                    candidate_syms.push(sym);
+                }
+            }
+            // Preserve the rest as fallback beyond the evaluated cap.
+            for sym in ranked_syms {
+                if !candidate_syms.contains(&sym) {
+                    candidate_syms.push(sym);
+                }
             }
         }
 
@@ -3577,7 +4345,71 @@ impl EngineRuntime {
                 prediction: &analysis.prediction,
                 signal_half_life_secs: self.config.risk.signal_half_life_secs,
             };
-            let signal = triggered_pullback.or_else(|| {
+            // Adaptive Momentum entries drive first ONLY when
+            // momentum_entries_enabled (default false — safety gate,
+            // backtest Run3 no gross edge): classifier + three setups on
+            // closed bars are always evaluated/logged; when disabled the
+            // signal is shadow-logged and legacy suite runs unaffected.
+            // When enabled, legacy is fallback only when no momentum
+            // setup triggers (documented in momentum_wiring).
+            let momentum_signal = {
+                let now_ms = Utc::now().timestamp_millis();
+                match momentum_wiring::evaluate_momentum_entries(&sym, &m5_candles, now_ms) {
+                    Some(outcome) => {
+                        info!(
+                            symbol = %sym,
+                            momentum_stage = outcome.class.as_str(),
+                            momentum_side = ?outcome.side,
+                            momentum_setup = outcome.signal.as_ref().map(|s| s.setup.as_str()),
+                            momentum_rejections = ?outcome.rejections.iter().map(|(k, r)| format!("{}:{}", k.as_str(), r)).collect::<Vec<_>>(),
+                            "Momentum entry evaluation"
+                        );
+                        outcome.signal.and_then(|entry| {
+                            // Safety gate (default off, backtest Run3 no
+                            // gross edge): shadow-log the would-be signal,
+                            // never execute, legacy fallback runs as if
+                            // momentum had not triggered. Dedup/cooldown
+                            // state is not consumed by shadow signals.
+                            if !self.config.engine.momentum_entries_enabled {
+                                info!(
+                                    symbol = %sym,
+                                    momentum_shadow = true,
+                                    momentum_setup = entry.setup.as_str(),
+                                    momentum_side = ?entry.side,
+                                    signal_id = %entry.signal_id,
+                                    "Momentum signal shadow-logged (momentum_entries_enabled=false, no execution)"
+                                );
+                                return None;
+                            }
+                            let cooldown_ok = self.momentum_cooldowns.read().unwrap().check(
+                                sym.as_str(),
+                                entry.side,
+                                entry.setup,
+                                now_ms,
+                                0.0,
+                            );
+                            if let Err(reason) = cooldown_ok {
+                                info!(symbol = %sym, no_trade_reason = reason.as_str(), "Momentum setup in cooldown");
+                                return None;
+                            }
+                            match self.momentum_dedup.write().unwrap().admit(&entry, now_ms) {
+                                Ok(()) => Some(momentum_wiring::momentum_strategy_signal(
+                                    &sym,
+                                    &entry,
+                                    analysis.regime.regime,
+                                    Utc::now(),
+                                )),
+                                Err(reason) => {
+                                    info!(symbol = %sym, no_trade_reason = reason.as_str(), signal_id = %entry.signal_id, "Momentum signal deduped");
+                                    None
+                                }
+                            }
+                        })
+                    }
+                    None => None,
+                }
+            };
+            let signal = triggered_pullback.or(momentum_signal).or_else(|| {
                 let learning_guard = self.learning.read().unwrap();
                 let evo_guard = self.evolution.read().unwrap();
                 let strat_guard = self.strategies.read().unwrap();
@@ -3709,11 +4541,8 @@ impl EngineRuntime {
                 .and_then(|s| s.derivatives.latest())
                 .map(|d| (d.next_funding_time - Utc::now()).num_seconds());
 
-            // Setup cooldown gate: a setup that already aborted deterministically
-            // (stale signal, min-notional, internal sizing rejection) is not
-            // re-evaluated until its backoff expires. Without this, internal
-            // risk-gateway rejections looped every scan cycle (XLM 989x,
-            // AAVE 1167x, SOL 532x on 2026-12-21/22).
+            // v12 setup cooldown gate: deterministic aborts (stale, min-notional,
+            // internal sizing rejection) are not re-evaluated until backoff expires.
             if let Some(sig_ref) = signal.as_ref() {
                 let fp = SetupFingerprint::from_setup(
                     &sym,
@@ -3803,6 +4632,72 @@ impl EngineRuntime {
                 continue;
             };
 
+            // Momentum stage for this candidate (tournament multiplier +
+            // exhausted no-chase). Range/reversal setups may trade
+            // counter to an exhausted move; trend setups may not chase it.
+            let momentum_snap = self.momentum_snapshot(&sym);
+            if let Some(snap) = momentum_snap {
+                let aligned = snap.side == Some(sig.side);
+                info!(
+                    symbol = %sym, strategy = %sig.strategy_id,
+                    momentum_stage = snap.class.as_str(), aligned,
+                    no_trade_reason = if snap.class == momentum::MomentumClass::Exhausted && aligned {
+                        momentum::NoTradeReason::ExhaustedNoChase.as_str()
+                    } else {
+                        "none"
+                    },
+                    "Momentum classification (tournament candidate)"
+                );
+                if snap.class == momentum::MomentumClass::Exhausted
+                    && aligned
+                    && !is_range_or_reversal_strategy(&sig.strategy_id)
+                {
+                    trace.terminal_stage = "momentum".into();
+                    trace.decision_reason_code =
+                        Some(ObsNoTradeReason::MomentumExhausted.code().into());
+                    trace.decision_explanation = Some(format!(
+                        "exhausted momentum aligned with {:?}; chase entry blocked ({})",
+                        sig.side,
+                        momentum::NoTradeReason::ExhaustedNoChase.as_str()
+                    ));
+                    evaluations.push(trace);
+                    continue;
+                }
+            }
+
+            // Sizing-feasibility pre-check per (symbol, side, setup)
+            // before tournament, with cached rejections.
+            {
+                let friction_bps = maker_bps
+                    + taker_bps
+                    + analysis.liquidity.spread_bps
+                    + analysis.liquidity.effective_slippage_bps();
+                if let Err(code) = self.sizing_feasibility_gate(
+                    &sym,
+                    sig.side,
+                    &sig.strategy_id,
+                    sig.entry_price,
+                    sig.suggested_hard_sl,
+                    &spec,
+                    live_eq_now,
+                    &cap_prof,
+                    friction_bps,
+                ) {
+                    trace.terminal_stage = "sizing_feasibility".into();
+                    trace.decision_reason_code =
+                        Some(ObsNoTradeReason::MinNotionalExceedsRisk.code().into());
+                    trace.decision_explanation =
+                        Some(format!("sizing feasibility rejected setup: {code}"));
+                    info!(
+                        symbol = %sym, strategy = %sig.strategy_id, reason = %code,
+                        no_trade_reason = ObsNoTradeReason::MinNotionalExceedsRisk.code(),
+                        "Sizing feasibility pre-check rejected tournament candidate"
+                    );
+                    evaluations.push(trace);
+                    continue;
+                }
+            }
+
             let raw_win_prob = match sig.side {
                 domain::Side::Long => analysis.prediction.scenarios.bullish_continuation,
                 domain::Side::Short => analysis.prediction.scenarios.bearish_reversal,
@@ -3860,11 +4755,14 @@ impl EngineRuntime {
 
             trace.risk_approved = Some(approval.approved);
             if !approval.approved {
-                let rej = approval.rejection_reason.unwrap_or_default();
-                // Deterministic internal rejections (sizing below contract
-                // minimum) will repeat identically next cycle; feed them into
-                // the same setup_guard backoff as stale-signal aborts.
-                if rej.contains("min_notional") || rej.contains("contract spec") {
+                // v12: sizing/min-notional rejections engage setup_guard backoff
+                // instead of re-evaluating the identical setup every cycle.
+                let rej_probe = approval.rejection_reason.clone().unwrap_or_default();
+                if rej_probe.contains("min_notional")
+                    || rej_probe.contains("contract spec")
+                    || rej_probe.to_lowercase().contains("sizing")
+                    || rej_probe.to_lowercase().contains("quantity")
+                {
                     let fp = SetupFingerprint::from_setup(
                         &sym,
                         sig.side,
@@ -3876,11 +4774,12 @@ impl EngineRuntime {
                     self.setup_guard.write().unwrap().record_abort(
                         &fp,
                         "internal_sizing_reject",
-                        &rej,
+                        &rej_probe,
                         false,
                         Utc::now(),
                     );
                 }
+                let rej = approval.rejection_reason.unwrap_or_default();
                 trace.terminal_stage = "risk".into();
                 trace.risk_rejection_reason = Some(rej.clone());
                 if sig.confidence_0_100 >= 55.0 {
@@ -3906,7 +4805,24 @@ impl EngineRuntime {
             }
 
             let Some(sizing) = approval.sizing else {
+                // v12: approved-but-unsized is a sizing rejection; cool the setup down.
+                let fp = SetupFingerprint::from_setup(
+                    &sym,
+                    sig.side,
+                    &sig.strategy_id,
+                    analysis.regime.regime,
+                    sig.entry_price,
+                    sig.suggested_hard_sl,
+                );
+                self.setup_guard.write().unwrap().record_abort(
+                    &fp,
+                    "SIZING_REJECTED",
+                    "approval without sizing plan",
+                    false,
+                    Utc::now(),
+                );
                 trace.terminal_stage = "risk".into();
+                trace.risk_rejection_reason = Some("SIZING_REJECTED".into());
                 evaluations.push(trace);
                 continue;
             };
@@ -3927,6 +4843,59 @@ impl EngineRuntime {
                 win_prob,
                 rt_cost_bps,
             );
+            // Negative-EV hard gate (decision::ranking): a candidate with
+            // non-positive net EV after SL-normalized costs never enters
+            // the tournament, however high its fused score. The plan EV
+            // (fat-tail legs) must also be positive.
+            let ranking_inputs = RankingInputs {
+                side: sig.side,
+                p_win: win_prob,
+                rr: plan.expected_rr.to_f64().unwrap_or(0.0),
+                sl_dist_bps: sl_dist_bps.unwrap_or(0.0),
+                maker_fee_bps: maker_bps,
+                taker_fee_bps: taker_bps,
+                spread_bps: analysis.liquidity.spread_bps,
+                slippage_bps: analysis.liquidity.effective_slippage_bps(),
+                funding_rate_bps: analysis.derivatives.funding_rate_bps,
+                funding_intervals: 1.0,
+                stage: momentum_snap
+                    .map(|snap| ranking_stage(snap.class))
+                    .unwrap_or(RankingStage::Unknown),
+                extension_atr: momentum_snap.map(|snap| snap.extension_atr).unwrap_or(0.0),
+                liquidity_quality: (1.0
+                    - (analysis.liquidity.spread_bps / 50.0).clamp(0.0, 1.0))
+                .clamp(0.0, 1.0),
+                correlation_penalty: 0.0,
+                uncertainty: analysis.prediction.uncertainty_score,
+                data_stale: false,
+                session_weight,
+                symbol_weight,
+            };
+            let (ev_verdict, ev_breakdown) = ev_gate(&ranking_inputs, 0.0);
+            let ranking_net_ev = ev_breakdown.map(|b| b.net_ev_r);
+            if !ev_verdict.allows_execution() || net_ev_r <= 0.0 {
+                let reason_code = if ev_verdict.allows_execution() {
+                    ObsNoTradeReason::NegativeEv.code()
+                } else {
+                    ev_verdict.reason_code()
+                };
+                info!(
+                    symbol = %sym, strategy = %sig.strategy_id,
+                    plan_net_ev_r = net_ev_r, ranking_net_ev_r = ?ranking_net_ev,
+                    verdict = ?ev_verdict,
+                    no_trade_reason = ObsNoTradeReason::NegativeEv.code(),
+                    "Negative-EV gate rejected tournament candidate"
+                );
+                trace.terminal_stage = "ev_gate".into();
+                trace.decision_reason_code = Some(reason_code.into());
+                trace.decision_explanation = Some(format!(
+                    "net EV gate: plan {net_ev_r:.3}R, ranking {:?}R, verdict {ev_verdict:?}",
+                    ranking_net_ev
+                ));
+                trace.net_ev_r = Some(net_ev_r);
+                evaluations.push(trace);
+                continue;
+            }
             let signed_alpha = match sig.side {
                 domain::Side::Long => analysis.alpha_vs_btc.residual_alpha_5m_pct,
                 domain::Side::Short => -analysis.alpha_vs_btc.residual_alpha_5m_pct,
@@ -3941,13 +4910,19 @@ impl EngineRuntime {
             let grade_mult = sig.setup_grade.tournament_multiplier();
             let consensus_mult =
                 1.0 + (sig.consensus_count.saturating_sub(1).min(2) as f64) * 0.04;
+            let stage_mult = momentum_snap
+                .map(|snap| {
+                    stage_tournament_multiplier(snap.class, snap.side == Some(sig.side))
+                })
+                .unwrap_or(1.0);
             let tournament_score = raw_t_score
                 * session_weight
                 * symbol_weight
                 * alpha_mult
                 * funding_mult
                 * grade_mult
-                * consensus_mult;
+                * consensus_mult
+                * stage_mult;
 
             trace.net_ev_r = Some(net_ev_r);
             trace.tournament_score = Some(tournament_score);
@@ -4055,6 +5030,30 @@ impl EngineRuntime {
 
             // Shadow Virtual Portfolio: simulate realistic live-data entry & open a virtual Position
             if self.config.engine.mode == domain::ExecutionMode::Shadow {
+                // Shadow parity: run the same setup_guard cooldown check
+                // the live path runs immediately before entry, so shadow
+                // results stay comparable to live.
+                let shadow_fp = SetupFingerprint::from_setup(
+                    &sym,
+                    sig.side,
+                    &sig.strategy_id,
+                    analysis.regime.regime,
+                    sig.entry_price,
+                    sig.suggested_hard_sl,
+                );
+                if let Some((rem_secs, cd_reason)) = self
+                    .setup_guard
+                    .write()
+                    .unwrap()
+                    .check_cooldown(&shadow_fp, Utc::now())
+                {
+                    evaluations[eval_idx].terminal_stage = "setup_cooldown".into();
+                    evaluations[eval_idx].execution_outcome = Some(format!(
+                        "shadow setup_cooldown ({rem_secs}s left): {cd_reason} [shadow_parity=setup_guard_checked]"
+                    ));
+                    tournament_rows[rank_idx].outcome = "setup_cooldown".into();
+                    continue;
+                }
                 let routing = decide_entry_order_routing(
                     &sig.strategy_id,
                     analysis.liquidity.spread_bps,
@@ -4122,6 +5121,8 @@ impl EngineRuntime {
                     explanation: note.clone(),
                     evidence_json: serde_json::json!({
                         "shadow_virtual": true,
+                        "shadow_parity": "setup_guard_checked",
+                        "comparable_to_live": true,
                         "tournament_rank": rank_idx + 1,
                         "position_id": pos.position_id,
                         "side": sig.side,
@@ -4208,7 +5209,8 @@ impl EngineRuntime {
                 let prof = resolve_capital_profile(eq_now, &self.config.risk);
                 (eq_now, prof.max_affordable_notional_usdt)
             };
-            let key = format!("ent_{}_{}", sym, Uuid::new_v4().simple());
+            let intent_bucket = Utc::now().timestamp() / 900;
+            let key = format!("ent_{}_{}", setup_fp.compact_key(), intent_bucket);
             match self
                 .execution
                 .execute_entry_with_hard_sl_book_checked(
@@ -4619,6 +5621,19 @@ impl EngineRuntime {
             .collect()
     }
 
+    /// Liveness: guardian/scan heartbeats must be recent once the engine has
+    /// been up long enough for both loops to have ticked. A hung loop is
+    /// unhealthy, never silently "quiet market".
+    fn heartbeats_fresh(&self) -> bool {
+        let now_ms = Utc::now().timestamp_millis();
+        if now_ms - self.started_at.timestamp_millis() < 60_000 {
+            return true;
+        }
+        let guardian_age = now_ms - self.last_guardian_tick_ms.load(Ordering::Relaxed);
+        let scan_age = now_ms - self.last_scan_cycle_ms.load(Ordering::Relaxed);
+        guardian_age < 30_000 && scan_age < 120_000
+    }
+
     pub fn system_health(&self) -> SystemHealthReport {
         let res = self.resource_guardian.write().unwrap().sample();
         let sqlite_ok = self.store.health_check().is_ok();
@@ -4630,7 +5645,10 @@ impl EngineRuntime {
         };
         let capital_profile = resolve_capital_profile(equity_usdt, &self.config.risk);
         SystemHealthReport {
-            healthy: sqlite_ok && clock_healthy && !risk.is_kill_switch_active(),
+            healthy: sqlite_ok
+                && clock_healthy
+                && !risk.is_kill_switch_active()
+                && self.heartbeats_fresh(),
             engine_name: self.config.engine.name.clone(),
             execution_mode: self.config.engine.mode,
             operational_mode: risk.mode(),
@@ -5754,5 +6772,124 @@ impl EngineRuntime {
         }
 
         handles
+    }
+}
+
+#[cfg(test)]
+mod runtime_wiring_tests {
+    use super::*;
+
+    fn dec(v: i64) -> Decimal {
+        Decimal::new(v, 0)
+    }
+
+    #[test]
+    fn tradfi_gate_respects_config() {
+        assert!(tradfi_scan_blocked(true, false));
+        assert!(!tradfi_scan_blocked(true, true));
+        assert!(!tradfi_scan_blocked(false, false));
+        assert!(!tradfi_scan_blocked(false, true));
+    }
+
+    #[test]
+    fn close_finalize_only_on_full_fill_or_flat_requery() {
+        let lot = Decimal::new(1, 3);
+        assert!(close_may_finalize(
+            &evaluate_close(dec(10), dec(10), lot),
+            None
+        ));
+        // Partial fill, exchange still open / unknown: never finalize.
+        assert!(!close_may_finalize(
+            &evaluate_close(dec(10), dec(4), lot),
+            Some(false)
+        ));
+        assert!(!close_may_finalize(
+            &evaluate_close(dec(10), dec(4), lot),
+            None
+        ));
+        // Partial reported fill but flat re-query: finalize.
+        assert!(close_may_finalize(
+            &evaluate_close(dec(10), dec(4), lot),
+            Some(true)
+        ));
+        // No fill never finalizes here, even if flat (reconciliation owns it).
+        assert!(!close_may_finalize(
+            &evaluate_close(dec(10), Decimal::ZERO, lot),
+            Some(true)
+        ));
+        // Dust remainder within one lot counts as fully closed.
+        assert!(close_may_finalize(
+            &evaluate_close(dec(10), Decimal::new(9999, 3), lot),
+            None
+        ));
+    }
+
+    #[test]
+    fn sl_reverts_on_replace_error_unless_new_sl_verified() {
+        let old = Some("HSL_old".to_string());
+        // Install failed: id unchanged -> revert to old price.
+        assert_eq!(
+            sl_price_after_replace_error(&old, &old, dec(90), dec(95)),
+            dec(90)
+        );
+        // New SL verified, old-cancel failed: attempted price stands.
+        assert_eq!(
+            sl_price_after_replace_error(&old, &Some("HSL_new".into()), dec(90), dec(95)),
+            dec(95)
+        );
+        // No id at all: revert.
+        assert_eq!(
+            sl_price_after_replace_error(&None, &None, dec(90), dec(95)),
+            dec(90)
+        );
+    }
+
+    #[test]
+    fn bootstrap_merge_never_resets_anchors_to_balance() {
+        let now = Utc::now();
+        let mut anchors = domain::DrawdownAnchors::new(dec(1000), now);
+        // Balance dropped to 700 (drawdown): peak/day/week stay at 1000.
+        let (peak, day, week) = merge_bootstrap_anchors(&mut anchors, dec(700), now);
+        assert_eq!(peak, dec(1000));
+        assert_eq!(day, dec(1000));
+        assert_eq!(week, dec(1000));
+        // New high raises only the peak.
+        let (peak, day, week) = merge_bootstrap_anchors(&mut anchors, dec(1200), now);
+        assert_eq!(peak, dec(1200));
+        assert_eq!(day, dec(1000));
+        assert_eq!(week, dec(1000));
+    }
+
+    #[test]
+    fn stage_multiplier_blocks_aligned_exhaustion_only() {
+        use momentum::MomentumClass::*;
+        assert!(stage_tournament_multiplier(Exhausted, true) < 0.5);
+        assert_eq!(stage_tournament_multiplier(Exhausted, false), 1.0);
+        assert!(stage_tournament_multiplier(Early, true) > 1.0);
+        assert!(stage_tournament_multiplier(Established, true) > 1.0);
+        assert!(stage_tournament_multiplier(None, true) < 1.0);
+        assert_eq!(ranking_stage(Exhausted), RankingStage::Exhausted);
+        assert_eq!(ranking_stage(None), RankingStage::Unknown);
+    }
+
+    #[test]
+    fn evaluated_mix_guarantees_ignition_slots() {
+        use momentum::discovery::Lane::*;
+        let ranked: Vec<(String, momentum::discovery::Lane)> = vec![
+            ("A".into(), Liquidity),
+            ("B".into(), Liquidity),
+            ("C".into(), Liquidity),
+            ("D".into(), Liquidity),
+            ("E".into(), Liquidity),
+            ("F".into(), Liquidity),
+            ("G".into(), Liquidity),
+            ("H".into(), Liquidity),
+            ("IGN1".into(), Ignition),
+            ("IGN2".into(), Ignition),
+        ];
+        let mix = evaluated_mix_order(&ranked, 8, 2);
+        assert_eq!(mix.len(), 8);
+        assert!(mix.contains(&"IGN1".to_string()));
+        assert!(mix.contains(&"IGN2".to_string()));
     }
 }

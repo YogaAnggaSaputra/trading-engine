@@ -22,6 +22,7 @@ exit-intelligence.workspace = true
 liquidity.workspace = true
 market-data.workspace = true
 market-structure.workspace = true
+momentum.workspace = true
 notification.workspace = true
 observability.workspace = true
 opportunity.workspace = true

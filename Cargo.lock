@@ -656,6 +656,7 @@ dependencies = [
  "clap",
  "domain",
  "exchange-adapter",
+ "execution",
  "persistence",
  "rust_decimal",
  "security",
@@ -969,6 +970,7 @@ dependencies = [
  "chrono",
  "domain",
  "market-structure",
+ "momentum",
  "order-flow",
  "quantitative",
  "regime",
@@ -1031,6 +1033,7 @@ dependencies = [
 name = "execution"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "domain",
  "exchange-adapter",
@@ -1855,6 +1858,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "momentum"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "domain",
+ "rust_decimal",
+]
+
+[[package]]
 name = "nalgebra"
 version = "0.33.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2030,8 +2042,10 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 name = "opportunity"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "domain",
  "liquidity",
+ "momentum",
  "prediction",
  "rust_decimal",
  "serde",
@@ -2675,6 +2689,7 @@ dependencies = [
  "liquidity",
  "market-data",
  "market-structure",
+ "momentum",
  "notification",
  "observability",
  "opportunity",
@@ -2865,6 +2880,7 @@ dependencies = [
  "persistence",
  "resource-guardian",
  "risk",
+ "rust_decimal",
  "serde",
  "tracing",
  "utoipa",
@@ -3099,6 +3115,7 @@ dependencies = [
  "domain",
  "liquidity",
  "market-structure",
+ "momentum",
  "order-flow",
  "prediction",
  "quantitative",

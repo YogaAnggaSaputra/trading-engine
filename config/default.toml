@@ -4,6 +4,9 @@
 [engine]
 name = "autonomous-quant-futures-engine"
 mode = "paper" # paper | shadow | live (live requires passing validation & crisis checks)
+# Safety gate: momentum evaluated/logged as shadow only, no execution
+# (backtest Run3: no gross edge). Legacy entries unaffected.
+momentum_entries_enabled = false
 initial_equity_usdt = "10000"
 scan_interval_ms = 5000
 position_guardian_interval_ms = 500
@@ -12,6 +15,12 @@ stale_data_max_age_ms = 10000
 max_clock_drift_ms = 1000
 max_network_latency_ms = 1500
 rayon_threads = 1 # Keep at 1-2 to preserve CPU headroom on 2-core VPS
+# Previously hidden code defaults, now explicit:
+guardian_stale_mark_max_age_ms = 10000
+setup_abort_backoff_secs = [30, 60, 120, 300]
+setup_max_ttl_secs = 900
+setup_sustained_invalid_ticks = 3
+min_notional_price_buffer_bps = "15"
 
 [exchange]
 name = "binance_futures"
@@ -30,6 +39,8 @@ use_exchange_side_hard_sl = true
 default_trigger_type = "MARK_PRICE"
 # Empty = 100% Pure Market-Driven (in Paper mode, auto-seeds 5 synthetic pairs; in Shadow/Live, scans all active Binance Futures fairly)
 universe = []
+# TradFi (tokenized equity) perps: opt-in only, requires signed Binance TradFi agreement.
+allow_tradfi_perpetuals = false
 
 [scanner]
 broad_limit = 500
@@ -61,6 +72,7 @@ max_uncertainty_for_entry = 0.45
 min_net_rr_ratio = "1.5"
 signal_half_life_secs = 900
 kill_switch_enabled = false
+# true = start in Emergency, no new entries (RiskGateway). DB override is separate.
 
 [storage]
 sqlite_path = "data/engine.db"
@@ -86,9 +98,16 @@ bind_addr = "127.0.0.1:8080"
 enable_openapi = true
 hmac_window_secs = 60
 rate_limit_rpm = 120
+enable_observatory_ui = true
 # Tokens are loaded from environment or hashed config; never store exchange secrets here
 
 [notification]
 enabled = true
 webhook_url = ""
 store_in_db = true
+
+[protection]
+# Bounded resting-order verification + emergency close (Phase 1).
+verify_max_attempts = 3
+verify_backoff_ms = [250, 500, 1000]
+emergency_close_max_attempts = 3

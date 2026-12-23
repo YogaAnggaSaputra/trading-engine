@@ -2,6 +2,7 @@ use crate::types::ExecutionMode;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use chrono::{DateTime, Datelike, Utc};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineConfig {
@@ -13,6 +14,86 @@ pub struct EngineConfig {
     pub resources: ResourceBudgetSection,
     pub api: ApiSection,
     pub notification: NotificationSection,
+    #[serde(default)]
+    pub protection: ProtectionSection,
+}
+
+/// Bounded exchange-protection verification / emergency-close policy.
+/// Defaults = 3 attempts, 250/500/1000ms backoff (Phase 1 design).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtectionSection {
+    #[serde(default = "default_protection_attempts")]
+    pub verify_max_attempts: u32,
+    #[serde(default = "default_protection_backoff_ms")]
+    pub verify_backoff_ms: Vec<u64>,
+    #[serde(default = "default_protection_attempts")]
+    pub emergency_close_max_attempts: u32,
+}
+impl Default for ProtectionSection {
+    fn default() -> Self { Self { verify_max_attempts: default_protection_attempts(), verify_backoff_ms: default_protection_backoff_ms(), emergency_close_max_attempts: default_protection_attempts() } }
+}
+fn default_protection_attempts() -> u32 { 3 }
+fn default_protection_backoff_ms() -> Vec<u64> { vec![250, 500, 1000] }
+impl ProtectionSection {
+    /// Backoff before retry `attempt` (1-based retry index), clamped to last.
+    pub fn backoff_for_retry(&self, retry: u32) -> u64 {
+        if self.verify_backoff_ms.is_empty() { return 250; }
+        let idx = (retry.saturating_sub(1) as usize).min(self.verify_backoff_ms.len() - 1);
+        self.verify_backoff_ms[idx]
+    }
+}
+
+/// Persisted drawdown anchors. Restart / balance sync must MERGE into
+/// these, never reset them to current balance (that masks drawdown).
+/// Persistence: JSON under system_state key `drawdown_anchors_v1`
+/// (runtime wiring: load before bootstrap balance sync, save after merge
+/// and on persist_risk_state; external transfers adjust anchors).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DrawdownAnchors {
+    pub peak_equity_usdt: Decimal,
+    pub day_start_equity_usdt: Decimal,
+    pub week_start_equity_usdt: Decimal,
+    pub day_key: String,
+    pub week_key: String,
+    pub updated_at: DateTime<Utc>,
+}
+pub const DRAWDOWN_ANCHORS_STATE_KEY: &str = "drawdown_anchors_v1";
+impl DrawdownAnchors {
+    pub fn new(balance: Decimal, now: DateTime<Utc>) -> Self {
+        Self { peak_equity_usdt: balance, day_start_equity_usdt: balance, week_start_equity_usdt: balance,
+            day_key: Self::day_key(now), week_key: Self::week_key(now), updated_at: now }
+    }
+    pub fn day_key(now: DateTime<Utc>) -> String { now.format("%Y-%m-%d").to_string() }
+    pub fn week_key(now: DateTime<Utc>) -> String { format!("{}-W{:02}", now.iso_week().year(), now.iso_week().week()) }
+    pub fn to_json(&self) -> Result<String, crate::DomainError> {
+        serde_json::to_string(self).map_err(|e| crate::DomainError::Config(format!("drawdown anchors serialize: {e}")))
+    }
+    pub fn from_json(raw: &str) -> Result<Self, crate::DomainError> {
+        serde_json::from_str(raw).map_err(|e| crate::DomainError::Config(format!("drawdown anchors parse: {e}")))
+    }
+    /// Merge a balance observation. `external_transfer` = net deposits(+)
+    /// / withdrawals(-) since anchors were set; anchors shift by it so a
+    /// deposit cannot mask drawdown nor a withdrawal fake one. Day/week
+    /// anchors roll ONLY on calendar key change. Peak never decreases
+    /// (except transfer adjustment). Returns true if anchors changed.
+    pub fn merge_balance(&mut self, balance: Decimal, external_transfer: Decimal, now: DateTime<Utc>) -> bool {
+        let before = self.clone();
+        if external_transfer != Decimal::ZERO {
+            self.peak_equity_usdt = (self.peak_equity_usdt + external_transfer).max(Decimal::ZERO);
+            self.day_start_equity_usdt = (self.day_start_equity_usdt + external_transfer).max(Decimal::ZERO);
+            self.week_start_equity_usdt = (self.week_start_equity_usdt + external_transfer).max(Decimal::ZERO);
+        }
+        if self.peak_equity_usdt <= Decimal::ZERO { self.peak_equity_usdt = balance; }
+        if self.day_key != Self::day_key(now) || self.day_start_equity_usdt <= Decimal::ZERO {
+            self.day_key = Self::day_key(now); self.day_start_equity_usdt = balance;
+        }
+        if self.week_key != Self::week_key(now) || self.week_start_equity_usdt <= Decimal::ZERO {
+            self.week_key = Self::week_key(now); self.week_start_equity_usdt = balance;
+        }
+        if balance > self.peak_equity_usdt { self.peak_equity_usdt = balance; }
+        self.updated_at = now;
+        *self != before
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -44,6 +125,12 @@ pub struct EngineSection {
     /// Small live-price drift buffer (bps) added above contract `min_notional` before sending order (Task B4).
     #[serde(default = "default_min_notional_buffer_bps")]
     pub min_notional_price_buffer_bps: Decimal,
+    /// Safety gate for Adaptive Momentum entries. Default FALSE: backtest
+    /// Run3 found no gross edge, so momentum is evaluated and logged as
+    /// shadow only (no execution, legacy suite unaffected) until fresh
+    /// out-of-sample/paper evidence justifies enabling. Absent key = false.
+    #[serde(default)]
+    pub momentum_entries_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,9 +151,12 @@ pub struct ExchangeSection {
     pub default_trigger_type: String,
     #[serde(default)]
     pub universe: Vec<String>,
-    /// Allow Binance `TRADIFI_PERPETUAL` contracts (tokenized equities/ETFs such as SOXLUSDT).
-    /// Defaults to `true` for backward compatibility; set `false` for pure 24/7 crypto futures.
-    #[serde(default = "default_true")]
+    /// Allow Binance `TRADIFI_PERPETUAL` contracts (tokenized equities/ETFs).
+    /// Default `false` (pure crypto; matches historical runtime exclusion).
+    /// `true` only includes them in contract specs AND requires the runtime
+    /// scan gate to honour this flag plus a signed TradFi agreement on the
+    /// Binance account, otherwise orders will be rejected by the exchange.
+    #[serde(default)]
     pub allow_tradfi_perpetuals: bool,
 }
 
@@ -120,6 +210,9 @@ pub struct RiskHardLimits {
     pub max_uncertainty_for_entry: f64,
     pub min_net_rr_ratio: Decimal,
     pub signal_half_life_secs: i64,
+    /// Startup kill switch: true = RiskGateway starts in Emergency and no
+    /// new entries are approved (daemon also logs it loudly). Runtime DB
+    /// override (`kill_switch_override`) is separate and can re-activate it.
     pub kill_switch_enabled: bool,
 }
 
@@ -204,27 +297,178 @@ impl EngineConfig {
     }
 
     pub fn validate(&self) -> Result<(), crate::DomainError> {
-        if self.risk.max_risk_per_trade_pct <= Decimal::ZERO
-            || self.risk.max_risk_per_trade_pct > Decimal::new(5, 0)
+        fn err(msg: impl Into<String>) -> crate::DomainError {
+            crate::DomainError::Config(msg.into())
+        }
+        let e = &self.engine;
+        let x = &self.exchange;
+        let sc = &self.scanner;
+        let r = &self.risk;
+        // Engine intervals / timing: all strictly positive.
+        if e.initial_equity_usdt <= Decimal::ZERO { return Err(err("initial_equity_usdt must be > 0")); }
+        if e.scan_interval_ms == 0 || e.position_guardian_interval_ms == 0 || e.reconciliation_interval_secs == 0 {
+            return Err(err("scan/guardian/reconciliation intervals must be > 0"));
+        }
+        if e.stale_data_max_age_ms <= 0 || e.guardian_stale_mark_max_age_ms <= 0 {
+            return Err(err("stale_data_max_age_ms and guardian_stale_mark_max_age_ms must be > 0"));
+        }
+        if e.max_clock_drift_ms < 0 || e.max_network_latency_ms == 0 {
+            return Err(err("max_clock_drift_ms must be >= 0 and max_network_latency_ms > 0"));
+        }
+        if e.rayon_threads == 0 || e.rayon_threads > 4 {
+            return Err(err("rayon_threads must be between 1 and 4 for VPS safety"));
+        }
+        if e.setup_abort_backoff_secs.is_empty()
+            || e.setup_abort_backoff_secs.iter().any(|&v| v == 0)
+            || e.setup_abort_backoff_secs.windows(2).any(|w| w[1] < w[0]) {
+            return Err(err("setup_abort_backoff_secs must be non-empty, > 0 and non-decreasing"));
+        }
+        if e.setup_max_ttl_secs <= 0 || e.setup_sustained_invalid_ticks == 0 {
+            return Err(err("setup_max_ttl_secs and setup_sustained_invalid_ticks must be > 0"));
+        }
+        if e.min_notional_price_buffer_bps < Decimal::ZERO
+            || e.min_notional_price_buffer_bps > Decimal::new(1000, 0) {
+            return Err(err("min_notional_price_buffer_bps must be in [0, 1000]"));
+        }
+        // Exchange / mode consistency.
+        if x.rest_base_url.trim().is_empty() || x.ws_base_url.trim().is_empty()
+            || x.testnet_rest_base_url.trim().is_empty() || x.testnet_ws_base_url.trim().is_empty() {
+            return Err(err("exchange REST/WS URLs (prod and testnet) must be non-empty"));
+        }
+        if x.recv_window_ms == 0 || x.recv_window_ms > 60_000 {
+            return Err(err("recv_window_ms must be in (0, 60000]"));
+        }
+        if x.max_weight_per_minute == 0 || x.reserved_p0_weight >= x.max_weight_per_minute {
+            return Err(err("reserved_p0_weight must be < max_weight_per_minute (> 0)"));
+        }
+        if x.maker_fee_bps < Decimal::ZERO || x.taker_fee_bps < Decimal::ZERO {
+            return Err(err("maker/taker fee bps must be >= 0"));
+        }
+        if !matches!(x.default_margin_type.to_uppercase().as_str(), "ISOLATED" | "CROSSED") {
+            return Err(err("default_margin_type must be ISOLATED or CROSSED"));
+        }
+        if !matches!(x.default_trigger_type.to_uppercase().as_str(), "MARK_PRICE" | "CONTRACT_PRICE") {
+            return Err(err("default_trigger_type must be MARK_PRICE or CONTRACT_PRICE"));
+        }
         {
-            return Err(crate::DomainError::Config(
-                "max_risk_per_trade_pct must be in (0, 5]".into(),
-            ));
+            let mut seen = std::collections::HashSet::new();
+            for sym in &x.universe {
+                if sym.trim().is_empty() || sym != &sym.to_uppercase() || !sym.ends_with("USDT") {
+                    return Err(err(format!("universe symbol '{sym}' must be uppercase *USDT")));
+                }
+                if !seen.insert(sym.clone()) {
+                    return Err(err(format!("universe symbol '{sym}' is duplicated")));
+                }
+            }
         }
-        if self.risk.max_leverage_hard_cap < self.risk.min_leverage_policy {
-            return Err(crate::DomainError::Config(
-                "max_leverage_hard_cap cannot be lower than min_leverage_policy".into(),
-            ));
+        match e.mode {
+            // Paper must never point at production endpoints.
+            ExecutionMode::Paper if !x.testnet => {
+                return Err(err("mode=paper requires exchange.testnet=true (flip mode and testnet together for live)"));
+            }
+            // Live on testnet is allowed (validation); live without
+            // exchange-side Hard SL is forbidden outright.
+            ExecutionMode::Live if !x.use_exchange_side_hard_sl => {
+                return Err(err("mode=live with use_exchange_side_hard_sl=false is forbidden: internal-only SL is not protection"));
+            }
+            ExecutionMode::Live if x.default_margin_type.to_uppercase() != "ISOLATED" => {
+                return Err(err("mode=live requires ISOLATED margin (isolated-only live validation)"));
+            }
+            ExecutionMode::Live if r.max_leverage_hard_cap > Decimal::new(10, 0) => {
+                return Err(err("mode=live max_leverage_hard_cap must be <= 10 (tier caps 5/5/5/6/8/10)"));
+            }
+            _ => {}
         }
-        if self.resources.app_ram_budget_mb > self.resources.total_vps_ram_mb {
-            return Err(crate::DomainError::Config(
-                "app_ram_budget_mb exceeds total_vps_ram_mb".into(),
-            ));
+        // Scanner funnel ordering.
+        if sc.deep_limit == 0 || sc.deep_limit > sc.candidate_limit || sc.candidate_limit > sc.broad_limit {
+            return Err(err("scanner funnel must satisfy 0 < deep_limit <= candidate_limit <= broad_limit"));
         }
-        if self.engine.rayon_threads == 0 || self.engine.rayon_threads > 4 {
-            return Err(crate::DomainError::Config(
-                "rayon_threads must be between 1 and 4 for VPS safety".into(),
-            ));
+        if sc.min_24h_quote_volume_usdt < Decimal::ZERO || sc.max_spread_bps <= Decimal::ZERO {
+            return Err(err("min_24h_quote_volume_usdt must be >= 0 and max_spread_bps > 0"));
+        }
+        if sc.ring_buffer_candles == 0 || sc.ring_buffer_trades == 0 || sc.ring_buffer_snapshots == 0 {
+            return Err(err("scanner ring buffers must be > 0"));
+        }
+        // Risk hard limits.
+        if r.max_risk_per_trade_pct <= Decimal::ZERO || r.max_risk_per_trade_pct > Decimal::new(5, 0) {
+            return Err(err("max_risk_per_trade_pct must be in (0, 5]"));
+        }
+        if r.max_daily_drawdown_pct <= Decimal::ZERO
+            || r.max_daily_drawdown_pct > r.max_weekly_drawdown_pct
+            || r.max_weekly_drawdown_pct > r.max_total_drawdown_pct
+            || r.max_total_drawdown_pct > Decimal::new(100, 0) {
+            return Err(err("drawdown limits must satisfy 0 < day <= week <= total <= 100"));
+        }
+        if r.min_leverage_policy < Decimal::ONE || r.max_leverage_hard_cap < r.min_leverage_policy {
+            return Err(err("leverage must satisfy 1 <= min_leverage_policy <= max_leverage_hard_cap"));
+        }
+        if r.max_open_positions == 0 || r.max_trades_per_day == 0 {
+            return Err(err("max_open_positions and max_trades_per_day must be > 0"));
+        }
+        if r.max_portfolio_exposure_pct <= Decimal::ZERO
+            || r.mandatory_margin_reserve_pct < Decimal::ZERO
+            || r.mandatory_margin_reserve_pct >= Decimal::new(100, 0)
+            || r.max_correlated_exposure_pct < Decimal::ZERO {
+            return Err(err("exposure must be > 0, margin reserve in [0,100), correlated exposure >= 0"));
+        }
+        if !(0.0..=1.0).contains(&r.correlation_threshold) {
+            return Err(err("correlation_threshold must be in [0, 1]"));
+        }
+        if r.losing_streak_defensive_threshold == 0
+            || r.losing_streak_defensive_threshold >= r.losing_streak_preservation_threshold {
+            return Err(err("losing streak thresholds must satisfy 0 < defensive < preservation"));
+        }
+        if !(0.0..=1.0).contains(&r.max_uncertainty_for_entry) {
+            return Err(err("max_uncertainty_for_entry must be in [0, 1]"));
+        }
+        if r.min_net_rr_ratio <= Decimal::ZERO {
+            return Err(err("min_net_rr_ratio must be > 0"));
+        }
+        if r.signal_half_life_secs <= 0 {
+            return Err(err("signal_half_life_secs must be > 0"));
+        }
+        // Storage / resources / api.
+        if self.storage.retention_days == 0 || self.storage.max_storage_gb <= 0.0
+            || self.storage.min_free_storage_gb < 0.0
+            || self.storage.min_free_storage_gb >= self.storage.max_storage_gb
+            || self.storage.duckdb_memory_limit_mb == 0 || self.storage.duckdb_threads == 0 {
+            return Err(err("storage limits invalid (retention/max>min_free>=0, duckdb > 0)"));
+        }
+        if self.resources.app_ram_budget_mb > self.resources.total_vps_ram_mb
+            || self.resources.worker_ram_budget_mb > self.resources.total_vps_ram_mb
+            || self.resources.total_vps_ram_mb == 0 {
+            return Err(err("RAM budgets must be <= total_vps_ram_mb (> 0)"));
+        }
+        for (name, v) in [
+            ("cpu_throttle_threshold_pct", self.resources.cpu_throttle_threshold_pct),
+            ("cpu_critical_threshold_pct", self.resources.cpu_critical_threshold_pct),
+            ("ram_throttle_threshold_pct", self.resources.ram_throttle_threshold_pct),
+            ("ram_critical_threshold_pct", self.resources.ram_critical_threshold_pct),
+        ] {
+            if !(0.0..=100.0).contains(&v) || v == 0.0 {
+                return Err(err(format!("{name} must be in (0, 100]")));
+            }
+        }
+        if self.resources.cpu_throttle_threshold_pct >= self.resources.cpu_critical_threshold_pct
+            || self.resources.ram_throttle_threshold_pct >= self.resources.ram_critical_threshold_pct {
+            return Err(err("resource throttle thresholds must be < critical thresholds"));
+        }
+        if self.api.hmac_window_secs <= 0 || self.api.rate_limit_rpm == 0 {
+            return Err(err("api hmac_window_secs and rate_limit_rpm must be > 0"));
+        }
+        if self.api.bind_addr.parse::<std::net::SocketAddr>().is_err() {
+            return Err(err("api.bind_addr must be a valid IP:port socket address"));
+        }
+        // Protection policy bounds.
+        let pr = &self.protection;
+        if pr.verify_max_attempts == 0 || pr.verify_max_attempts > 5
+            || pr.emergency_close_max_attempts == 0 || pr.emergency_close_max_attempts > 5 {
+            return Err(err("protection attempt counts must be in [1, 5]"));
+        }
+        if pr.verify_backoff_ms.is_empty()
+            || pr.verify_backoff_ms.iter().any(|&v| v == 0 || v > 5_000)
+            || pr.verify_backoff_ms.windows(2).any(|w| w[1] < w[0]) {
+            return Err(err("protection.verify_backoff_ms must be non-empty, each in (0,5000], non-decreasing"));
         }
         Ok(())
     }
@@ -247,6 +491,7 @@ impl EngineConfig {
                 setup_max_ttl_secs: default_setup_max_ttl_secs(),
                 setup_sustained_invalid_ticks: default_setup_sustained_invalid_ticks(),
                 min_notional_price_buffer_bps: default_min_notional_buffer_bps(),
+                momentum_entries_enabled: false,
             },
             exchange: ExchangeSection {
                 name: "binance_futures".into(),
@@ -270,7 +515,7 @@ impl EngineConfig {
                     "BNBUSDT".into(),
                     "XRPUSDT".into(),
                 ],
-                allow_tradfi_perpetuals: true,
+                allow_tradfi_perpetuals: false,
             },
             scanner: ScannerSection {
                 broad_limit: 500,
@@ -336,6 +581,33 @@ impl EngineConfig {
                 telegram_bot_token: String::new(),
                 telegram_chat_id: String::new(),
             },
+            protection: ProtectionSection::default(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn ok_cfg() -> EngineConfig { EngineConfig::default_paper() }
+    #[test] fn default_paper_validates() { ok_cfg().validate().unwrap(); }
+    #[test] fn funnel_ordering_enforced() { let mut c=ok_cfg(); c.scanner.deep_limit=99; assert!(c.validate().is_err()); }
+    #[test] fn drawdown_ordering_enforced() { let mut c=ok_cfg(); c.risk.max_daily_drawdown_pct=Decimal::new(50,0); assert!(c.validate().is_err()); }
+    #[test] fn uncertainty_and_rr_ranges() { let mut c=ok_cfg(); c.risk.max_uncertainty_for_entry=1.5; assert!(c.validate().is_err()); let mut c=ok_cfg(); c.risk.min_net_rr_ratio=Decimal::ZERO; assert!(c.validate().is_err()); }
+    #[test] fn intervals_positive() { let mut c=ok_cfg(); c.engine.scan_interval_ms=0; assert!(c.validate().is_err()); }
+    #[test] fn live_without_exchange_sl_forbidden() { let mut c=ok_cfg(); c.engine.mode=ExecutionMode::Live; c.exchange.testnet=false; c.exchange.use_exchange_side_hard_sl=false; assert!(c.validate().is_err()); }
+    #[test] fn paper_on_prod_forbidden_live_testnet_allowed() { let mut c=ok_cfg(); c.exchange.testnet=false; assert!(c.validate().is_err()); let mut c=ok_cfg(); c.engine.mode=ExecutionMode::Live; assert!(c.validate().is_ok()); }
+    #[test] fn tradfi_default_off() { assert!(!ok_cfg().exchange.allow_tradfi_perpetuals); }
+    #[test] fn momentum_entries_default_off() { assert!(!ok_cfg().engine.momentum_entries_enabled); }
+    #[test] fn anchors_not_reset_by_balance_drop() {
+        let now = Utc::now();
+        let mut a = DrawdownAnchors::new(Decimal::new(1000,0), now);
+        a.merge_balance(Decimal::new(800,0), Decimal::ZERO, now);
+        assert_eq!(a.peak_equity_usdt, Decimal::new(1000,0));
+        assert_eq!(a.day_start_equity_usdt, Decimal::new(1000,0));
+        // deposit shifts anchors, does not mask drawdown
+        a.merge_balance(Decimal::new(1300,0), Decimal::new(500,0), now);
+        assert_eq!(a.peak_equity_usdt, Decimal::new(1500,0));
+        assert_eq!(DrawdownAnchors::from_json(&a.to_json().unwrap()).unwrap(), a);
     }
 }

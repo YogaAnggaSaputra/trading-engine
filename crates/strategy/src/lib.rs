@@ -12,6 +12,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+pub mod momentum_setups;
+
 /// Minimum objective confluence score `[0, 100]` for a full-size **Grade A** institutional setup.
 pub const GRADE_A_CONFLUENCE_MIN: f64 = 72.0;
 /// Minimum objective confluence score `[0, 100]` for a reduced-risk **Grade B** probe setup (0.65x risk).
@@ -72,6 +74,18 @@ pub fn is_range_or_reversal_strategy(strategy_id: &str) -> bool {
             | "squeeze_reversal_v1"
             | "volatility_squeeze_expansion_v1"
     )
+}
+
+/// Directed absorption: aggressive flow absorbed without price progress.
+/// Aggressive *selling* absorbed by passive bids supports LONG;
+/// aggressive *buying* absorbed by passive offers supports SHORT.
+/// The undirected flag alone must never count for both sides (AUDIT §3.1).
+pub fn absorption_supports_side(flow: &OrderFlowAnalysis, side: Side) -> bool {
+    flow.absorption_detected
+        && match side {
+            Side::Long => flow.aggression_imbalance < -0.45,
+            Side::Short => flow.aggression_imbalance > 0.45,
+        }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -210,7 +224,7 @@ pub fn compute_confluence_score(
         score -= 8.0;
         factors.push(format!("Opposing flow penalty ({:+.2})", aligned_flow));
     }
-    if ctx.flow.absorption_detected
+    if absorption_supports_side(ctx.flow, side)
         && (is_range_rev || strategy_id.contains("pullback"))
     {
         score += 4.0;
@@ -485,13 +499,13 @@ impl QuantStrategy for MeanReversionRangeStrategy {
         }
         let spot = Decimal::from_f64(ctx.features.last_price)?;
         let long_extreme = ctx.structure.bear_trap_detected
-            || ctx.flow.absorption_detected
+            || absorption_supports_side(ctx.flow, Side::Long)
             || spot <= ctx.liquidity.volume_profile.val
             || ctx.features.vwap_distance_atr <= -1.15
             || ctx.structure.rsi_14 <= 34.0
             || ctx.structure.bullish_regular_divergence;
         let short_extreme = ctx.structure.bull_trap_detected
-            || ctx.flow.absorption_detected
+            || absorption_supports_side(ctx.flow, Side::Short)
             || spot >= ctx.liquidity.volume_profile.vah
             || ctx.features.vwap_distance_atr >= 1.15
             || ctx.structure.rsi_14 >= 66.0
@@ -685,11 +699,11 @@ impl QuantStrategy for SqueezeReversalStrategy {
         {
             return None;
         }
-        let long_sweep = ctx.liquidity.liquidity_sweep_detected
-            || ctx.structure.ssl_sweep_reclaim
+        // Directed sweep only: the undirected liquidity-sweep flag must
+        // not confirm both sides (AUDIT §3.1).
+        let long_sweep = ctx.structure.ssl_sweep_reclaim
             || ctx.structure.bear_trap_detected;
-        let short_sweep = ctx.liquidity.liquidity_sweep_detected
-            || ctx.structure.bsl_sweep_reclaim
+        let short_sweep = ctx.structure.bsl_sweep_reclaim
             || ctx.structure.bull_trap_detected;
 
         let side = if ctx.derivs.short_squeeze_score >= 58.0
@@ -772,7 +786,7 @@ impl QuantStrategy for LiquiditySweepReclaimStrategy {
             || (ctx.structure.bear_trap_detected && ctx.structure.bullish_regular_divergence))
             && !ctx.structure.bull_trap_detected
             && (ctx.flow.aggression_imbalance >= -0.05
-                || ctx.flow.absorption_detected
+                || absorption_supports_side(ctx.flow, Side::Long)
                 || ctx.structure.rsi_14 <= 44.0)
         {
             Side::Long
@@ -780,7 +794,7 @@ impl QuantStrategy for LiquiditySweepReclaimStrategy {
             || (ctx.structure.bull_trap_detected && ctx.structure.bearish_regular_divergence))
             && !ctx.structure.bear_trap_detected
             && (ctx.flow.aggression_imbalance <= 0.05
-                || ctx.flow.absorption_detected
+                || absorption_supports_side(ctx.flow, Side::Short)
                 || ctx.structure.rsi_14 >= 56.0)
         {
             Side::Short

@@ -1,5 +1,14 @@
 use capital_management::{
-    compute_position_sizing_with_kelly, resolve_capital_profile, KellyVolContext, SizingPlan,
+    compute_position_sizing_with_costs, resolve_capital_profile, ExecutionCostEstimate,
+    KellyVolContext, SizingPlan,
+};
+
+pub mod anti_lockout;
+pub use anti_lockout::{
+    classify_failure, consecutive_factor, drawdown_factor, failure_response,
+    risk_budget_factors, setup_guard_action, volatility_factor, CooldownBook, FailureClass,
+    FailureResponse, FailureSignals, ProtectionKind, RecoveryLadder, ResumeCondition,
+    RiskBudgetFactors, SetupGuardAction,
 };
 use domain::{ContractSpec, DomainError, OperationalMode, RiskHardLimits, Side, Symbol};
 use portfolio::{PortfolioBook, PortfolioRiskSnapshot};
@@ -15,6 +24,10 @@ pub struct RiskApproval {
     pub mode: OperationalMode,
     pub sizing: Option<SizingPlan>,
     pub rejection_reason: Option<String>,
+    /// Structured no-trade reason code for funnel accounting (Phase 6),
+    /// e.g. `DAILY_LOSS_LIMIT`, `SIZING_REJECTED`, `RISK_BUDGET_UNAVAILABLE`.
+    #[serde(default)]
+    pub no_trade_reason: Option<String>,
 }
 
 /// Independent Mandatory Risk Gateway (PRD Doc 01 Sec 6 & Doc 05).
@@ -199,11 +212,37 @@ impl RiskGateway {
         mark_prices: &HashMap<Symbol, Decimal>,
         kelly_ctx: Option<KellyVolContext>,
     ) -> RiskApproval {
-        let reject = |msg: String| RiskApproval {
-            approved: false,
-            mode: self.mode,
-            sizing: None,
-            rejection_reason: Some(msg),
+        self.approve_entry_with_costs(
+            symbol, side, entry_price, hard_sl, atr_pct, spec, book, mark_prices, kelly_ctx, None,
+        )
+    }
+
+    /// Full gateway evaluation with estimated spread+slippage sizing
+    /// friction (Phase 5). Daily/weekly/total drawdown halts above remain
+    /// hard: no factor or ladder in this crate can relax them.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_entry_with_costs(
+        &self,
+        symbol: &Symbol,
+        side: Side,
+        entry_price: Decimal,
+        hard_sl: Decimal,
+        atr_pct: f64,
+        spec: &ContractSpec,
+        book: &PortfolioBook,
+        mark_prices: &HashMap<Symbol, Decimal>,
+        kelly_ctx: Option<KellyVolContext>,
+        cost_estimate: Option<ExecutionCostEstimate>,
+    ) -> RiskApproval {
+        let reject = |msg: String| {
+            let code = no_trade_code_for(&msg);
+            RiskApproval {
+                approved: false,
+                mode: self.mode,
+                sizing: None,
+                rejection_reason: Some(msg),
+                no_trade_reason: Some(code.to_string()),
+            }
         };
 
         if self.kill_switch_active || !self.mode.allows_new_entries() {
@@ -267,7 +306,7 @@ impl RiskGateway {
         }
 
         // 4. Compute Dynamic Position Sizing (with Quarter-Kelly + Continuous Vol Targeting) & Adaptive Leverage
-        let sizing = match compute_position_sizing_with_kelly(
+        let sizing = match compute_position_sizing_with_costs(
             snap.equity_usdt,
             snap.available_margin_usdt,
             entry_price,
@@ -278,6 +317,7 @@ impl RiskGateway {
             &self.limits,
             spec,
             kelly_ctx,
+            cost_estimate,
         ) {
             Ok(s) => s,
             Err(e) => return reject(e.to_string()),
@@ -336,6 +376,55 @@ impl RiskGateway {
             mode: self.mode,
             sizing: Some(sizing),
             rejection_reason: None,
+            no_trade_reason: None,
         }
+    }
+}
+
+/// Map a gateway rejection message to a stable no-trade reason code for
+/// funnel accounting. Structured `NO_TRADE:<CODE>:...` prefixes from
+/// sizing pass through; legacy messages map by keyword.
+pub fn no_trade_code_for(message: &str) -> &'static str {
+    if let Some(rest) = message.strip_prefix("NO_TRADE:") {
+        if rest.starts_with("SIZING_REJECTED") {
+            return "SIZING_REJECTED";
+        }
+        if rest.starts_with("RISK_BUDGET_UNAVAILABLE") {
+            return "RISK_BUDGET_UNAVAILABLE";
+        }
+    }
+    let m = message.to_ascii_lowercase();
+    if m.contains("daily drawdown") {
+        "DAILY_LOSS_LIMIT"
+    } else if m.contains("weekly drawdown") || m.contains("total drawdown") {
+        "MAX_DRAWDOWN_HALT"
+    } else if m.contains("kill_switch") || m.contains("blocked by risk gateway") {
+        "RISK_BUDGET_UNAVAILABLE"
+    } else if m.contains("exposure") || m.contains("correlation") || m.contains("volatility") {
+        "PORTFOLIO_HEAT_FULL"
+    } else if m.contains("max open positions") || m.contains("already open") {
+        "PORTFOLIO_HEAT_FULL"
+    } else if m.contains("anti-overtrading") {
+        "COOLDOWN"
+    } else if m.contains("invalid hard sl") {
+        "SETUP_INVALID"
+    } else {
+        "SIZING_REJECTED"
+    }
+}
+
+#[cfg(test)]
+mod phase5_tests {
+    use super::no_trade_code_for;
+
+    #[test]
+    fn rejection_messages_map_to_reason_codes() {
+        assert_eq!(no_trade_code_for("Daily drawdown limit reached (3.00% >= 3.00%)"), "DAILY_LOSS_LIMIT");
+        assert_eq!(no_trade_code_for("Total drawdown limit reached"), "MAX_DRAWDOWN_HALT");
+        assert_eq!(
+            no_trade_code_for("NO_TRADE:SIZING_REJECTED:MIN_NOTIONAL_EXCEEDS_RISK qty=0"),
+            "SIZING_REJECTED"
+        );
+        assert_eq!(no_trade_code_for("Projected portfolio exposure exceeds limit"), "PORTFOLIO_HEAT_FULL");
     }
 }

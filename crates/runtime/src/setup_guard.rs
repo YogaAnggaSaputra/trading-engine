@@ -155,9 +155,15 @@ impl SetupGuardManager {
     /// - Max TTL expiry (`now - first_seen_at > max_ttl_secs`) -> evicts expired setup so it is
     ///   re-evaluated cleanly as a brand-new setup!
     /// - Quiet recovery (`max_cooldown_secs` elapsed since `last_abort_at` with no new abort) -> resets!
+    fn guard_key(fp: &SetupFingerprint) -> String {
+        // Cooldown scope is per symbol/side/setup, never whole-symbol:
+        // an opposite-side or different-strategy setup is not blocked.
+        format!("{}:{}:{}", fp.symbol, fp.side, fp.strategy_id)
+    }
+
     pub fn check_cooldown(&mut self, fp: &SetupFingerprint, now: DateTime<Utc>) -> Option<(i64, String)> {
         self.prune_1h(now);
-        let sym = &fp.symbol;
+        let sym = &Self::guard_key(fp);
         let max_cd = self.max_cooldown_secs() as i64;
         let should_reset = match self.entries.get(sym) {
             None => false,
@@ -168,8 +174,7 @@ impl SetupGuardManager {
                 } else if (now - e.first_seen_at).num_seconds() > self.max_ttl_secs {
                     // Explicit TTL elapsed -> expire & force fresh evaluation
                     true
-                } else if e
-                    .cooldown_until
+                } else if e.cooldown_until
                     .map(|u| now >= u && (now - u).num_seconds() >= max_cd)
                     .unwrap_or(false)
                 {
@@ -185,6 +190,22 @@ impl SetupGuardManager {
             return None;
         }
         let entry = self.entries.get(sym)?;
+        // Invalidated setups block only for the intended cooldown
+        // window (the backoff ladder), not until max TTL: at/after
+        // `cooldown_until` the setup is re-evaluated fresh (and a
+        // recurring abort re-escalates/re-invalidates via
+        // `record_abort`). The entry is retained past expiry so the
+        // ladder stays capped until the quiet-recovery window or TTL
+        // resets it. Scope stays per symbol/side/strategy.
+        if entry.invalidated {
+            if let Some(until) = entry.cooldown_until {
+                if now < until {
+                    let rem = (until - now).num_seconds().max(1);
+                    return Some((rem, format!("invalidated: {}", entry.last_reason)));
+                }
+            }
+            return None;
+        }
         if let Some(until) = entry.cooldown_until {
             if now < until {
                 let rem = (until - now).num_seconds().max(1);
@@ -214,7 +235,8 @@ impl SetupGuardManager {
         let sustained_lim = self.sustained_invalid_ticks;
         let ladder = &self.backoff_ladder_secs;
 
-        let entry = match self.entries.get_mut(&fp.symbol) {
+        let key = Self::guard_key(fp);
+        let entry = match self.entries.get_mut(&key) {
             Some(existing)
                 if existing.fingerprint == *fp
                     && (now - existing.first_seen_at).num_seconds() <= max_ttl =>
@@ -242,8 +264,8 @@ impl SetupGuardManager {
                     last_deviation: deviation_detail.to_string(),
                     invalidated: false,
                 };
-                self.entries.insert(fp.symbol.clone(), fresh);
-                self.entries.get_mut(&fp.symbol).unwrap()
+                self.entries.insert(key.clone(), fresh);
+                self.entries.get_mut(&key).unwrap()
             }
         };
 
@@ -271,7 +293,8 @@ impl SetupGuardManager {
 
     /// Resets backoff cleanly when price realigns and an entry order is actually filled/submitted.
     pub fn record_entry_sent(&mut self, symbol: &Symbol) {
-        self.entries.remove(&symbol.as_str().to_uppercase());
+        let prefix = format!("{}:", symbol.as_str().to_uppercase());
+        self.entries.retain(|k, _| !k.starts_with(&prefix));
     }
 
     /// Returns honest Observatory telemetry snapshot (`aborts_1h`, `active_cooldowns`, `oldest_age`).
@@ -397,5 +420,52 @@ impl ReentryShadowTracker {
             reentry_avg_r: avg_r,
             recent_records: self.closed_outcomes.iter().rev().take(25).cloned().collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal::Decimal;
+    fn fp(side: Side) -> SetupFingerprint {
+        SetupFingerprint::from_setup(
+            &Symbol::new("BTCUSDT"),
+            side,
+            "momentum_pullback_v1",
+            MarketRegime::Trending,
+            Decimal::new(100, 0),
+            Decimal::new(98, 0),
+        )
+    }
+    #[test]
+    fn cooldown_is_per_side_not_whole_symbol() {
+        let mut g = SetupGuardManager::default();
+        let now = Utc::now();
+        g.record_abort(&fp(Side::Long), "SIZING_REJECTED", "x", false, now);
+        assert!(g.check_cooldown(&fp(Side::Long), now).is_some());
+        assert!(g.check_cooldown(&fp(Side::Short), now).is_none());
+    }
+    #[test]
+    fn invalidated_setup_blocked_only_within_cooldown_window() {
+        let mut g = SetupGuardManager::new(vec![30, 60], 900, 2);
+        let now = Utc::now();
+        g.record_abort(&fp(Side::Long), "STALE", "x", true, now);
+        let a = g.record_abort(&fp(Side::Long), "STALE", "x", true, now);
+        assert!(a.invalidated);
+        // Within the 60s cooldown window: blocked (per-side scope kept).
+        assert!(g
+            .check_cooldown(&fp(Side::Long), now + Duration::seconds(30))
+            .is_some());
+        assert!(g
+            .check_cooldown(&fp(Side::Short), now + Duration::seconds(30))
+            .is_none());
+        // At/after expiry the invalidated flag must not keep blocking
+        // until TTL (900s); the setup is re-evaluated fresh.
+        assert!(g
+            .check_cooldown(&fp(Side::Long), now + Duration::seconds(60))
+            .is_none());
+        assert!(g
+            .check_cooldown(&fp(Side::Long), now + Duration::seconds(300))
+            .is_none());
     }
 }

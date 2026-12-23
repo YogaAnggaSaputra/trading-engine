@@ -630,7 +630,15 @@ fn crisis_11_storage_full_pauses_research_and_protects_p0_p1() {
     let action = healing
         .evaluate_resource_health(&snap, &mut risk, &mut md, &store, Some(&pq), &metrics)
         .expect("Storage critical must trigger cleanup healing action");
-    assert!(action.resolved);
+    // Honest flags (phase6): the coordinator performed the retention
+    // prune, but storage-full is NOT resolved until a free-space
+    // recheck passes, and pausing P5-P7 research is the Resource
+    // Guardian's evaluate_priority decision asserted above, not an
+    // action this coordinator itself performs. Claiming resolved
+    // here would be the old dishonest flag.
+    assert!(action.action_performed, "retention prune must actually run");
+    assert!(!action.resolved, "resolved requires a passing free-space recheck");
+    assert!(action.action_taken.contains("recheck"));
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 

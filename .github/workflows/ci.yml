@@ -1,0 +1,12 @@
+name: CI
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Config-key lint
+        run: python3 config/check_config_keys.py
+      - name: Test workspace
+        run: cargo test --workspace --no-fail-fast

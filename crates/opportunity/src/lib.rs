@@ -7,6 +7,19 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use utoipa::ToSchema;
 
+/// Adaptive-momentum discovery/ranking/sizing (Phase 2-4, Gaby v1/v2):
+/// ignition scoring with robust cross-sectional normalisation, lane
+/// quotas 20/15/10/5, cap-relative feasibility, cost-counted-once
+/// ranking with uncertainty split, and pre-tournament sizing
+/// feasibility per setup with cached rejection reasons.
+pub mod ignition {
+    pub use momentum::discovery::*;
+    pub use momentum::ranking::*;
+    pub use momentum::regime::{effective_regime_uncertainty, trend_lane_multiplier};
+    pub use momentum::sizing::*;
+    pub use momentum::NoTradeReason;
+}
+
 /// Pegged stablecoin & fiat-pegged base assets permanently excluded from directional futures scanning.
 const EXCLUDED_STABLE_OR_FIAT_BASES: &[&str] = &[
     "USDC", "FDUSD", "USDE", "BUSD", "TUSD", "USDP", "DAI", "PYUSD", "RLUSD", "USD1", "BFUSD",
@@ -123,11 +136,23 @@ fn default_beta() -> f64 {
 /// Hierarchical Market Scanner & Opportunity Cost Ranking Engine (PRD Doc 02 Sec 5.1 & Doc 04 Sec 7.1).
 pub struct HierarchicalScanner {
     cfg: ScannerSection,
+    /// Mirrors `exchange.allow_tradfi_perpetuals` (default false:
+    /// TradFi perpetuals need a signed agreement, so they are excluded
+    /// upstream unless explicitly allowed).
+    allow_tradfi_perpetuals: bool,
 }
 
 impl HierarchicalScanner {
     pub fn new(cfg: ScannerSection) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            allow_tradfi_perpetuals: false,
+        }
+    }
+
+    pub fn with_allow_tradfi_perpetuals(mut self, allow: bool) -> Self {
+        self.allow_tradfi_perpetuals = allow;
+        self
     }
 
     /// Computes universe-wide Market Breadth & BTC Stress Gate from 24h tickers.
@@ -204,7 +229,7 @@ impl HierarchicalScanner {
     /// - Scans ALL qualifying USDT perpetuals BEFORE truncating by `broad_limit` (never misses newer popular pairs #301+!)
     /// - Permanently excludes stablecoin & fiat-pegged pairs (`USDCUSDT`, `FDUSDUSDT`, `USDEUSDT`, `EURUSDT`, etc.)
     /// - Permanently excludes dead/flat pairs with negligible movement (`range_24h < 1.2%` AND `|change_24h| < 0.4%`)
-    /// - Excludes halted / maintenance / pending-delisting / TradFi-restricted contracts when `active_specs` is provided
+    /// - Excludes halted / maintenance / pending-delisting contracts, and TradFi-agreement contracts unless `allow_tradfi_perpetuals` is enabled, when `active_specs` is provided
     /// - Filters out pairs whose `min_notional` exceeds the account's `max_affordable_notional` (e.g. skips BTC $100 min on $6 accounts while still using BTC for Breadth/RS!)
     /// - Applies smooth Tier-Aware Risk Feasibility weighting from Nano ($5) -> Micro -> Mini -> Small -> Standard -> Institutional
     ///   so smaller accounts prioritize tradable, well-behaved liquid pairs instead of wasting Top-10 slots on wild meme coins that fail `size_infeasible`
@@ -229,7 +254,9 @@ impl HierarchicalScanner {
                 let mut min_notional_f64 = 5.0_f64;
                 if let Some(specs) = active_specs {
                     if let Some(sp) = specs.get(&t.symbol) {
-                        if sp.status != ContractStatus::Trading || sp.requires_tradfi_agreement {
+                        if sp.status != ContractStatus::Trading
+                            || (sp.requires_tradfi_agreement && !self.allow_tradfi_perpetuals)
+                        {
                             return None;
                         }
                         if let Some(max_aff) = max_affordable_notional {
@@ -240,7 +267,16 @@ impl HierarchicalScanner {
                         min_notional_f64 = sp.min_notional.to_f64().unwrap_or(5.0).max(1.0);
                     }
                 }
-                if t.quote_volume_24h < self.cfg.min_24h_quote_volume_usdt
+                // Volume floor relative to the notional cap when known
+                // (200x cap sanity floor, Gaby v2 §2.3) instead of the
+                // fixed 25-50M absolute filter that excluded igniting
+                // small pairs on small equity. Fixed config floor is
+                // only the fallback when no cap is supplied.
+                let min_quote_volume = match max_affordable_notional {
+                    Some(cap) if cap > Decimal::ZERO => cap * Decimal::new(200, 0),
+                    _ => self.cfg.min_24h_quote_volume_usdt,
+                };
+                if t.quote_volume_24h < min_quote_volume
                     || t.last_price <= Decimal::ZERO
                     || t.low_24h <= Decimal::ZERO
                     || t.high_24h < t.low_24h
@@ -265,10 +301,10 @@ impl HierarchicalScanner {
             })
             .collect();
 
-        // 2. Sort ALL qualifying pairs by 24h liquidity descending BEFORE applying broad_limit
-        // so the top `broad_limit` (e.g. 500) ALWAYS captures the most popular active pairs!
-        eligible.sort_by_key(|a| std::cmp::Reverse(a.0.quote_volume_24h));
-        eligible.truncate(self.cfg.broad_limit);
+        // 2. Score ALL eligible pairs first, then truncate by score.
+        // (Previously sorted by 24h quote volume and truncated to
+        // broad_limit before scoring, so a pair igniting intraday but
+        // ranked below the volume cut never got scored — AUDIT §2.2.)
 
         // 3. Score broad universe by liquidity, directional movement, RS vs BTC, volume/range efficiency,
         //    and Tier-Aware Risk Feasibility (scales smoothly from Nano -> Micro -> Mini -> Small -> Standard -> Institutional)
@@ -329,7 +365,7 @@ impl HierarchicalScanner {
                 .partial_cmp(&a.broad_activity_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        candidates.truncate(self.cfg.candidate_limit);
+        candidates.truncate(self.cfg.candidate_limit.min(self.cfg.broad_limit));
         (candidates, breadth)
     }
 
@@ -660,5 +696,44 @@ impl HierarchicalScanner {
             &HashMap::new(),
             taker_fee_bps,
         )
+    }
+}
+
+#[cfg(test)]
+mod tradfi_toggle_tests {
+    use super::*;
+    use chrono::Utc;
+    use domain::EngineConfig;
+
+    #[test]
+    fn tradfi_exclusion_respects_allow_flag() {
+        let cfg = EngineConfig::default_paper();
+        assert!(!cfg.exchange.allow_tradfi_perpetuals, "intentional default: TradFi off");
+        let mut spec = ContractSpec::default_usdt_perp("XAUUSDT");
+        spec.requires_tradfi_agreement = true;
+        let specs = HashMap::from([(Symbol::new("XAUUSDT"), spec)]);
+        let tickers = vec![Ticker24h {
+            symbol: Symbol::new("XAUUSDT"),
+            last_price: Decimal::new(2_600, 0),
+            price_change_pct_24h: 2.0,
+            quote_volume_24h: Decimal::new(500_000_000, 0),
+            high_24h: Decimal::new(2_650, 0),
+            low_24h: Decimal::new(2_550, 0),
+            timestamp: Utc::now(),
+        }];
+        let blocked = HierarchicalScanner::new(cfg.scanner.clone());
+        assert!(blocked
+            .select_candidates_for_tier(&tickers, Some(&specs), None, None, false)
+            .0
+            .is_empty());
+        let allowed = HierarchicalScanner::new(cfg.scanner)
+            .with_allow_tradfi_perpetuals(true);
+        assert_eq!(
+            allowed
+                .select_candidates_for_tier(&tickers, Some(&specs), None, None, false)
+                .0
+                .len(),
+            1
+        );
     }
 }

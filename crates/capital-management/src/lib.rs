@@ -5,6 +5,12 @@ use serde::{Deserialize, Serialize};
 use statistics::fractional_kelly_risk_fraction;
 use utoipa::ToSchema;
 
+pub mod feasibility;
+pub use feasibility::{
+    check_sizing_feasibility, CachedFeasibilityRejection, FeasibilityCache, FeasibilityInputs,
+    FeasibilityReason, SizingFeasibility,
+};
+
 /// Autonomous account equity tier detected live from Binance wallet balance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -238,6 +244,39 @@ impl KellyVolContext {
     }
 }
 
+/// Estimated execution friction for sizing (Phase 5): spread + slippage
+/// actually expected for this symbol/size, replacing the flat 20 bps.
+/// A floor keeps a suspiciously perfect book from sizing as if free;
+/// when no estimate is available the caller passes `None` and sizing
+/// falls back to the conservative legacy 20 bps (labelled in notes).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+pub struct ExecutionCostEstimate {
+    pub spread_bps: f64,
+    pub slippage_bps: f64,
+    /// Round-trip fee bps charged on the stop-out path (maker+taker).
+    #[serde(default)]
+    pub fee_bps: f64,
+}
+
+pub const FRICTION_FLOOR_BPS: f64 = 5.0;
+pub const FRICTION_FALLBACK_BPS: f64 = 20.0;
+pub const FRICTION_CAP_BPS: f64 = 100.0;
+
+impl ExecutionCostEstimate {
+    pub fn new(spread_bps: f64, slippage_bps: f64, fee_bps: f64) -> Self {
+        Self { spread_bps, slippage_bps, fee_bps }
+    }
+    /// Floored, capped friction in bps. Non-finite/negative parts count as 0
+    /// before the floor, so garbage input can never size friction-free.
+    pub fn friction_bps(&self) -> f64 {
+        let sum: f64 = [self.spread_bps, self.slippage_bps, self.fee_bps]
+            .iter()
+            .map(|v| if v.is_finite() { v.max(0.0) } else { 0.0 })
+            .sum();
+        sum.clamp(FRICTION_FLOOR_BPS, FRICTION_CAP_BPS)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SizingPlan {
     pub quantity: Decimal,
@@ -255,6 +294,11 @@ pub struct SizingPlan {
     pub capital_tier: CapitalTier,
     #[serde(default = "default_partial_mode")]
     pub partial_exit_mode: PartialExitMode,
+    /// Friction actually charged in sizing, bps of entry (spread+slippage estimate, floored).
+    #[serde(default)]
+    pub friction_bps: f64,
+    #[serde(default)]
+    pub bumped_to_min_notional: bool,
     pub notes: String,
 }
 
@@ -284,7 +328,7 @@ pub fn compute_position_sizing(
     limits: &RiskHardLimits,
     spec: &ContractSpec,
 ) -> Result<SizingPlan, DomainError> {
-    compute_position_sizing_with_kelly(
+    compute_position_sizing_with_costs(
         equity_usdt,
         available_margin_usdt,
         entry_price,
@@ -294,6 +338,7 @@ pub fn compute_position_sizing(
         losing_streak,
         limits,
         spec,
+        None,
         None,
     )
 }
@@ -313,6 +358,38 @@ pub fn compute_position_sizing_with_kelly(
     limits: &RiskHardLimits,
     spec: &ContractSpec,
     kelly_ctx: Option<KellyVolContext>,
+) -> Result<SizingPlan, DomainError> {
+    compute_position_sizing_with_costs(
+        equity_usdt,
+        available_margin_usdt,
+        entry_price,
+        hard_sl,
+        atr_pct,
+        mode,
+        losing_streak,
+        limits,
+        spec,
+        kelly_ctx,
+        None,
+    )
+}
+
+/// Full sizing entry point (Phase 5): Kelly/vol context plus an estimated
+/// spread+slippage friction. `cost_estimate=None` keeps the conservative
+/// 20 bps fallback for callers that have no book estimate yet.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_position_sizing_with_costs(
+    equity_usdt: Decimal,
+    available_margin_usdt: Decimal,
+    entry_price: Decimal,
+    hard_sl: Decimal,
+    atr_pct: f64,
+    mode: OperationalMode,
+    losing_streak: u32,
+    limits: &RiskHardLimits,
+    spec: &ContractSpec,
+    kelly_ctx: Option<KellyVolContext>,
+    cost_estimate: Option<ExecutionCostEstimate>,
 ) -> Result<SizingPlan, DomainError> {
     if equity_usdt <= Decimal::ZERO || entry_price <= Decimal::ZERO {
         return Err(DomainError::RiskViolation("Equity and entry price must be positive".into()));
@@ -398,9 +475,14 @@ pub fn compute_position_sizing_with_kelly(
     };
     let risk_usdt = equity_usdt * effective_risk_pct / Decimal::new(100, 0);
 
-    // Include conservative round-trip taker fee + stop-slippage friction buffer (20 bps)
-    // in per-unit risk so realized stop-out loss never silently breaches max_risk_per_trade_pct!
-    let friction_per_unit = entry_price * Decimal::new(20, 4); // 20 bps
+    // Friction from the estimated spread+slippage+fees for this symbol/size
+    // (floored), not a flat 20 bps: tight books size up to the same risk
+    // budget, wide books size down. No estimate => conservative fallback.
+    let friction_bps = cost_estimate
+        .map(|c| c.friction_bps())
+        .unwrap_or(FRICTION_FALLBACK_BPS);
+    let friction_frac = Decimal::from_f64(friction_bps / 10_000.0).unwrap_or(Decimal::new(20, 4));
+    let friction_per_unit = entry_price * friction_frac;
     let effective_sl_dist = sl_dist + friction_per_unit;
 
     // Raw position quantity from fixed risk budget: qty * (sl_dist + friction) = risk_usdt
@@ -442,12 +524,10 @@ pub fn compute_position_sizing_with_kelly(
 
     let capped_qty = raw_qty.min(max_notional / entry_price);
     let mut rounded_qty = spec.round_quantity(capped_qty);
-    // Min-notional floor (tier-aware Nano-to-Institutional): when risk-based
-    // sizing lands below the contract minimum (e.g. $5 on a $5.39 Nano account
-    // after Kelly/vol scaling), bump quantity up to the contract minimum provided
-    // the resulting actual risk stays within the tier's streak-adjusted cap (and
-    // at least 1% when operator hard cap is <= 1% per 2026-12-18 decision) AND
-    // fits within the tier's allocatable notional ceiling.
+    // Min-notional floor: bump up to the contract minimum ONLY if the bumped
+    // actual risk stays within BOTH the tier/streak/grade cap and the
+    // operator hard cap. Phase 5 removed the old `max(cap, 1%)` exceedance:
+    // a bump may never exceed the hard risk cap; infeasible => NO_TRADE.
     let mut bumped_to_min_notional = false;
     if rounded_qty * entry_price < spec.min_notional
         && spec.min_notional <= max_notional
@@ -461,8 +541,7 @@ pub fn compute_position_sizing_with_kelly(
         let bumped_risk_pct =
             (bumped_qty * effective_sl_dist / equity_usdt) * Decimal::new(100, 0);
         let tier_bump_cap = (profile.effective_max_risk_per_trade_pct * streak_mult * grade_mult)
-            .min(limits.max_risk_per_trade_pct)
-            .max(Decimal::ONE * grade_mult);
+            .min(limits.max_risk_per_trade_pct);
         if bumped_notional <= max_notional && bumped_risk_pct <= tier_bump_cap {
             rounded_qty = bumped_qty;
             bumped_to_min_notional = true;
@@ -471,23 +550,23 @@ pub fn compute_position_sizing_with_kelly(
     let final_notional = rounded_qty * entry_price;
 
     if !spec.is_valid_order(entry_price, rounded_qty) {
+        // Structured NO_TRADE reason (funnel accounting): sizing rejected,
+        // never forced. Runtime maps this prefix to SIZING_REJECTED /
+        // MIN_NOTIONAL_EXCEEDS_RISK.
         return Err(DomainError::RiskViolation(format!(
-            "Calculated order size (qty={}, notional={}) violates contract spec min_notional {} or status {:?}",
+            "NO_TRADE:SIZING_REJECTED:MIN_NOTIONAL_EXCEEDS_RISK qty={} notional={} min_notional={} status={:?} hard_risk_cap_pct={}",
             rounded_qty,
             final_notional.round_dp(2),
             spec.min_notional,
-            spec.status
+            spec.status,
+            limits.max_risk_per_trade_pct
         )));
     }
 
     let actual_risk_usdt = rounded_qty * effective_sl_dist;
     let actual_risk_pct = (actual_risk_usdt / equity_usdt) * Decimal::new(100, 0);
-    // Double-check hard risk cap invariant
-    let hard_risk_cap = if bumped_to_min_notional {
-        limits.max_risk_per_trade_pct.max(Decimal::ONE)
-    } else {
-        limits.max_risk_per_trade_pct
-    };
+    // Double-check hard risk cap invariant: no bump exception, ever.
+    let hard_risk_cap = limits.max_risk_per_trade_pct;
     if actual_risk_pct > hard_risk_cap + Decimal::new(1, 4) {
         return Err(DomainError::RiskViolation(format!(
             "Actual trade risk (incl. fee/slippage friction) {:.3}% exceeded hard cap {:.3}%",
@@ -523,8 +602,10 @@ pub fn compute_position_sizing_with_kelly(
         vol_target_multiplier: vol_mult,
         capital_tier: profile.tier,
         partial_exit_mode,
+        friction_bps,
+        bumped_to_min_notional,
         notes: format!(
-            "Tier={:?} Mode={:?} streak={} lev={}x vol_mult={} grade_scale={} partial={:?} (SL dist {:.2}%, liq buffer {:.1}%)",
+            "Tier={:?} Mode={:?} streak={} lev={}x vol_mult={} grade_scale={} partial={:?} friction={:.1}bps{} (SL dist {:.2}%, liq buffer {:.1}%)",
             profile.tier,
             mode,
             losing_streak,
@@ -532,8 +613,87 @@ pub fn compute_position_sizing_with_kelly(
             vol_mult,
             grade_mult,
             partial_exit_mode,
+            friction_bps,
+            if cost_estimate.is_none() { "(fallback)" } else { "" },
             sl_dist_pct * Decimal::new(100, 0),
             est_liq_dist_pct
         ),
     })
+}
+
+#[cfg(test)]
+mod phase5_tests {
+    use super::*;
+    use domain::{ContractSpec, OperationalMode, RiskHardLimits};
+
+    fn limits(hard_cap_pct: Decimal) -> RiskHardLimits {
+        RiskHardLimits {
+            max_risk_per_trade_pct: hard_cap_pct,
+            max_daily_drawdown_pct: Decimal::new(3, 0),
+            max_weekly_drawdown_pct: Decimal::new(7, 0),
+            max_total_drawdown_pct: Decimal::new(15, 0),
+            max_leverage_hard_cap: Decimal::new(10, 0),
+            min_leverage_policy: Decimal::ONE,
+            max_open_positions: 4,
+            max_portfolio_exposure_pct: Decimal::new(300, 0),
+            mandatory_margin_reserve_pct: Decimal::new(30, 0),
+            max_correlated_exposure_pct: Decimal::new(150, 0),
+            correlation_threshold: 0.8,
+            max_trades_per_day: 10,
+            losing_streak_defensive_threshold: 3,
+            losing_streak_preservation_threshold: 5,
+            max_uncertainty_for_entry: 0.7,
+            min_net_rr_ratio: Decimal::new(12, 1),
+            signal_half_life_secs: 900,
+            kill_switch_enabled: false,
+        }
+    }
+
+    #[test]
+    fn friction_comes_from_estimate_with_floor() {
+        assert_eq!(ExecutionCostEstimate::new(1.0, 1.0, 1.0).friction_bps(), FRICTION_FLOOR_BPS);
+        assert_eq!(ExecutionCostEstimate::new(8.0, 6.0, 7.0).friction_bps(), 21.0);
+        assert_eq!(ExecutionCostEstimate::new(f64::NAN, -5.0, 0.0).friction_bps(), FRICTION_FLOOR_BPS);
+
+        let spec = ContractSpec::default_usdt_perp("SOLUSDT");
+        let lim = limits(Decimal::new(5, 0));
+        let tight = compute_position_sizing_with_costs(
+            Decimal::new(1000, 0), Decimal::new(1000, 0), Decimal::new(100, 0),
+            Decimal::new(98, 0), 0.01, OperationalMode::Opportunity, 0, &lim, &spec,
+            None, Some(ExecutionCostEstimate::new(1.0, 1.0, 3.0)),
+        ).unwrap();
+        let wide = compute_position_sizing_with_costs(
+            Decimal::new(1000, 0), Decimal::new(1000, 0), Decimal::new(100, 0),
+            Decimal::new(98, 0), 0.01, OperationalMode::Opportunity, 0, &lim, &spec,
+            None, Some(ExecutionCostEstimate::new(30.0, 20.0, 7.0)),
+        ).unwrap();
+        assert_eq!(tight.friction_bps, 5.0);
+        assert_eq!(wide.friction_bps, 57.0);
+        // Same risk budget: wider friction => smaller quantity, same risk cap.
+        assert!(wide.quantity < tight.quantity);
+        assert!(tight.risk_pct_of_equity <= lim.max_risk_per_trade_pct);
+        assert!(wide.risk_pct_of_equity <= lim.max_risk_per_trade_pct);
+    }
+
+    #[test]
+    fn min_notional_bump_never_exceeds_hard_cap() {
+        // Nano $5.39, operator hard cap 0.75%: $5 bump at 2% SL risks ~1.9%
+        // of equity. Old code allowed max(cap,1%)+tier cap; now NO_TRADE.
+        let mut spec = ContractSpec::default_usdt_perp("SOLUSDT");
+        spec.min_notional = Decimal::new(5, 0);
+        spec.lot_size = Decimal::new(1, 2);
+        let lim = limits(Decimal::new(75, 2));
+        let err = compute_position_sizing(
+            Decimal::new(539, 2), Decimal::new(539, 2), Decimal::new(100, 0),
+            Decimal::new(98, 0), 0.015, OperationalMode::Opportunity, 0, &lim, &spec,
+        ).unwrap_err();
+        assert!(err.to_string().contains("NO_TRADE:SIZING_REJECTED"), "{err}");
+        // With the operator cap actually at Nano tier level it still works.
+        let lim5 = limits(Decimal::new(5, 0));
+        let ok = compute_position_sizing(
+            Decimal::new(539, 2), Decimal::new(539, 2), Decimal::new(100, 0),
+            Decimal::new(98, 0), 0.015, OperationalMode::Opportunity, 0, &lim5, &spec,
+        ).unwrap();
+        assert!(ok.risk_pct_of_equity <= Decimal::new(5, 0));
+    }
 }

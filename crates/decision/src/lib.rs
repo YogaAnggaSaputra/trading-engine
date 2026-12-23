@@ -11,6 +11,16 @@ use strategy::{is_range_or_reversal_strategy, SetupGrade, StrategySignal, GRADE_
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+pub mod ranking;
+pub use ranking::{
+    bounded_session_weight, bounded_symbol_weight, decay_weight_toward_neutral, ev_gate,
+    extension_multiplier, net_ev_r, ranking_breakdown, signed_funding_cost_bps, total_cost_bps,
+    EvGateVerdict, MomentumStage, RankingBreakdown, RankingInputs,
+};
+pub use ranking::{
+    cap_relative_liquidity_rejection, net_rr, weighted_confluence, UncertaintySplit,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TradeAction {
@@ -32,6 +42,12 @@ pub struct DecisionOutput {
     pub thesis: Option<TradeThesis>,
     pub attribution: serde_json::Value,
     pub decided_at: DateTime<Utc>,
+}
+
+/// Effective uncertainty ceiling for entry. v12: identical in every mode
+/// (the old Selective `* 0.85` tightening was removed by operator choice).
+pub fn effective_max_uncertainty(_mode: OperationalMode, limits: &RiskHardLimits) -> f64 {
+    limits.max_uncertainty_for_entry
 }
 
 /// Trading Eligibility Engine + Weighted Evidence Fusion + Signal Conflict Resolution (PRD Doc 01 & 05).
@@ -121,13 +137,10 @@ pub fn evaluate_entry_decision_full(
     // Preserves ALL shock, liquidity-trap, Hawkes cascade, and trend-flow conflict penalties unconditionally,
     // while preventing Sideways/Transition range/sweep/squeeze strategies from being falsely blocked solely
     // because the 3-state directional prior assigns high weight to `sideways_consolidation`.
-    // Selective mode (entered after consecutive losses) must not tighten the
-    // uncertainty limit below the configured base: the mode only exits on a
-    // winning trade, so a stricter uncertainty gate makes that trade rarer
-    // and locks the engine out (observed 2026-12-21/22: limit 0.4675 held
-    // every evaluation for >24h). Selective stays stricter via the fused
-    // score minimum (62 vs 50) instead.
-    let max_uncert = limits.max_uncertainty_for_entry;
+    // v12 baseline: Selective mode no longer tightens the uncertainty
+    // ceiling (0.55 stays 0.55, not 0.4675). Mode still gates via fused
+    // score / grade rules below; uncertainty uses the operator limit as-is.
+    let max_uncert = effective_max_uncertainty(mode, limits);
     let has_hard_uncertainty_penalty = prediction.evidence_notes.iter().any(|n| {
         n.contains("Market shock")
             || n.contains("microstructure/liquidity uncertainty")
@@ -397,5 +410,42 @@ pub fn evaluate_entry_decision_full(
             "scenarios": prediction.scenarios,
         }),
         decided_at: now,
+    }
+}
+
+#[cfg(test)]
+mod v12_tests {
+    use super::*;
+    use rust_decimal::Decimal;
+
+    fn limits() -> RiskHardLimits {
+        RiskHardLimits {
+            max_risk_per_trade_pct: Decimal::new(75, 2),
+            max_daily_drawdown_pct: Decimal::new(3, 0),
+            max_weekly_drawdown_pct: Decimal::new(7, 0),
+            max_total_drawdown_pct: Decimal::new(15, 0),
+            max_leverage_hard_cap: Decimal::new(10, 0),
+            min_leverage_policy: Decimal::ONE,
+            max_open_positions: 4,
+            max_portfolio_exposure_pct: Decimal::new(300, 0),
+            mandatory_margin_reserve_pct: Decimal::new(30, 0),
+            max_correlated_exposure_pct: Decimal::new(150, 0),
+            correlation_threshold: 0.8,
+            max_trades_per_day: 10,
+            losing_streak_defensive_threshold: 3,
+            losing_streak_preservation_threshold: 5,
+            max_uncertainty_for_entry: 0.55,
+            min_net_rr_ratio: Decimal::new(12, 1),
+            signal_half_life_secs: 900,
+            kill_switch_enabled: false,
+        }
+    }
+
+    #[test]
+    fn selective_mode_does_not_tighten_uncertainty_v12() {
+        let lim = limits();
+        assert_eq!(effective_max_uncertainty(OperationalMode::Selective, &lim), 0.55);
+        assert_eq!(effective_max_uncertainty(OperationalMode::Opportunity, &lim), 0.55);
+        assert_eq!(effective_max_uncertainty(OperationalMode::Defensive, &lim), 0.55);
     }
 }

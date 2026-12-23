@@ -11,6 +11,7 @@ observability.workspace = true
 persistence.workspace = true
 resource-guardian.workspace = true
 risk.workspace = true
+rust_decimal.workspace = true
 serde.workspace = true
 tracing.workspace = true
 utoipa.workspace = true

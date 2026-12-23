@@ -90,11 +90,13 @@ enum Commands {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let cfg = if cli.config.exists() {
-        EngineConfig::from_file(&cli.config).context("loading config")?
-    } else {
-        EngineConfig::default_paper()
-    };
+    if !cli.config.exists() {
+        anyhow::bail!(
+            "config file not found: {} (pass --config <path>; no silent paper fallback)",
+            cli.config.display()
+        );
+    }
+    let cfg = EngineConfig::from_file(&cli.config).context("loading config")?;
 
     match cli.command {
         Commands::ValidateConfig => {
@@ -271,54 +273,108 @@ async fn main() -> anyhow::Result<()> {
                 println!("Config mode is {:?} (not live); no live Binance positions touched.", cfg.engine.mode);
                 return Ok(());
             }
+            // Kill switch FIRST so a running daemon cannot re-enter while
+            // we flatten. (Operator must still stop daemon: no inter-process
+            // lock exists — documented gap.)
+            let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
+            let payload = serde_json::json!({
+                "active": true, "reason": "emergency_close_all_cli",
+                "updated_at": chrono::Utc::now().to_rfc3339(),
+            });
+            store.set_system_state("kill_switch_override", &payload.to_string())
+                .context("persisting kill_switch_override before emergency close")?;
+            println!("Kill switch persisted. Stop the daemon if it is running.");
+
             let api_key = std::env::var("BINANCE_FUTURES_API_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
+                .ok().filter(|s| !s.trim().is_empty())
                 .context("BINANCE_FUTURES_API_KEY required for emergency-close-all")?;
             let api_secret = std::env::var("BINANCE_FUTURES_API_SECRET")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
+                .ok().filter(|s| !s.trim().is_empty())
                 .context("BINANCE_FUTURES_API_SECRET required for emergency-close-all")?;
             let adapter = BinanceFuturesAdapter::new(&cfg.exchange, Some(api_key), Some(api_secret))?;
             let _ = adapter.sync_clock_offset().await;
+            adapter.verify_one_way_mode().await
+                .context("verifying One-Way mode before emergency close")?;
             let positions = adapter.fetch_open_positions().await?;
             println!("Found {} open Binance Futures positions.", positions.len());
+            let mut failures: Vec<String> = Vec::new();
             for pos in positions {
-                if pos.quantity <= rust_decimal::Decimal::ZERO {
+                if pos.quantity <= rust_decimal::Decimal::ZERO { continue; }
+                let Some(side) = pos.side else {
+                    failures.push(format!("{}: unknown side", pos.symbol));
                     continue;
-                }
-                let _ = adapter.cancel_all_orders(&pos.symbol, PriorityLevel::P0).await;
-                let Some(side) = pos.side else { continue };
-                let cid = format!("EMG_{}", &Uuid::new_v4().simple().to_string()[..24]);
-                let req = domain::OrderRequest {
-                    client_order_id: cid.clone(),
-                    idempotency_key: cid,
-                    position_id: None,
-                    symbol: pos.symbol.clone(),
-                    side: side.exit_order_side(),
-                    order_type: domain::OrderType::Market,
-                    quantity: pos.quantity,
-                    price: None,
-                    stop_price: None,
-                    reduce_only: true,
-                    time_in_force: domain::TimeInForce::Ioc,
-                    trigger_type: domain::TriggerType::MarkPrice,
                 };
-                match adapter.place_order(&req, PriorityLevel::P0).await {
-                    Ok(fill) => println!("CLOSED {} {:?} qty={} @ {}", pos.symbol, side, fill.filled_qty, fill.avg_price),
-                    Err(e) => eprintln!("FAILED closing {}: {e}", pos.symbol),
+                let mut remaining = pos.quantity;
+                let mut flat = false;
+                for attempt in 0..cfg.protection.emergency_close_max_attempts.max(1) {
+                    // Deterministic id (hash of intent+generation), reserved
+                    // in SQLite before send like every other order.
+                    let intent = format!("emergency_close_all|{}|{:?}|{}|_a{}",
+                        pos.symbol, side, remaining.normalize(), attempt);
+                    let cid = execution::deterministic_client_id("EMG", &intent, 0);
+                    let req = domain::OrderRequest {
+                        client_order_id: cid.clone(),
+                        idempotency_key: intent,
+                        position_id: None,
+                        symbol: pos.symbol.clone(),
+                        side: side.exit_order_side(),
+                        order_type: domain::OrderType::Market,
+                        quantity: remaining,
+                        price: None,
+                        stop_price: None,
+                        reduce_only: true,
+                        time_in_force: domain::TimeInForce::Ioc,
+                        trigger_type: domain::TriggerType::MarkPrice,
+                    };
+                    if let Err(e) = store.reserve_order_idempotent(&req) {
+                        eprintln!("WARN reserve {}: {e}", pos.symbol);
+                    }
+                    match adapter.place_order(&req, PriorityLevel::P0).await {
+                        Ok(fill) => {
+                            let _ = store.record_order_fill(&fill);
+                            println!("close attempt {} {} filled={} status={:?}",
+                                attempt, pos.symbol, fill.filled_qty, fill.status);
+                        }
+                        Err(e) => eprintln!("close attempt {attempt} {} error: {e}", pos.symbol),
+                    }
+                    // Verify flat from exchange truth, never from Ok(fill).
+                    match adapter.fetch_open_positions().await {
+                        Ok(now) => {
+                            match now.iter().find(|p| p.symbol == pos.symbol
+                                && p.quantity > rust_decimal::Decimal::ZERO) {
+                                None => { flat = true; break; }
+                                Some(p) => { remaining = p.quantity; }
+                            }
+                        }
+                        Err(e) => eprintln!("flat check {} failed: {e}", pos.symbol),
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        cfg.protection.backoff_for_retry(attempt + 1))).await;
+                }
+                if flat {
+                    // Only now cancel leftover SL/TP/WTP, and verify gone.
+                    match adapter.cancel_all_orders(&pos.symbol, PriorityLevel::P0).await {
+                        Ok(()) => {
+                            match adapter.fetch_open_orders(Some(&pos.symbol)).await {
+                                Ok(orders) if orders.is_empty() => {
+                                    println!("CLOSED+FLAT {} {:?} (orders verified gone)", pos.symbol, side);
+                                }
+                                Ok(orders) => failures.push(format!(
+                                    "{}: flat but {} orders remain", pos.symbol, orders.len())),
+                                Err(e) => failures.push(format!("{}: order verify failed: {e}", pos.symbol)),
+                            }
+                        }
+                        Err(e) => failures.push(format!("{}: cancel_all failed: {e}", pos.symbol)),
+                    }
+                } else {
+                    failures.push(format!("{}: NOT verified flat, remaining={remaining}", pos.symbol));
                 }
             }
-            let store = SqliteStore::open(&cfg.storage.sqlite_path)?;
-            let payload = serde_json::json!({
-                "active": true,
-                "reason": "emergency_close_all_cli",
-                "updated_at": chrono::Utc::now().to_rfc3339(),
-            });
-            if let Err(e) = store.set_system_state("kill_switch_override", &payload.to_string()) {
-                eprintln!("WARN: failed persisting kill_switch_override after emergency close: {e}");
+            if failures.is_empty() {
+                println!("Emergency close complete; all positions verified flat; kill switch engaged.");
+            } else {
+                anyhow::bail!("emergency close INCOMPLETE: {}", failures.join("; "));
             }
-            println!("Emergency close complete; Kill Switch engaged to prevent immediate re-entry.");
         }
         Commands::BackupDb { out } => {
             let store = SqliteStore::open(&cfg.storage.sqlite_path)?;

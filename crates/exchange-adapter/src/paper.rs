@@ -1,5 +1,16 @@
 use crate::traits::ExchangeAdapter;
 use async_trait::async_trait;
+
+fn conditional_triggered(o: &OrderFill, price: Decimal) -> bool {
+    let Some(trigger) = o.trigger_price else { return false };
+    match (o.order_type, o.side) {
+        (Some(OrderType::StopMarket), OrderSide::Sell) => price <= trigger,
+        (Some(OrderType::StopMarket), OrderSide::Buy) => price >= trigger,
+        (Some(OrderType::TakeProfitMarket), OrderSide::Sell) => price >= trigger,
+        (Some(OrderType::TakeProfitMarket), OrderSide::Buy) => price <= trigger,
+        _ => false,
+    }
+}
 use chrono::{Duration, Utc};
 use domain::{
     AccountBalance, Candle, ContractSpec, DerivativesMetrics, DomainError,
@@ -115,6 +126,32 @@ impl PaperExchangeAdapter {
                 pos.timestamp = Utc::now();
             }
         }
+        // Conditional (SL/TP) orders trigger on price, like the exchange.
+        let triggered: Vec<String> = st.open_orders.values()
+            .filter(|o| &o.symbol == symbol && conditional_triggered(o, price))
+            .map(|o| o.client_order_id.clone()).collect();
+        for cid in triggered {
+            if let Some(mut ord) = st.open_orders.remove(&cid) {
+                let mut filled = Decimal::ZERO;
+                let mut pnl = Decimal::ZERO;
+                if let Some(pos) = st.positions.get_mut(symbol) {
+                    filled = ord.requested_qty.min(pos.quantity);
+                    if let Some(side) = pos.side {
+                        pnl = (price - pos.entry_price) * side.sign() * filled;
+                    }
+                    pos.quantity -= filled;
+                }
+                st.wallet_balance = (st.wallet_balance + pnl).max(Decimal::ZERO);
+                if st.positions.get(symbol).map(|p| p.quantity <= Decimal::ZERO).unwrap_or(false) {
+                    st.positions.remove(symbol);
+                }
+                ord.filled_qty = filled;
+                ord.avg_price = price;
+                ord.status = if filled > Decimal::ZERO { OrderStatus::Filled } else { OrderStatus::Expired };
+                ord.timestamp = Utc::now();
+                st.recent_fills.push(ord);
+            }
+        }
     }
 
     pub fn set_contract_spec(&self, spec: ContractSpec) {
@@ -170,6 +207,10 @@ impl PaperExchangeAdapter {
             fee_usdt,
             status: OrderStatus::Filled,
             timestamp: Utc::now(),
+            order_type: Some(OrderType::Market),
+            reduce_only: Some(true),
+            trigger_price: None,
+            exchange_algo_id: None,
         });
     }
 
@@ -413,8 +454,16 @@ impl ExchangeAdapter for PaperExchangeAdapter {
             .get(&req.symbol)
             .unwrap_or(&Decimal::new(100, 0));
 
-        // Conditional orders stay open as exchange-side protective orders
+        // Conditional orders stay open as exchange-side protective orders.
+        // Already-crossed trigger = -2021 immediate-trigger rejection.
         if matches!(req.order_type, OrderType::StopMarket | OrderType::TakeProfitMarket) {
+            let trigger = req.stop_price.unwrap_or(market_px);
+            let probe = OrderFill { order_type: Some(req.order_type), side: req.side,
+                trigger_price: Some(trigger), ..Default::default() };
+            if conditional_triggered(&probe, market_px) {
+                return Err(DomainError::StopLossRejected(
+                    "Binance -2021: Order would immediately trigger (paper)".into()));
+            }
             let open_order = OrderFill {
                 client_order_id: req.client_order_id.clone(),
                 exchange_order_id: format!("PAPER-{exch_id}"),
@@ -422,10 +471,14 @@ impl ExchangeAdapter for PaperExchangeAdapter {
                 side: req.side,
                 requested_qty: req.quantity,
                 filled_qty: Decimal::ZERO,
-                avg_price: req.stop_price.unwrap_or(market_px),
+                avg_price: Decimal::ZERO,
                 fee_usdt: Decimal::ZERO,
                 status: OrderStatus::New,
                 timestamp: Utc::now(),
+                order_type: Some(req.order_type),
+                reduce_only: Some(req.reduce_only),
+                trigger_price: Some(trigger),
+                exchange_algo_id: Some(format!("PAPER-ALGO-{exch_id}")),
             };
             st.open_orders
                 .insert(req.client_order_id.clone(), open_order.clone());
@@ -433,7 +486,7 @@ impl ExchangeAdapter for PaperExchangeAdapter {
         }
 
         let fill_pct = self.faults.partial_fill_ratio_pct.load(Ordering::Relaxed);
-        let ratio = if fill_pct == 0 || fill_pct >= 100 || req.reduce_only {
+        let ratio = if fill_pct == 0 || fill_pct >= 100 {
             Decimal::ONE
         } else {
             Decimal::from(fill_pct) / Decimal::new(100, 0)
@@ -483,23 +536,45 @@ impl ExchangeAdapter for PaperExchangeAdapter {
             }
             st.wallet_balance += realized - fee_usdt;
         } else {
+            // One-way netting: same side adds (weighted avg), opposite
+            // side reduces/closes, remainder flips.
             let new_side = match req.side {
                 OrderSide::Buy => Side::Long,
                 OrderSide::Sell => Side::Short,
             };
-            st.positions.insert(
-                req.symbol.clone(),
-                ExchangePositionSnapshot {
-                    symbol: req.symbol.clone(),
-                    side: Some(new_side),
-                    quantity: filled_qty,
-                    entry_price: fill_px,
-                    unrealized_pnl: Decimal::ZERO,
-                    leverage: Decimal::new(3, 0),
-                    liquidation_price: None,
-                    timestamp: Utc::now(),
-                },
-            );
+            match st.positions.get(&req.symbol).cloned() {
+                None => {
+                    st.positions.insert(req.symbol.clone(), ExchangePositionSnapshot {
+                        symbol: req.symbol.clone(), side: Some(new_side),
+                        quantity: filled_qty, entry_price: fill_px,
+                        unrealized_pnl: Decimal::ZERO, leverage: Decimal::new(3, 0),
+                        liquidation_price: None, timestamp: Utc::now(),
+                    });
+                }
+                Some(existing) if existing.side == Some(new_side) => {
+                    let total = existing.quantity + filled_qty;
+                    let avg = if total > Decimal::ZERO {
+                        (existing.entry_price * existing.quantity + fill_px * filled_qty) / total
+                    } else { fill_px };
+                    st.positions.insert(req.symbol.clone(), ExchangePositionSnapshot {
+                        quantity: total, entry_price: avg, ..existing });
+                }
+                Some(existing) => {
+                    if filled_qty < existing.quantity {
+                        st.positions.insert(req.symbol.clone(), ExchangePositionSnapshot {
+                            quantity: existing.quantity - filled_qty, ..existing });
+                    } else if filled_qty > existing.quantity {
+                        st.positions.insert(req.symbol.clone(), ExchangePositionSnapshot {
+                            symbol: req.symbol.clone(), side: Some(new_side),
+                            quantity: filled_qty - existing.quantity, entry_price: fill_px,
+                            unrealized_pnl: Decimal::ZERO, leverage: Decimal::new(3, 0),
+                            liquidation_price: None, timestamp: Utc::now(),
+                        });
+                    } else {
+                        st.positions.remove(&req.symbol);
+                    }
+                }
+            }
             st.wallet_balance -= fee_usdt;
         }
 
@@ -514,6 +589,10 @@ impl ExchangeAdapter for PaperExchangeAdapter {
             fee_usdt,
             status,
             timestamp: Utc::now(),
+            order_type: Some(req.order_type),
+            reduce_only: Some(req.reduce_only),
+            trigger_price: req.stop_price,
+            exchange_algo_id: None,
         };
         st.recent_fills.push(fill.clone());
         Ok(fill)
@@ -579,5 +658,42 @@ impl ExchangeAdapter for PaperExchangeAdapter {
         self.check_available()?;
         let st = self.state.read().unwrap();
         Ok(st.external_transfers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use domain::{TimeInForce, TriggerType};
+    fn req(cid: &str, side: OrderSide, ty: OrderType, qty: i64, stop: Option<i64>, ro: bool) -> OrderRequest {
+        OrderRequest { client_order_id: cid.into(), idempotency_key: cid.into(), position_id: None,
+            symbol: Symbol::new("BTCUSDT"), side, order_type: ty, quantity: Decimal::new(qty,0),
+            price: None, stop_price: stop.map(|v| Decimal::new(v,0)), reduce_only: ro,
+            time_in_force: TimeInForce::Gtc, trigger_type: TriggerType::MarkPrice }
+    }
+    #[tokio::test] async fn conditional_sl_triggers_on_price() {
+        let paper = PaperExchangeAdapter::new(Decimal::new(10000,0), &["BTCUSDT".into()]);
+        paper.place_order(&req("ENT_1", OrderSide::Buy, OrderType::Market, 1, None, false), PriorityLevel::P1).await.unwrap();
+        paper.place_order(&req("HSL_1", OrderSide::Sell, OrderType::StopMarket, 1, Some(80000), true), PriorityLevel::P0).await.unwrap();
+        assert_eq!(paper.fetch_open_orders(None).await.unwrap().len(), 1);
+        paper.set_price(&Symbol::new("BTCUSDT"), Decimal::new(79000,0));
+        assert!(paper.fetch_open_positions().await.unwrap().is_empty());
+        assert!(paper.fetch_open_orders(None).await.unwrap().is_empty());
+    }
+    #[tokio::test] async fn crossed_stop_rejected_2021() {
+        let paper = PaperExchangeAdapter::new(Decimal::new(10000,0), &["BTCUSDT".into()]);
+        let r = paper.place_order(&req("HSL_2", OrderSide::Sell, OrderType::StopMarket, 1, Some(95000), true), PriorityLevel::P0).await;
+        assert!(matches!(r, Err(DomainError::StopLossRejected(_))));
+    }
+    #[tokio::test] async fn netting_and_reduce_only_partial() {
+        let paper = PaperExchangeAdapter::new(Decimal::new(10000,0), &["BTCUSDT".into()]);
+        paper.place_order(&req("ENT_2", OrderSide::Buy, OrderType::Market, 2, None, false), PriorityLevel::P1).await.unwrap();
+        paper.place_order(&req("ENT_3", OrderSide::Buy, OrderType::Market, 1, None, false), PriorityLevel::P1).await.unwrap();
+        let pos = paper.fetch_open_positions().await.unwrap();
+        assert_eq!(pos[0].quantity, Decimal::new(3,0));
+        paper.faults.partial_fill_ratio_pct.store(50, Ordering::Relaxed);
+        let f = paper.place_order(&req("EXT_1", OrderSide::Sell, OrderType::Market, 2, None, true), PriorityLevel::P0).await.unwrap();
+        assert_eq!(f.filled_qty, Decimal::ONE);
+        assert_eq!(paper.fetch_open_positions().await.unwrap()[0].quantity, Decimal::new(2,0));
     }
 }

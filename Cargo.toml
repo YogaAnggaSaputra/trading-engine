@@ -23,6 +23,7 @@ members = [
     "crates/strategy-evolution",
     "crates/adaptive-learning",
     "crates/entry-intelligence",
+    "crates/momentum",
     "crates/exit-intelligence",
     "crates/profit-protection",
     "crates/capital-management",
@@ -128,6 +129,7 @@ strategy = { path = "crates/strategy" }
 adaptive-learning = { path = "crates/adaptive-learning" }
 strategy-evolution = { path = "crates/strategy-evolution" }
 entry-intelligence = { path = "crates/entry-intelligence" }
+momentum = { path = "crates/momentum" }
 decision = { path = "crates/decision" }
 profit-protection = { path = "crates/profit-protection" }
 exit-intelligence = { path = "crates/exit-intelligence" }

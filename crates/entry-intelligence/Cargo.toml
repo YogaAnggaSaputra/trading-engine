@@ -7,6 +7,7 @@ edition.workspace = true
 chrono.workspace = true
 domain.workspace = true
 market-structure.workspace = true
+momentum.workspace = true
 order-flow.workspace = true
 quantitative.workspace = true
 regime.workspace = true

@@ -135,3 +135,10 @@ impl InternalMetrics {
         }
     }
 }
+
+pub mod feedback;
+pub use feedback::{
+    evaluate_health, guard_parameter_adjustment, FunnelCounters, HealthReport, HealthThresholds,
+    HeartbeatState, NoTradeReason, ParameterAdjustment, PerformanceBook, SegmentMetrics,
+    TradeOutcome, TradeSide,
+};

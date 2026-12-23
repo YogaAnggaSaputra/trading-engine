@@ -14,6 +14,9 @@
 [engine]
 name = "autonomous-quant-futures-engine-adaptive"
 mode = "paper" # Test on Binance Testnet first; flip to "live" only after confirming fills & SL/TP
+# Safety gate: momentum evaluated/logged as shadow only, no execution
+# (backtest Run3: no gross edge). Legacy entries unaffected.
+momentum_entries_enabled = false
 initial_equity_usdt = "6" # Auto-overwritten by real Binance wallet balance on startup & live deposits
 scan_interval_ms = 10000
 position_guardian_interval_ms = 500
@@ -22,6 +25,12 @@ stale_data_max_age_ms = 15000
 max_clock_drift_ms = 800
 max_network_latency_ms = 1200
 rayon_threads = 1
+# Previously hidden code defaults, now explicit:
+guardian_stale_mark_max_age_ms = 10000
+setup_abort_backoff_secs = [30, 60, 120, 300]
+setup_max_ttl_secs = 900
+setup_sustained_invalid_ticks = 3
+min_notional_price_buffer_bps = "15"
 
 [exchange]
 name = "binance_futures"
@@ -41,6 +50,8 @@ default_trigger_type = "MARK_PRICE"
 # Empty = 100% Pure Market-Driven (scans all Binance Futures active pairs fairly from Nano -> Institutional;
 # BTCUSDT stays benchmark-only for Market Breadth, RS vs BTC, & Flash Crash protection; dynamic WS subscribes active setups automatically)
 universe = []
+# TradFi (tokenized equity) perps: opt-in only, requires signed Binance TradFi agreement.
+allow_tradfi_perpetuals = false
 
 [scanner]
 broad_limit = 500
@@ -72,6 +83,7 @@ max_uncertainty_for_entry = 0.50
 min_net_rr_ratio = "1.5"
 signal_half_life_secs = 900
 kill_switch_enabled = false
+# true = start in Emergency, no new entries (RiskGateway). DB override is separate.
 
 [storage]
 # Local run paths below. When deploying under systemd (ProtectSystem=strict on Linux VPS),
@@ -102,8 +114,15 @@ bind_addr = "127.0.0.1:8080"
 enable_openapi = true
 hmac_window_secs = 60
 rate_limit_rpm = 120
+enable_observatory_ui = true
 
 [notification]
 enabled = true
 webhook_url = ""
 store_in_db = true
+
+[protection]
+# Bounded resting-order verification + emergency close (Phase 1).
+verify_max_attempts = 3
+verify_backoff_ms = [250, 500, 1000]
+emergency_close_max_attempts = 3
