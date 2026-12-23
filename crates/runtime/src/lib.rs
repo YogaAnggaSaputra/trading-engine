@@ -233,6 +233,49 @@ pub fn tradfi_scan_blocked(requires_tradfi_agreement: bool, allow_tradfi_perpetu
     requires_tradfi_agreement && !allow_tradfi_perpetuals
 }
 
+/// Scan-stage eligibility filter, applied before deep analysis AND
+/// before tournament evaluation (watchlist symbols bypass the deep
+/// scan, so both stages must check). Returns a block reason code:
+/// - `CONTRACT_SPEC_MISSING`: specs are loaded from exchangeInfo but
+///   this symbol has none — contracts the account cannot trade (e.g.
+///   TradFi perps without a signed agreement, excluded from specs
+///   when allow_tradfi_perpetuals=false) look exactly like this.
+///   Previously such symbols (SOXX-like) fell through with a default
+///   spec and reached the tournament.
+/// - `TRADFI_AGREEMENT_REQUIRED`: spec requires a signed TradFi
+///   agreement and the operator has not enabled TradFi perps.
+/// - `CONTRACT_NOT_TRADING`: halted/maintenance/pending delisting.
+/// - `MIN_NOTIONAL_EXCEEDS_TIER_CAP`: contract min_notional exceeds
+///   the account tier's max affordable notional, so sizing can never
+///   succeed at this equity; do not waste a tournament slot.
+pub fn scan_candidate_block_reason(
+    spec: Option<&ContractSpec>,
+    specs_loaded: bool,
+    allow_tradfi_perpetuals: bool,
+    max_affordable_notional_usdt: Decimal,
+) -> Option<&'static str> {
+    match spec {
+        None => {
+            if specs_loaded {
+                Some("CONTRACT_SPEC_MISSING")
+            } else {
+                None
+            }
+        }
+        Some(sp) => {
+            if tradfi_scan_blocked(sp.requires_tradfi_agreement, allow_tradfi_perpetuals) {
+                Some("TRADFI_AGREEMENT_REQUIRED")
+            } else if sp.status != ContractStatus::Trading {
+                Some("CONTRACT_NOT_TRADING")
+            } else if sp.min_notional > max_affordable_notional_usdt {
+                Some("MIN_NOTIONAL_EXCEEDS_TIER_CAP")
+            } else {
+                None
+            }
+        }
+    }
+}
+
 /// TRUE shadow gate: when `shadow_mode` is on, NO entry execution is
 /// allowed for any strategy family (legacy, pullback, momentum).
 /// Returns the block reason code, or None when execution may proceed.
@@ -2148,14 +2191,19 @@ impl EngineRuntime {
                     skipped_quarantined += 1;
                     continue;
                 }
-                if tradfi_scan_blocked(
-                    specs_snap
-                        .get(sym)
-                        .map(|sp| sp.requires_tradfi_agreement)
-                        .unwrap_or(false),
+                if let Some(code) = scan_candidate_block_reason(
+                    specs_snap.get(sym),
+                    self.config.engine.mode != domain::ExecutionMode::Paper
+                        && specs_snap.len() >= 100,
                     self.config.exchange.allow_tradfi_perpetuals,
+                    cap_profile.max_affordable_notional_usdt,
                 ) {
-                    skipped_tradfi += 1;
+                    if code == "MIN_NOTIONAL_EXCEEDS_TIER_CAP" {
+                        skipped_size_infeasible += 1;
+                    } else {
+                        skipped_tradfi += 1;
+                    }
+                    info!(symbol = %sym, reason = code, "Scan-stage filter excluded deep candidate");
                     continue;
                 }
                 if let Ok(a) = self.analyze_symbol(sym) {
@@ -4046,6 +4094,67 @@ impl EngineRuntime {
         }
     }
 
+    /// Persist a sizing rejection under shadow mode as its OWN
+    /// decision_logs category (action ShadowSizingRejected, reason
+    /// SHADOW_SIZING_REJECTED) so soak analysis can separate
+    /// "would have entered" (ShadowEnter) from "could not size at
+    /// this equity/tier". Same per-(symbol,side,strategy) dedup
+    /// window as ShadowEnter. No-op outside shadow mode.
+    pub fn persist_shadow_sizing_rejection(
+        &self,
+        sym: &Symbol,
+        side: domain::Side,
+        strategy_id: &str,
+        entry_price: Decimal,
+        rejection_code: &str,
+        mut evidence: serde_json::Value,
+    ) -> bool {
+        if !self.config.engine.shadow_mode {
+            return false;
+        }
+        let now = Utc::now();
+        let key = format!("sizing|{}|{:?}|{}", sym.as_str(), side, strategy_id);
+        {
+            let mut seen = self.shadow_last_persisted.write().unwrap();
+            if let Some(&last) = seen.get(&key) {
+                if now.timestamp() - last < SHADOW_PERSIST_WINDOW_SECS {
+                    return false;
+                }
+            }
+            seen.insert(key, now.timestamp());
+            if seen.len() > 4096 {
+                let cutoff = now.timestamp() - SHADOW_PERSIST_WINDOW_SECS;
+                seen.retain(|_, &mut t| t >= cutoff);
+            }
+        }
+        if let Some(obj) = evidence.as_object_mut() {
+            obj.insert("shadow_mode".into(), serde_json::json!(true));
+            obj.insert("category".into(), serde_json::json!("sizing_rejected"));
+            obj.insert("side".into(), serde_json::json!(format!("{side:?}")));
+            obj.insert("strategy_id".into(), serde_json::json!(strategy_id));
+            obj.insert("entry".into(), serde_json::json!(entry_price.to_string()));
+            obj.insert("rejection_code".into(), serde_json::json!(rejection_code));
+        }
+        let rec = DecisionLogRecord {
+            decision_id: Uuid::new_v4(),
+            symbol: sym.clone(),
+            action: "ShadowSizingRejected".into(),
+            reason_code: "SHADOW_SIZING_REJECTED".into(),
+            explanation: format!(
+                "shadow_mode=true: {side:?} setup via {strategy_id} rejected at sizing ({rejection_code}), no order sent"
+            ),
+            evidence_json: evidence,
+            created_at: now,
+        };
+        match self.store.insert_decision_log(&rec) {
+            Ok(()) => true,
+            Err(e) => {
+                error!(symbol = %sym, error = %e, "Failed persisting shadow sizing rejection");
+                false
+            }
+        }
+    }
+
     /// Evaluates top ranked opportunities for new autonomous entry (P3 priority).
     pub async fn run_entry_scan_cycle(&self) -> Result<(), DomainError> {
         let cycle_started = Utc::now();
@@ -4332,6 +4441,33 @@ impl EngineRuntime {
                 confluence_score: None,
                 consensus_count: None,
             };
+
+            // Scan-stage eligibility re-check: pullback-watchlist
+            // symbols enter candidate_syms without passing the deep
+            // scan filters, and equity/tier may have changed since a
+            // symbol was watchlisted. TradFi/not-signed and
+            // sizing-impossible symbols never reach evaluation.
+            {
+                let eq_now = self.portfolio.read().unwrap().equity_usdt;
+                let cap_now = resolve_capital_profile(eq_now, &self.config.risk);
+                let specs_guard = self.specs.read().unwrap();
+                if let Some(code) = scan_candidate_block_reason(
+                    specs_guard.get(&sym),
+                    self.config.engine.mode != domain::ExecutionMode::Paper
+                        && specs_guard.len() >= 100,
+                    self.config.exchange.allow_tradfi_perpetuals,
+                    cap_now.max_affordable_notional_usdt,
+                ) {
+                    trace.terminal_stage = "scan_filter".into();
+                    trace.decision_reason_code = Some(code.into());
+                    trace.decision_explanation = Some(format!(
+                        "scan-stage filter excluded candidate before tournament: {code}"
+                    ));
+                    info!(symbol = %sym, reason = code, from_pullback_watchlist = from_wl, "Scan-stage filter excluded tournament candidate");
+                    evaluations.push(trace);
+                    continue;
+                }
+            }
 
             if let Err(e) = self
                 .market_data
@@ -4795,6 +4931,10 @@ impl EngineRuntime {
                         no_trade_reason = ObsNoTradeReason::MinNotionalExceedsRisk.code(),
                         "Sizing feasibility pre-check rejected tournament candidate"
                     );
+                    self.persist_shadow_sizing_rejection(
+                        &sym, sig.side, &sig.strategy_id, sig.entry_price, &code,
+                        serde_json::json!({"stage": "sizing_feasibility", "min_notional": spec.min_notional.to_string(), "tier_cap_notional": cap_prof.max_affordable_notional_usdt.to_string()}),
+                    );
                     evaluations.push(trace);
                     continue;
                 }
@@ -4880,6 +5020,11 @@ impl EngineRuntime {
                         false,
                         Utc::now(),
                     );
+                    self.persist_shadow_sizing_rejection(
+                        &sym, sig.side, &sig.strategy_id, sig.entry_price,
+                        "internal_sizing_reject",
+                        serde_json::json!({"stage": "risk_gateway", "rejection": rej_probe}),
+                    );
                 }
                 let rej = approval.rejection_reason.unwrap_or_default();
                 trace.terminal_stage = "risk".into();
@@ -4922,6 +5067,11 @@ impl EngineRuntime {
                     "approval without sizing plan",
                     false,
                     Utc::now(),
+                );
+                self.persist_shadow_sizing_rejection(
+                    &sym, sig.side, &sig.strategy_id, sig.entry_price,
+                    "approval_without_sizing_plan",
+                    serde_json::json!({"stage": "risk_gateway"}),
                 );
                 trace.terminal_stage = "risk".into();
                 trace.risk_rejection_reason = Some("SIZING_REJECTED".into());
@@ -6938,6 +7088,25 @@ mod runtime_wiring_tests {
         // live execution, so legacy/pullback/momentum all block.
         assert_eq!(shadow_entry_block_reason(true), Some("SHADOW_MODE_ENTRY_BLOCKED"));
         assert_eq!(shadow_entry_block_reason(false), None);
+    }
+
+    #[test]
+    #[test]
+    fn scan_filter_blocks_tradfi_missing_spec_and_oversized_min_notional() {
+        let cap = Decimal::new(808, 2); // Nano cap 8.08
+        // SOXX-like: no spec while specs loaded -> not-signed/unknown.
+        assert_eq!(scan_candidate_block_reason(None, true, false, cap), Some("CONTRACT_SPEC_MISSING"));
+        // Specs not loaded yet (paper/bootstrap): do not block.
+        assert_eq!(scan_candidate_block_reason(None, false, false, cap), None);
+        let mut tradfi = ContractSpec::default_usdt_perp("SOXXUSDT");
+        tradfi.requires_tradfi_agreement = true;
+        assert_eq!(scan_candidate_block_reason(Some(&tradfi), true, false, cap), Some("TRADFI_AGREEMENT_REQUIRED"));
+        assert_eq!(scan_candidate_block_reason(Some(&tradfi), true, true, cap), None);
+        let mut big = ContractSpec::default_usdt_perp("BTCUSDT");
+        big.min_notional = Decimal::new(100, 0);
+        assert_eq!(scan_candidate_block_reason(Some(&big), true, false, cap), Some("MIN_NOTIONAL_EXCEEDS_TIER_CAP"));
+        let ok = ContractSpec::default_usdt_perp("SUIUSDT");
+        assert_eq!(scan_candidate_block_reason(Some(&ok), true, false, cap), None);
     }
 
     #[test]

@@ -129,6 +129,11 @@ pub struct EngineSection {
     /// Run3 found no gross edge, so momentum is evaluated and logged as
     /// shadow only (no execution, legacy suite unaffected) until fresh
     /// out-of-sample/paper evidence justifies enabling. Absent key = false.
+    /// HARD INTERLOCK: `momentum_entries_enabled=true` is only valid
+    /// together with `shadow_mode=true` (soak evidence collection with
+    /// all execution blocked). Live momentum requires Yoga's explicit
+    /// approval and a deliberate code/config change removing this
+    /// interlock; validate() rejects momentum-on + shadow-off.
     #[serde(default)]
     pub momentum_entries_enabled: bool,
     /// TRUE shadow mode. Default FALSE. When true, ALL entry execution
@@ -391,6 +396,13 @@ impl EngineConfig {
             }
             _ => {}
         }
+        // Momentum/shadow hard interlock: momentum entries may only be
+        // enabled under true shadow mode. Live momentum still requires
+        // Yoga's explicit approval; until then this is a config error,
+        // not a warning, so a config edit alone can never go live.
+        if e.momentum_entries_enabled && !e.shadow_mode {
+            return Err(err("momentum_entries_enabled=true requires shadow_mode=true (hard interlock: live momentum needs explicit approval and interlock removal)"));
+        }
         // Scanner funnel ordering.
         if sc.deep_limit == 0 || sc.deep_limit > sc.candidate_limit || sc.candidate_limit > sc.broad_limit {
             return Err(err("scanner funnel must satisfy 0 < deep_limit <= candidate_limit <= broad_limit"));
@@ -610,6 +622,17 @@ mod tests {
     #[test] fn intervals_positive() { let mut c=ok_cfg(); c.engine.scan_interval_ms=0; assert!(c.validate().is_err()); }
     #[test] fn live_without_exchange_sl_forbidden() { let mut c=ok_cfg(); c.engine.mode=ExecutionMode::Live; c.exchange.testnet=false; c.exchange.use_exchange_side_hard_sl=false; assert!(c.validate().is_err()); }
     #[test] fn paper_on_prod_forbidden_live_testnet_allowed() { let mut c=ok_cfg(); c.exchange.testnet=false; assert!(c.validate().is_err()); let mut c=ok_cfg(); c.engine.mode=ExecutionMode::Live; assert!(c.validate().is_ok()); }
+    #[test] fn momentum_on_requires_shadow_mode_interlock() {
+        let mut cfg = ok_cfg();
+        cfg.engine.momentum_entries_enabled = true;
+        cfg.engine.shadow_mode = false;
+        assert!(cfg.validate().is_err(), "momentum on + shadow off must be rejected");
+        cfg.engine.shadow_mode = true;
+        assert!(cfg.validate().is_ok(), "momentum on under shadow must validate");
+        cfg.engine.momentum_entries_enabled = false;
+        cfg.engine.shadow_mode = false;
+        assert!(cfg.validate().is_ok());
+    }
     #[test] fn tradfi_default_off() { assert!(!ok_cfg().exchange.allow_tradfi_perpetuals); }
     #[test] fn momentum_entries_default_off() { assert!(!ok_cfg().engine.momentum_entries_enabled); }
     #[test] fn shadow_mode_default_off_and_absent_key_is_false() {

@@ -253,6 +253,17 @@ impl HierarchicalScanner {
                 }
                 let mut min_notional_f64 = 5.0_f64;
                 if let Some(specs) = active_specs {
+                    // Specs loaded from exchangeInfo exclude contracts
+                    // the account cannot trade (e.g. TradFi perps without
+                    // a signed agreement when allow_tradfi=false). A
+                    // ticker with no spec is therefore not-signed /
+                    // unknown and must never reach the tournament;
+                    // previously it fell through with a default spec.
+                    // >=100 specs = full exchangeInfo load (prod ~919);
+                    // partial spec maps in tests/bootstrap don't trigger.
+                    if specs.len() >= 100 && !specs.contains_key(&t.symbol) {
+                        return None;
+                    }
                     if let Some(sp) = specs.get(&t.symbol) {
                         if sp.status != ContractStatus::Trading
                             || (sp.requires_tradfi_agreement && !self.allow_tradfi_perpetuals)

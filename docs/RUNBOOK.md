@@ -34,3 +34,23 @@ decision/no-trade logging continue. Would-be entries persist to
 symbol/side/strategy per 900s). Existing-position protection is
 unaffected. Startup logs a SHADOW MODE banner. Turning it off and
 starting live still requires explicit operator approval.
+
+### Momentum under shadow (hard interlock)
+
+`momentum_entries_enabled=true` is only valid together with
+`shadow_mode=true`. Config validation rejects momentum-on +
+shadow-off: live momentum still requires Yoga's explicit approval
+and a deliberate change removing the interlock in
+`crates/domain/src/config.rs`. A config edit alone can never enable
+live momentum entries. Under shadow, momentum setups flow through
+the full pipeline and persist as ShadowEnter; sizing rejections
+persist separately as `action='ShadowSizingRejected'`,
+`reason_code='SHADOW_SIZING_REJECTED'`.
+
+Scan-stage eligibility: symbols with no contract spec while specs
+are loaded (not-signed/unknown contracts such as TradFi perps
+without a signed agreement), TradFi-agreement contracts while
+`allow_tradfi_perpetuals=false`, non-trading contracts, and symbols
+whose `min_notional` exceeds the account tier's max affordable
+notional are filtered before deep analysis and again before
+tournament evaluation (watchlist symbols included).
