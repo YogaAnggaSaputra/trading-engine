@@ -2176,8 +2176,10 @@ dependencies = [
  "domain",
  "rust_decimal",
  "serde",
+ "serde_json",
  "statistics",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]

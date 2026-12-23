@@ -1,5 +1,6 @@
 pub mod momentum_wiring;
 pub mod observatory;
+pub mod shadow_fixture;
 pub mod setup_guard;
 pub mod ws_pool;
 pub use observatory::*;
@@ -10,8 +11,9 @@ use accountability::{AccountabilityReport, PredictionAccountabilityEngine};
 use adaptive_learning::{AdaptiveLearningEngine, AdaptiveLearningSummary, TradingSession};
 use backtesting::{run_backtest, BacktestConfig, BacktestReport};
 use capital_management::{
-    check_sizing_feasibility, resolve_capital_profile, AdaptiveCapitalProfile, CachedFeasibilityRejection,
-    CapitalTier, FeasibilityCache, FeasibilityInputs, KellyVolContext,
+    check_sizing_feasibility, effective_risk_cap, resolve_capital_profile, AdaptiveCapitalProfile,
+    CachedFeasibilityRejection, CapitalTier, FeasibilityCache, FeasibilityInputs, KellyVolContext,
+    RiskCapContext,
 };
 use chrono::{Datelike, DateTime, Utc};
 use counterfactual::{actual_fee_r_cost, evaluate_counterfactual, post_entry_candles};
@@ -216,6 +218,10 @@ pub struct EngineRuntime {
     /// epoch secs. Bounds decision_logs growth during shadow soak:
     /// a repeated would-be entry persists at most once per window.
     shadow_last_persisted: RwLock<HashMap<String, i64>>,
+    /// Shadow fixture positive-control state (one injection per run;
+    /// only active when shadow_fixture_injection_enabled, which config
+    /// validation restricts to shadow_mode + momentum on).
+    shadow_fixture: RwLock<shadow_fixture::ShadowFixtureState>,
 }
 
 /// Cached momentum classification for one symbol (runtime wiring).
@@ -426,6 +432,10 @@ impl EngineRuntime {
 
         let now = Utc::now();
         let mut portfolio = PortfolioBook::new(config.engine.initial_equity_usdt);
+        portfolio.set_streak_decay_policy(
+            config.risk.losing_streak_decay_secs,
+            config.risk.losing_streak_decay_floor,
+        );
         if let Ok(Some(raw_risk)) = store.get_system_state("portfolio_risk_state") {
             if let Ok(persisted) = serde_json::from_str::<PersistedRiskState>(&raw_risk) {
                 portfolio.restore_persisted_state(&persisted, now);
@@ -621,6 +631,10 @@ impl EngineRuntime {
                 momentum::entry::CooldownConfig::default(),
             )),
             shadow_last_persisted: RwLock::new(HashMap::new()),
+            shadow_fixture: RwLock::new(shadow_fixture::ShadowFixtureState::new(
+                now,
+                std::process::id(),
+            )),
         }))
     }
 
@@ -1128,6 +1142,20 @@ impl EngineRuntime {
     /// EVEN WHEN FLAT (fixes flat-state operational-mode deadlock!).
     pub fn refresh_operational_mode(&self, now: DateTime<Utc>) -> (OperationalMode, bool) {
         self.sync_kill_switch_from_db();
+        // Anti-lockout streak decay: materialize + log + persist. Daily
+        // loss / max drawdown hard halts are evaluated from drawdown
+        // anchors below and are never relaxed by decay.
+        let decay_event = self.portfolio.write().unwrap().apply_streak_decay(now);
+        if let Some(ev) = decay_event {
+            info!(
+                streak_before = ev.before,
+                streak_after = ev.after,
+                decay_steps = ev.steps,
+                decay_secs = self.config.risk.losing_streak_decay_secs,
+                "Losing streak decayed after no-trade period (anti-lockout)"
+            );
+            self.persist_risk_state();
+        }
         let rolled_day = {
             let mut book = self.portfolio.write().unwrap();
             let prev_day = book.last_day_ordinal;
@@ -1926,6 +1954,9 @@ impl EngineRuntime {
         equity_usdt: Decimal,
         cap_profile: &AdaptiveCapitalProfile,
         friction_bps: f64,
+        atr_pct: f64,
+        grade_scale: f64,
+        kelly_ctx: Option<KellyVolContext>,
     ) -> Result<(), String> {
         let sl_dist_pct = if entry_price > Decimal::ZERO {
             ((entry_price - hard_sl).abs() / entry_price).to_f64().unwrap_or(0.0)
@@ -1933,9 +1964,30 @@ impl EngineRuntime {
             0.0
         };
         let now_unix = Utc::now().timestamp();
+        // Unified effective cap: identical function/inputs as sizing
+        // (streak effective after decay, grade, drawdown, volatility,
+        // heat). Feasibility budget and bump ceiling both use it.
+        let snap = self.portfolio.read().unwrap().snapshot(&HashMap::new());
+        let cap = effective_risk_cap(
+            cap_profile,
+            &self.config.risk,
+            snap.consecutive_losses,
+            grade_scale,
+            atr_pct,
+            kelly_ctx,
+            RiskCapContext {
+                daily_drawdown_pct: snap.daily_drawdown_pct,
+                weekly_drawdown_pct: snap.weekly_drawdown_pct,
+                total_drawdown_pct: snap.total_drawdown_pct,
+                portfolio_exposure_pct: snap.exposure_pct_of_equity,
+            },
+        );
+        if cap.hard_halt {
+            return Err("drawdown_hard_halt".to_string());
+        }
         {
             let cache = self.feasibility_cache.read().unwrap();
-            if let Some(reason) = cache.active_rejection(
+            if let Some(reason) = cache.active_rejection_with_cap(
                 sym.as_str(),
                 side,
                 setup_id,
@@ -1943,21 +1995,16 @@ impl EngineRuntime {
                 sl_dist_pct,
                 equity_usdt,
                 cap_profile.max_affordable_notional_usdt,
+                cap.cap_pct,
             ) {
                 return Err(format!("cached:{}", reason.code()));
             }
         }
-        let available_margin = self
-            .portfolio
-            .read()
-            .unwrap()
-            .snapshot(&HashMap::new())
-            .available_margin_usdt;
+        let available_margin = snap.available_margin_usdt;
         let inputs = FeasibilityInputs {
             equity_usdt,
-            risk_budget_usdt: equity_usdt * cap_profile.effective_max_risk_per_trade_pct
-                / Decimal::new(100, 0),
-            hard_risk_cap_pct: self.config.risk.max_risk_per_trade_pct,
+            risk_budget_usdt: equity_usdt * cap.cap_pct / Decimal::new(100, 0),
+            hard_risk_cap_pct: cap.cap_pct,
             entry_price,
             hard_sl,
             min_notional_usdt: spec.min_notional,
@@ -1983,6 +2030,7 @@ impl EngineRuntime {
                     sl_dist_pct,
                     equity_usdt,
                     cap_notional_usdt: cap_profile.max_affordable_notional_usdt,
+                    effective_cap_pct: cap.cap_pct,
                     cached_at_unix: now_unix,
                 },
             );
@@ -2347,6 +2395,9 @@ impl EngineRuntime {
                             live_eq,
                             &cap_profile,
                             friction_bps,
+                            a.features.atr_pct,
+                            1.0,
+                            None,
                         ) {
                             skipped_size_infeasible += 1;
                             info!(
@@ -4155,6 +4206,698 @@ impl EngineRuntime {
         }
     }
 
+    /// TP plan for a signal, identical construction for organic
+    /// candidates and the shadow fixture (predictive builder +
+    /// notional adaptation at the tier's estimated size).
+    fn tp_plan_for_signal(
+        &self,
+        sig: &strategy::StrategySignal,
+        analysis: &SymbolFullAnalysis,
+        spec: &ContractSpec,
+        equity_usdt: Decimal,
+        cap_prof: &AdaptiveCapitalProfile,
+    ) -> domain::TpPlan {
+        let mut plan = build_predictive_tp_plan(
+            sig.entry_price,
+            sig.suggested_hard_sl,
+            sig.side,
+            &analysis.features,
+            &analysis.structure,
+            &analysis.liquidity,
+        );
+        let sl_pct_est = ((sig.entry_price - sig.suggested_hard_sl).abs()
+            / sig.entry_price.max(Decimal::new(1, 8)))
+            + Decimal::new(20, 4);
+        let risk_budget = equity_usdt
+            * cap_prof.effective_max_risk_per_trade_pct
+            / Decimal::new(100, 0);
+        let est_notional = if sl_pct_est > Decimal::ZERO {
+            (risk_budget / sl_pct_est)
+                .min(cap_prof.max_affordable_notional_usdt)
+                .max(spec.min_notional)
+        } else {
+            cap_prof.max_affordable_notional_usdt.max(spec.min_notional)
+        };
+        adapt_tp_plan_for_notional(
+            &mut plan,
+            sig.entry_price,
+            sig.suggested_hard_sl,
+            est_notional,
+            spec.min_notional,
+        );
+        plan
+    }
+
+    /// Win probability + Kelly/vol context, identical construction
+    /// for organic candidates and the shadow fixture.
+    fn kelly_ctx_for(
+        &self,
+        sig: &strategy::StrategySignal,
+        analysis: &SymbolFullAnalysis,
+        plan: &domain::TpPlan,
+        cap_prof: &AdaptiveCapitalProfile,
+    ) -> (f64, KellyVolContext) {
+        let raw_win_prob = match sig.side {
+            domain::Side::Long => analysis.prediction.scenarios.bullish_continuation,
+            domain::Side::Short => analysis.prediction.scenarios.bearish_reversal,
+        };
+        let win_prob = if is_range_or_reversal_strategy(&sig.strategy_id)
+            && matches!(
+                sig.regime,
+                domain::MarketRegime::Sideways | domain::MarketRegime::Transition
+            )
+        {
+            let struct_p =
+                raw_win_prob + analysis.prediction.scenarios.sideways_consolidation * 0.30;
+            let conf_p = (sig.confluence_score_0_100 / 135.0).clamp(0.40, 0.72);
+            (struct_p * 0.55 + conf_p * 0.45)
+                .max(raw_win_prob)
+                .clamp(0.20, 0.82)
+        } else {
+            raw_win_prob
+        };
+        let forecast_vol = analysis
+            .features
+            .garch_volatility
+            .max(analysis.features.yang_zhang_volatility)
+            .max(analysis.features.ewma_volatility);
+        let (losing_streak_now, live_mode_now) = (
+            self.portfolio
+                .read()
+                .unwrap()
+                .effective_consecutive_losses_at(Utc::now()),
+            self.risk.read().unwrap().mode(),
+        );
+        let kelly_ctx = KellyVolContext::for_capital_tier(
+            cap_prof.tier,
+            losing_streak_now,
+            live_mode_now,
+            win_prob,
+            plan.expected_rr.to_f64().unwrap_or(1.5),
+            forecast_vol,
+        )
+        .with_setup_grade_scale(sig.setup_grade.risk_scale());
+        (win_prob, kelly_ctx)
+    }
+
+    /// Persist a fixture funnel record (`action='ShadowFixture'`),
+    /// always tagged `source=fixture`. Selection-blocked records are
+    /// deduped per SHADOW_PERSIST_WINDOW_SECS; the injected run's
+    /// completion record is always written exactly once.
+    fn persist_shadow_fixture_funnel(
+        &self,
+        reason_code: &str,
+        symbol: &Symbol,
+        mut evidence: serde_json::Value,
+        dedup: bool,
+    ) -> bool {
+        let now = Utc::now();
+        if dedup {
+            let key = format!("fixture|{reason_code}");
+            let mut seen = self.shadow_last_persisted.write().unwrap();
+            if let Some(&last) = seen.get(&key) {
+                if now.timestamp() - last < SHADOW_PERSIST_WINDOW_SECS {
+                    return false;
+                }
+            }
+            seen.insert(key, now.timestamp());
+        }
+        if let Some(obj) = evidence.as_object_mut() {
+            obj.insert("source".into(), serde_json::json!(shadow_fixture::FIXTURE_SOURCE));
+            obj.insert("shadow_mode".into(), serde_json::json!(true));
+        }
+        let rec = DecisionLogRecord {
+            decision_id: Uuid::new_v4(),
+            symbol: symbol.clone(),
+            action: "ShadowFixture".into(),
+            reason_code: reason_code.into(),
+            explanation: format!(
+                "shadow fixture funnel source=fixture reason={reason_code} (positive control; excluded from organic statistics)"
+            ),
+            evidence_json: evidence,
+            created_at: now,
+        };
+        match self.store.insert_decision_log(&rec) {
+            Ok(()) => true,
+            Err(e) => {
+                error!(error = %e, "Failed persisting shadow fixture funnel");
+                false
+            }
+        }
+    }
+
+    /// Shadow fixture selection + injection. Runs after discovery and
+    /// candidate assembly, before the tournament loop's scan filter.
+    ///
+    /// Selection probes evaluate the REAL gate functions (scan filter,
+    /// freshness, analysis, timing, decision incl. uncertainty,
+    /// sizing feasibility, risk gateway, EV) for discovered
+    /// candidates and pick the first that honestly passes all of
+    /// them, with a dry-sizing proof (fresh spec, current price,
+    /// Nano risk budget, qty above min-qty, notional inside the tier
+    /// cap with >=5% margin). Exactly one candidate is then injected
+    /// at the front of `candidate_syms`; the tournament loop re-runs
+    /// every gate on it and the shadow gate blocks execution. If no
+    /// candidate passes (e.g. every candidate stops at uncertainty
+    /// or sizing), nothing is injected, the funnel histogram split by
+    /// momentum class (early/established/exhausted/unclassified) and
+    /// rejection reason is persisted, and selection retries next
+    /// cycle. Stopping at uncertainty is NOT a passed positive
+    /// control; only a fixture `ShadowEnter` is.
+    fn maybe_inject_shadow_fixture(
+        &self,
+        candidate_syms: &mut Vec<Symbol>,
+        marks: &HashMap<Symbol, Decimal>,
+        active_session: TradingSession,
+        cycle_id: u64,
+    ) {
+        if !self.config.engine.shadow_fixture_injection_enabled {
+            return;
+        }
+        let (fixture_id, attempts) = {
+            let mut st = self.shadow_fixture.write().unwrap();
+            if !st.is_pending() {
+                return;
+            }
+            st.selection_attempts += 1;
+            (st.fixture_id.clone(), st.selection_attempts)
+        };
+        let now = Utc::now();
+        let equity = self.portfolio.read().unwrap().equity_usdt;
+        let cap_prof = resolve_capital_profile(equity, &self.config.risk);
+        let mode = self.risk.read().unwrap().mode();
+        let maker_bps = self.config.exchange.maker_fee_bps.to_f64().unwrap_or(2.0);
+        let taker_bps = self.config.exchange.taker_fee_bps.to_f64().unwrap_or(5.0);
+        let specs_refresh_age_ms =
+            now.timestamp_millis() - self.last_contract_specs_refresh_ms.load(Ordering::Relaxed);
+        let paper_mode = self.config.engine.mode == domain::ExecutionMode::Paper
+            || self.exchange.is_paper();
+        let specs_guard = self.specs.read().unwrap();
+        let specs_len = specs_guard.len();
+        let specs_loaded = self.config.engine.mode != domain::ExecutionMode::Paper
+            && specs_len >= 100;
+
+        let mut funnel: Vec<shadow_fixture::FixtureFunnelStage> = Vec::new();
+        // Histogram key: "{momentum_class}:{stage}:{reason}".
+        let mut histogram: HashMap<String, u64> = HashMap::new();
+        let record = |funnel: &mut Vec<shadow_fixture::FixtureFunnelStage>,
+                          histogram: &mut HashMap<String, u64>,
+                          class: &str,
+                          stage: &str,
+                          reason: &str,
+                          detail: String| {
+            *histogram
+                .entry(format!("{class}:{stage}:{reason}"))
+                .or_insert(0) += 1;
+            funnel.push(shadow_fixture::FixtureFunnelStage::fail(
+                stage,
+                format!("class={class} reason={reason} {detail}"),
+            ));
+        };
+
+        // Probe pool: ranked discovery candidates first, then other
+        // symbols already in market data (deep-probed this cycle).
+        // The deep scan's ATR-distance sizing pre-check can reject
+        // every Nano candidate before ranking; the fixture must still
+        // be able to prove sizing with its own SL construction, so
+        // its pool is not limited to ranked survivors. Injection
+        // still happens after discovery, before the tournament scan
+        // filter, and every gate below applies unchanged.
+        let mut probe_pool: Vec<Symbol> = candidate_syms.clone();
+        {
+            let mut extra = self.market_data.read().unwrap().all_symbols();
+            extra.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+            for sym in extra {
+                if !probe_pool.contains(&sym) {
+                    probe_pool.push(sym);
+                }
+            }
+        }
+        if probe_pool.is_empty() {
+            record(&mut funnel, &mut histogram, "unclassified", "discovery",
+                "DISCOVERY_EMPTY", "no ranked candidates and no market-data symbols".into());
+        }
+        for sym in probe_pool.iter().take(24).cloned().collect::<Vec<_>>() {
+            let snap = self.momentum_snapshot(&sym);
+            let class_label = match snap.map(|s| s.class) {
+                Some(momentum::MomentumClass::Early) => "early",
+                Some(momentum::MomentumClass::Established) => "established",
+                Some(momentum::MomentumClass::Exhausted) => "exhausted",
+                _ => "unclassified",
+            };
+            // 1. Fixture spec eligibility (non-TradFi, trading, fresh
+            //    non-fallback spec, min-notional margin vs cap).
+            let spec = specs_guard.get(&sym).cloned();
+            if let Some(code) = shadow_fixture::fixture_spec_block_reason(
+                spec.as_ref(),
+                specs_len,
+                specs_refresh_age_ms,
+                now,
+                cap_prof.max_affordable_notional_usdt,
+                paper_mode,
+            ) {
+                record(&mut funnel, &mut histogram, class_label, "spec", code,
+                    format!("symbol={sym}"));
+                continue;
+            }
+            let spec = spec.expect("eligible spec present");
+            // 2. Organic scan filter, same call as the tournament loop.
+            if let Some(code) = scan_candidate_block_reason(
+                Some(&spec),
+                specs_loaded,
+                self.config.exchange.allow_tradfi_perpetuals,
+                cap_prof.max_affordable_notional_usdt,
+            ) {
+                record(&mut funnel, &mut histogram, class_label, "scan_filter", code,
+                    format!("symbol={sym}"));
+                continue;
+            }
+            // 3. Freshness + real analysis.
+            if let Err(e) = self.market_data.read().unwrap().validate_freshness(&sym, now) {
+                record(&mut funnel, &mut histogram, class_label, "freshness",
+                    "STALE_DATA", format!("symbol={sym} {e}"));
+                continue;
+            }
+            let analysis = match self.analyze_symbol(&sym) {
+                Ok(a) => a,
+                Err(e) => {
+                    record(&mut funnel, &mut histogram, class_label, "analysis",
+                        "ANALYSIS_FAILED", format!("symbol={sym} {e}"));
+                    continue;
+                }
+            };
+            if self.symbol_cooldown_remaining(&sym, now).is_some() {
+                record(&mut funnel, &mut histogram, class_label, "cooldown",
+                    "SYMBOL_IN_COOLDOWN", format!("symbol={sym}"));
+                continue;
+            }
+            // Side from the real prediction (preferred side, else the
+            // stronger directional scenario).
+            let side = analysis.prediction.preferred_side.unwrap_or_else(|| {
+                if analysis.prediction.scenarios.bullish_continuation
+                    >= analysis.prediction.scenarios.bearish_reversal
+                {
+                    domain::Side::Long
+                } else {
+                    domain::Side::Short
+                }
+            });
+            if let Some(s) = snap {
+                if s.class == momentum::MomentumClass::Exhausted && s.side == Some(side) {
+                    record(&mut funnel, &mut histogram, class_label, "momentum",
+                        "EXHAUSTED_NO_CHASE", format!("symbol={sym} side={side:?}"));
+                    continue;
+                }
+            }
+            let entry_price = Decimal::try_from(analysis.features.last_price)
+                .unwrap_or(Decimal::ZERO);
+            if entry_price <= Decimal::ZERO {
+                record(&mut funnel, &mut histogram, class_label, "analysis",
+                    "NO_MARKET_PRICE", format!("symbol={sym}"));
+                continue;
+            }
+            let total_cost_bps = maker_bps
+                + taker_bps
+                + analysis.liquidity.spread_bps
+                + analysis.liquidity.effective_slippage_bps();
+            let sl_grid = shadow_fixture::fixture_sl_candidates_bps(
+                analysis.features.atr_pct,
+                total_cost_bps,
+            );
+            if sl_grid.is_empty() {
+                record(&mut funnel, &mut histogram, class_label, "sl_window",
+                    "SL_WINDOW_INFEASIBLE",
+                    format!("symbol={sym} atr_pct={:.5} cost_bps={total_cost_bps:.1}",
+                        analysis.features.atr_pct));
+                continue;
+            }
+            // 4. SL-distance construction search: every candidate
+            //    distance runs the real timing/decision/sizing/risk/EV
+            //    gates. First fully-passing construction wins.
+            let mut deepest: (&str, String, String) = (
+                "sl_window",
+                "NO_SL_PASSED".into(),
+                format!("symbol={sym}"),
+            );
+            let mut injected: Option<(
+                strategy::StrategySignal,
+                serde_json::Value,
+                serde_json::Value,
+            )> = None;
+            for sl_bps in sl_grid {
+                let sig = shadow_fixture::fixture_signal(
+                    &fixture_id, &sym, side, analysis.regime.regime,
+                    entry_price, sl_bps, now,
+                );
+                let timing = evaluate_entry_timing(
+                    &sig, &analysis.features, &analysis.structure,
+                    &analysis.order_flow, &analysis.regime, now,
+                    sig.max_z_overextension,
+                );
+                if timing.verdict != EntryTimingVerdict::ExecuteNow {
+                    deepest = ("timing", format!("{:?}", timing.verdict),
+                        format!("symbol={sym} {}", timing.reason));
+                    break; // timing does not depend on SL distance
+                }
+                let plan = self.tp_plan_for_signal(&sig, &analysis, &spec, equity, &cap_prof);
+                let secs_to_next_funding = self
+                    .market_data
+                    .read()
+                    .unwrap()
+                    .get(&sym)
+                    .and_then(|s| s.derivatives.latest())
+                    .map(|d| (d.next_funding_time - now).num_seconds());
+                let dec = {
+                    let learning = self.learning.read().unwrap();
+                    evaluate_entry_decision_full(
+                        &sym, mode, &self.config.risk, Some(&sig), Some(&timing),
+                        &analysis.prediction, &analysis.liquidity, &learning,
+                        plan.expected_rr, analysis.derivatives.funding_rate_bps,
+                        maker_bps, taker_bps, Some(sl_bps), secs_to_next_funding,
+                    )
+                };
+                if matches!(dec.action, TradeAction::Wait) {
+                    deepest = ("decision", dec.reason_code.clone(),
+                        format!("symbol={sym} sl_bps={sl_bps:.0} uncertainty={:.3} max_uncertainty={:.3} fused={:.1} {}",
+                            analysis.prediction.uncertainty_score,
+                            self.config.risk.max_uncertainty_for_entry,
+                            dec.fused_score_0_100, dec.explanation));
+                    continue;
+                }
+                let friction_bps = total_cost_bps;
+                let (win_prob, kelly_ctx) =
+                    self.kelly_ctx_for(&sig, &analysis, &plan, &cap_prof);
+                if let Err(code) = self.sizing_feasibility_gate(
+                    &sym, side, &sig.strategy_id, sig.entry_price,
+                    sig.suggested_hard_sl, &spec, equity, &cap_prof, friction_bps,
+                    analysis.features.atr_pct, sig.setup_grade.risk_scale(), Some(kelly_ctx),
+                ) {
+                    deepest = ("sizing_feasibility", code.clone(),
+                        format!("symbol={sym} sl_bps={sl_bps:.0}"));
+                    continue;
+                }
+                let approval = {
+                    let risk = self.risk.read().unwrap();
+                    let book = self.portfolio.read().unwrap();
+                    risk.approve_entry_with_kelly(
+                        &sym, side, sig.entry_price, sig.suggested_hard_sl,
+                        analysis.features.atr_pct, &spec, &book, marks,
+                        Some(kelly_ctx),
+                    )
+                };
+                if !approval.approved {
+                    deepest = ("risk", "RISK_GATEWAY_REJECTED".into(),
+                        format!("symbol={sym} sl_bps={sl_bps:.0} {}",
+                            approval.rejection_reason.clone().unwrap_or_default()));
+                    continue;
+                }
+                let Some(sizing) = approval.sizing else {
+                    deepest = ("risk", "APPROVAL_WITHOUT_SIZING_PLAN".into(),
+                        format!("symbol={sym} sl_bps={sl_bps:.0}"));
+                    continue;
+                };
+                // Dry-sizing proof (Alfi): qty strictly above min-qty,
+                // notional at/above min-notional and inside the tier
+                // cap with >=5% margin, from the fresh spec, current
+                // price and Nano risk budget.
+                let cap = cap_prof.max_affordable_notional_usdt;
+                let cap_margin_pct = if cap > Decimal::ZERO {
+                    ((cap - sizing.notional_usdt) / cap * Decimal::new(100, 0))
+                        .to_f64().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                if sizing.quantity <= spec.min_qty
+                    || sizing.notional_usdt < spec.min_notional
+                    || sizing.notional_usdt > cap * Decimal::new(95, 2)
+                {
+                    deepest = ("dry_sizing", "DRY_SIZING_MARGIN_FAILED".into(),
+                        format!("symbol={sym} qty={} min_qty={} notional={} min_notional={} cap={cap} cap_margin_pct={cap_margin_pct:.1}",
+                            sizing.quantity, spec.min_qty, sizing.notional_usdt,
+                            spec.min_notional));
+                    continue;
+                }
+                // EV gate, same inputs as the tournament loop.
+                let rt_cost_bps = total_cost_bps;
+                let net_ev_r = compute_plan_net_ev_r(
+                    &plan, sig.entry_price, sig.suggested_hard_sl, win_prob, rt_cost_bps,
+                );
+                let (session_weight, symbol_weight) = {
+                    let learning = self.learning.read().unwrap();
+                    (learning.session_weight(active_session), learning.symbol_weight(&sym))
+                };
+                let ranking_inputs = RankingInputs {
+                    side,
+                    p_win: win_prob,
+                    rr: plan.expected_rr.to_f64().unwrap_or(0.0),
+                    sl_dist_bps: sl_bps,
+                    maker_fee_bps: maker_bps,
+                    taker_fee_bps: taker_bps,
+                    spread_bps: analysis.liquidity.spread_bps,
+                    slippage_bps: analysis.liquidity.effective_slippage_bps(),
+                    funding_rate_bps: analysis.derivatives.funding_rate_bps,
+                    funding_intervals: 1.0,
+                    stage: snap.map(|s| ranking_stage(s.class))
+                        .unwrap_or(RankingStage::Unknown),
+                    extension_atr: snap.map(|s| s.extension_atr).unwrap_or(0.0),
+                    liquidity_quality: (1.0
+                        - (analysis.liquidity.spread_bps / 50.0).clamp(0.0, 1.0))
+                    .clamp(0.0, 1.0),
+                    correlation_penalty: 0.0,
+                    uncertainty: analysis.prediction.uncertainty_score,
+                    data_stale: false,
+                    session_weight,
+                    symbol_weight,
+                };
+                let (ev_verdict, _) = ev_gate(&ranking_inputs, 0.0);
+                if !ev_verdict.allows_execution() || net_ev_r <= 0.0 {
+                    deepest = ("ev_gate", ev_verdict.reason_code().into(),
+                        format!("symbol={sym} sl_bps={sl_bps:.0} net_ev_r={net_ev_r:.3}"));
+                    continue;
+                }
+                let risk_budget = equity
+                    * cap_prof.effective_max_risk_per_trade_pct
+                    / Decimal::new(100, 0);
+                let dry_sizing = serde_json::json!({
+                    "source": shadow_fixture::FIXTURE_SOURCE,
+                    "fixture_id": fixture_id,
+                    "symbol": sym.as_str(),
+                    "side": format!("{side:?}"),
+                    "spec_updated_at": spec.updated_at.to_rfc3339(),
+                    "spec_age_ms": (now - spec.updated_at).num_milliseconds(),
+                    "specs_len": specs_len,
+                    "entry_price": entry_price.to_string(),
+                    "sl_bps": sl_bps,
+                    "atr_pct": analysis.features.atr_pct,
+                    "equity_usdt": equity.to_string(),
+                    "capital_tier": format!("{:?}", cap_prof.tier),
+                    "risk_budget_usdt": risk_budget.to_string(),
+                    "effective_max_risk_per_trade_pct":
+                        cap_prof.effective_max_risk_per_trade_pct.to_string(),
+                    "qty": sizing.quantity.to_string(),
+                    "min_qty": spec.min_qty.to_string(),
+                    "qty_above_min_qty": sizing.quantity > spec.min_qty,
+                    "notional_usdt": sizing.notional_usdt.to_string(),
+                    "min_notional_usdt": spec.min_notional.to_string(),
+                    "cap_notional_usdt": cap.to_string(),
+                    "cap_margin_pct": cap_margin_pct,
+                    "leverage": sizing.leverage.to_string(),
+                    "risk_pct_of_equity": sizing.risk_pct_of_equity.to_string(),
+                    "bumped_to_min_notional": sizing.bumped_to_min_notional,
+                });
+                let decision_features = serde_json::json!({
+                    "source": shadow_fixture::FIXTURE_SOURCE,
+                    "fixture_id": fixture_id,
+                    "symbol": sym.as_str(),
+                    "side": format!("{side:?}"),
+                    "momentum_class": class_label,
+                    "regime": format!("{:?}", analysis.regime.regime),
+                    "uncertainty": analysis.prediction.uncertainty_score,
+                    "max_uncertainty_for_entry": self.config.risk.max_uncertainty_for_entry,
+                    "uncertainty_gate_passed_on_data":
+                        analysis.prediction.uncertainty_score
+                            <= self.config.risk.max_uncertainty_for_entry,
+                    "directional_confidence_0_100":
+                        analysis.prediction.directional_confidence_0_100,
+                    "p_bullish": analysis.prediction.scenarios.bullish_continuation,
+                    "p_sideways": analysis.prediction.scenarios.sideways_consolidation,
+                    "p_bearish": analysis.prediction.scenarios.bearish_reversal,
+                    "declared_confluence": shadow_fixture::FIXTURE_CONFLUENCE,
+                    "fused_score_0_100": dec.fused_score_0_100,
+                    "operational_mode": format!("{mode:?}"),
+                    "spread_bps": analysis.liquidity.spread_bps,
+                    "spread_widened": analysis.liquidity.spread_widened,
+                    "total_cost_bps": total_cost_bps,
+                    "fee_drag_pct_of_r": total_cost_bps / sl_bps * 100.0,
+                    "estimated_rr": plan.expected_rr.to_string(),
+                    "min_net_rr_ratio": self.config.risk.min_net_rr_ratio.to_string(),
+                    "funding_rate_bps": analysis.derivatives.funding_rate_bps,
+                    "win_prob": win_prob,
+                    "net_ev_r": net_ev_r,
+                    "decision_reason_code": dec.reason_code,
+                });
+                injected = Some((sig, dry_sizing, decision_features));
+                break;
+            }
+            match injected {
+                Some((sig, dry_sizing, decision_features)) => {
+                    funnel.push(shadow_fixture::FixtureFunnelStage::pass(
+                        "selection",
+                        format!("class={class_label} symbol={sym} side={side:?} \
+                                 dry_sizing and decision features recorded"),
+                    ));
+                    {
+                        let mut st = self.shadow_fixture.write().unwrap();
+                        st.status = shadow_fixture::FixtureStatus::Injected;
+                        st.symbol = Some(sym.clone());
+                        st.side = Some(side);
+                        st.signal = Some(sig);
+                        st.funnel = funnel;
+                        st.dry_sizing = Some(dry_sizing);
+                        st.decision_features = Some(decision_features);
+                    }
+                    candidate_syms.retain(|s| s != &sym);
+                    candidate_syms.insert(0, sym.clone());
+                    info!(
+                        cycle_id, symbol = %sym, side = ?side,
+                        source = shadow_fixture::FIXTURE_SOURCE,
+                        fixture_id = %fixture_id,
+                        "Shadow fixture injected after discovery (one per run); \
+                         tournament gates and shadow block apply unchanged"
+                    );
+                    return;
+                }
+                None => {
+                    let (stage, reason, detail) = deepest;
+                    record(&mut funnel, &mut histogram, class_label, stage, &reason, detail);
+                }
+            }
+        }
+
+        // No candidate honestly passed every gate this cycle. Record
+        // the funnel split by momentum class and rejection reason;
+        // the fixture stays pending and retries next cycle. This is
+        // explicitly NOT a passed positive control.
+        {
+            let mut st = self.shadow_fixture.write().unwrap();
+            st.last_selection_funnel = funnel.clone();
+        }
+        let histogram_json: serde_json::Map<String, serde_json::Value> = histogram
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect();
+        let evidence = serde_json::json!({
+            "fixture_id": fixture_id,
+            "selection_attempts": attempts,
+            "cycle_id": cycle_id,
+            "positive_control_passed": false,
+            "note": "no discovered candidate passed every gate; stopping at \
+                     uncertainty/sizing means the positive control has NOT passed",
+            "equity_usdt": equity.to_string(),
+            "capital_tier": format!("{:?}", cap_prof.tier),
+            "cap_notional_usdt": cap_prof.max_affordable_notional_usdt.to_string(),
+            "operational_mode": format!("{mode:?}"),
+            "histogram_by_class_stage_reason": histogram_json,
+            "funnel": serde_json::to_value(&funnel).unwrap_or(serde_json::Value::Null),
+        });
+        let anchor = candidate_syms
+            .first()
+            .cloned()
+            .unwrap_or_else(|| Symbol::new("BTCUSDT"));
+        if self.persist_shadow_fixture_funnel(
+            "FIXTURE_SELECTION_BLOCKED", &anchor, evidence, true,
+        ) {
+            warn!(
+                cycle_id, source = shadow_fixture::FIXTURE_SOURCE,
+                fixture_id = %fixture_id, selection_attempts = attempts,
+                histogram = ?histogram,
+                "Shadow fixture selection blocked: no candidate passed every gate \
+                 (positive control NOT passed yet)"
+            );
+        }
+    }
+
+    /// Close out the injected fixture after the tournament: derive
+    /// the outcome from its pipeline trace, persist the full funnel
+    /// exactly once, and mark the one-per-run fixture consumed.
+    /// `positive_control_passed` is true only when the fixture
+    /// reached the shadow gate (`terminal_stage == "shadow"`).
+    fn complete_shadow_fixture(&self, evaluations: &[CandidatePipelineTrace]) {
+        let (fixture_id, sym, funnel, dry_sizing, decision_features, attempts) = {
+            let st = self.shadow_fixture.read().unwrap();
+            if st.status != shadow_fixture::FixtureStatus::Injected {
+                return;
+            }
+            (
+                st.fixture_id.clone(),
+                st.symbol.clone(),
+                st.funnel.clone(),
+                st.dry_sizing.clone(),
+                st.decision_features.clone(),
+                st.selection_attempts,
+            )
+        };
+        let Some(sym) = sym else { return };
+        let trace = evaluations
+            .iter()
+            .find(|e| e.symbol == sym && e.source == shadow_fixture::FIXTURE_SOURCE);
+        let (outcome, passed, terminal_stage, reason) = match trace {
+            Some(t) if t.terminal_stage == "shadow" => (
+                "shadow_blocked".to_string(),
+                true,
+                t.terminal_stage.clone(),
+                t.execution_outcome.clone().unwrap_or_default(),
+            ),
+            Some(t) => (
+                "rejected_downstream".to_string(),
+                false,
+                t.terminal_stage.clone(),
+                t.decision_reason_code
+                    .clone()
+                    .or_else(|| t.risk_rejection_reason.clone())
+                    .or_else(|| t.execution_outcome.clone())
+                    .unwrap_or_default(),
+            ),
+            None => (
+                "not_evaluated".to_string(),
+                false,
+                "none".to_string(),
+                "fixture candidate produced no pipeline trace".to_string(),
+            ),
+        };
+        let mut funnel = funnel;
+        funnel.push(shadow_fixture::FixtureFunnelStage {
+            stage: terminal_stage.clone(),
+            passed,
+            detail: format!("outcome={outcome} reason={reason}"),
+        });
+        {
+            let mut st = self.shadow_fixture.write().unwrap();
+            st.status = shadow_fixture::FixtureStatus::Completed;
+            st.outcome = Some(outcome.clone());
+            st.funnel = funnel.clone();
+        }
+        let evidence = serde_json::json!({
+            "fixture_id": fixture_id,
+            "symbol": sym.as_str(),
+            "outcome": outcome,
+            "positive_control_passed": passed,
+            "terminal_stage": terminal_stage,
+            "reason": reason,
+            "selection_attempts": attempts,
+            "dry_sizing": dry_sizing,
+            "decision_features": decision_features,
+            "funnel": serde_json::to_value(&funnel).unwrap_or(serde_json::Value::Null),
+        });
+        self.persist_shadow_fixture_funnel("FIXTURE_FUNNEL", &sym, evidence, false);
+        info!(
+            symbol = %sym, source = shadow_fixture::FIXTURE_SOURCE,
+            fixture_id = %fixture_id, outcome = %outcome,
+            positive_control_passed = passed,
+            "Shadow fixture completed (one per run consumed)"
+        );
+    }
+
     /// Evaluates top ranked opportunities for new autonomous entry (P3 priority).
     pub async fn run_entry_scan_cycle(&self) -> Result<(), DomainError> {
         let cycle_started = Utc::now();
@@ -4368,6 +5111,15 @@ impl EngineRuntime {
             }
         }
 
+        // Shadow fixture positive control: after discovery, before
+        // the scan filter. Injects at most one deterministic fixture
+        // candidate per run at the front of the candidate list; the
+        // tournament loop below applies every gate unchanged and the
+        // shadow gate blocks execution. No-op unless enabled (config
+        // interlock restricts it to shadow_mode + momentum on).
+        self.maybe_inject_shadow_fixture(
+            &mut candidate_syms, &marks, active_session, cycle_id);
+
         // Phase 1 (Full-Cycle Tournament Selection — Deep Quant v3):
         // Evaluate ALL up-to-8 healthy candidates FIRST instead of blindly executing #1,
         // score every approved setup by Fat-Tail Net EV + Fused Score + Alpha + Session/Symbol Edge + Funding,
@@ -4387,6 +5139,7 @@ impl EngineRuntime {
             session_weight: f64,
             symbol_weight: f64,
             tournament_score: f64,
+            is_fixture: bool,
         }
 
         let mut evaluated_count = 0usize;
@@ -4400,8 +5153,14 @@ impl EngineRuntime {
                 break;
             }
             let from_wl = wl_set.contains(&sym);
+            let is_fixture = self.shadow_fixture.read().unwrap().is_injected_symbol(&sym);
             let mut trace = CandidatePipelineTrace {
                 symbol: sym.clone(),
+                source: if is_fixture {
+                    shadow_fixture::FIXTURE_SOURCE.into()
+                } else {
+                    "organic".into()
+                },
                 from_pullback_watchlist: from_wl,
                 terminal_stage: "freshness".into(),
                 passed_freshness: false,
@@ -4545,7 +5304,10 @@ impl EngineRuntime {
             });
 
             // 1. Check if a deferred PullbackWatchlist setup triggered on closed-bar retest + resumption
-            let triggered_pullback = self.pullback_watchlist.write().unwrap().try_trigger_for_symbol(
+            //    (skipped for the fixture candidate: its declared signal
+            //    must not consume organic pullback/momentum state)
+            let triggered_pullback = if is_fixture { None } else {
+                self.pullback_watchlist.write().unwrap().try_trigger_for_symbol(
                 &sym,
                 &m5_candles,
                 &analysis.features,
@@ -4553,7 +5315,8 @@ impl EngineRuntime {
                 &analysis.order_flow,
                 &analysis.regime,
                 Utc::now(),
-            );
+                )
+            };
 
             let ctx = StrategyContext {
                 symbol: &sym,
@@ -4573,7 +5336,7 @@ impl EngineRuntime {
             // signal is shadow-logged and legacy suite runs unaffected.
             // When enabled, legacy is fallback only when no momentum
             // setup triggers (documented in momentum_wiring).
-            let momentum_signal = {
+            let momentum_signal = if is_fixture { None } else {
                 let now_ms = Utc::now().timestamp_millis();
                 match momentum_wiring::evaluate_momentum_entries(&sym, &m5_candles, now_ms) {
                     Some(outcome) => {
@@ -4647,7 +5410,12 @@ impl EngineRuntime {
                     None => None,
                 }
             };
-            let signal = triggered_pullback.or(momentum_signal).or_else(|| {
+            let signal = if is_fixture {
+                // Declared fixture signal; every downstream gate
+                // (timing/decision/sizing/EV/shadow) runs unchanged.
+                self.shadow_fixture.read().unwrap().signal.clone()
+            } else {
+                triggered_pullback.or(momentum_signal).or_else(|| {
                 let learning_guard = self.learning.read().unwrap();
                 let evo_guard = self.evolution.read().unwrap();
                 let strat_guard = self.strategies.read().unwrap();
@@ -4660,7 +5428,8 @@ impl EngineRuntime {
                     },
                     |sid, reg| learning_guard.performance_weight(sid, reg),
                 )
-            });
+                })
+            };
             if let Some(ref sig) = signal {
                 trace.matched_strategy = Some(sig.strategy_id.clone());
                 trace.strategy_rationale = Some(sig.rationale.clone());
@@ -4690,7 +5459,7 @@ impl EngineRuntime {
 
             // Persist valid WaitForPullback setups into Stateful PullbackWatchlist instead of discarding!
             if let (Some(sig), Some(t)) = (signal.as_ref(), timing.as_ref()) {
-                if t.verdict == EntryTimingVerdict::WaitForPullback {
+                if t.verdict == EntryTimingVerdict::WaitForPullback && !is_fixture {
                     self.pullback_watchlist
                         .write()
                         .unwrap()
@@ -4723,37 +5492,9 @@ impl EngineRuntime {
             // Pre-trade TP adaptation (consistent with actual Nano/Micro/Standard notional!)
             let live_eq_now = self.portfolio.read().unwrap().equity_usdt;
             let cap_prof = resolve_capital_profile(live_eq_now, &self.config.risk);
-            let tp_plan = signal.as_ref().map(|sig| {
-                let mut plan = build_predictive_tp_plan(
-                    sig.entry_price,
-                    sig.suggested_hard_sl,
-                    sig.side,
-                    &analysis.features,
-                    &analysis.structure,
-                    &analysis.liquidity,
-                );
-                let sl_pct_est = ((sig.entry_price - sig.suggested_hard_sl).abs()
-                    / sig.entry_price.max(Decimal::new(1, 8)))
-                    + Decimal::new(20, 4);
-                let risk_budget = live_eq_now
-                    * cap_prof.effective_max_risk_per_trade_pct
-                    / Decimal::new(100, 0);
-                let est_notional = if sl_pct_est > Decimal::ZERO {
-                    (risk_budget / sl_pct_est)
-                        .min(cap_prof.max_affordable_notional_usdt)
-                        .max(spec.min_notional)
-                } else {
-                    cap_prof.max_affordable_notional_usdt.max(spec.min_notional)
-                };
-                adapt_tp_plan_for_notional(
-                    &mut plan,
-                    sig.entry_price,
-                    sig.suggested_hard_sl,
-                    est_notional,
-                    spec.min_notional,
-                );
-                plan
-            });
+            let tp_plan = signal
+                .as_ref()
+                .map(|sig| self.tp_plan_for_signal(sig, &analysis, &spec, live_eq_now, &cap_prof));
             let est_rr = tp_plan
                 .as_ref()
                 .map(|p| p.expected_rr)
@@ -4805,7 +5546,7 @@ impl EngineRuntime {
             let maker_bps = self.config.exchange.maker_fee_bps.to_f64().unwrap_or(2.0);
             let taker_bps = self.config.exchange.taker_fee_bps.to_f64().unwrap_or(5.0);
             let mode = self.risk.read().unwrap().mode();
-            let (dec, session_weight, symbol_weight) = {
+            let (mut dec, session_weight, symbol_weight) = {
                 let learning = self.learning.read().unwrap();
                 let d = evaluate_entry_decision_full(
                     &sym,
@@ -4826,6 +5567,14 @@ impl EngineRuntime {
                 (d, learning.session_weight(active_session), learning.symbol_weight(&sym))
             };
 
+            if is_fixture {
+                if let Some(obj) = dec.attribution.as_object_mut() {
+                    obj.insert("source".into(),
+                        serde_json::json!(shadow_fixture::FIXTURE_SOURCE));
+                    obj.insert("fixture_id".into(), serde_json::json!(
+                        self.shadow_fixture.read().unwrap().fixture_id.clone()));
+                }
+            }
             trace.decision_action = Some(format!("{:?}", dec.action));
             trace.decision_reason_code = Some(dec.reason_code.clone());
             trace.decision_explanation = Some(dec.explanation.clone());
@@ -4903,6 +5652,10 @@ impl EngineRuntime {
                 }
             }
 
+            // Kelly/vol context first so feasibility uses the exact
+            // grade/volatility inputs sizing will use.
+            let (win_prob, kelly_ctx) =
+                self.kelly_ctx_for(&sig, &analysis, &plan, &cap_prof);
             // Sizing-feasibility pre-check per (symbol, side, setup)
             // before tournament, with cached rejections.
             {
@@ -4920,6 +5673,9 @@ impl EngineRuntime {
                     live_eq_now,
                     &cap_prof,
                     friction_bps,
+                    analysis.features.atr_pct,
+                    sig.setup_grade.risk_scale(),
+                    Some(kelly_ctx),
                 ) {
                     trace.terminal_stage = "sizing_feasibility".into();
                     trace.decision_reason_code =
@@ -4933,52 +5689,13 @@ impl EngineRuntime {
                     );
                     self.persist_shadow_sizing_rejection(
                         &sym, sig.side, &sig.strategy_id, sig.entry_price, &code,
-                        serde_json::json!({"stage": "sizing_feasibility", "min_notional": spec.min_notional.to_string(), "tier_cap_notional": cap_prof.max_affordable_notional_usdt.to_string()}),
+                        serde_json::json!({"stage": "sizing_feasibility", "min_notional": spec.min_notional.to_string(), "tier_cap_notional": cap_prof.max_affordable_notional_usdt.to_string(), "source": if is_fixture { shadow_fixture::FIXTURE_SOURCE } else { "organic" }}),
                     );
                     evaluations.push(trace);
                     continue;
                 }
             }
 
-            let raw_win_prob = match sig.side {
-                domain::Side::Long => analysis.prediction.scenarios.bullish_continuation,
-                domain::Side::Short => analysis.prediction.scenarios.bearish_reversal,
-            };
-            // Strategy-aware win probability for Range/Reversal/Squeeze setups in Sideways/Transition
-            // so valid mean-reversion/sweep edges aren't zeroed out by a high 3-state sideways prior.
-            let win_prob = if is_range_or_reversal_strategy(&sig.strategy_id)
-                && matches!(
-                    sig.regime,
-                    domain::MarketRegime::Sideways | domain::MarketRegime::Transition
-                )
-            {
-                let struct_p =
-                    raw_win_prob + analysis.prediction.scenarios.sideways_consolidation * 0.30;
-                let conf_p = (sig.confluence_score_0_100 / 135.0).clamp(0.40, 0.72);
-                (struct_p * 0.55 + conf_p * 0.45)
-                    .max(raw_win_prob)
-                    .clamp(0.20, 0.82)
-            } else {
-                raw_win_prob
-            };
-            let forecast_vol = analysis
-                .features
-                .garch_volatility
-                .max(analysis.features.yang_zhang_volatility)
-                .max(analysis.features.ewma_volatility);
-            let (losing_streak_now, live_mode_now) = (
-                self.portfolio.read().unwrap().consecutive_losses,
-                self.risk.read().unwrap().mode(),
-            );
-            let kelly_ctx = KellyVolContext::for_capital_tier(
-                cap_prof.tier,
-                losing_streak_now,
-                live_mode_now,
-                win_prob,
-                plan.expected_rr.to_f64().unwrap_or(1.5),
-                forecast_vol,
-            )
-            .with_setup_grade_scale(sig.setup_grade.risk_scale());
             let approval = {
                 let risk = self.risk.read().unwrap();
                 let book = self.portfolio.read().unwrap();
@@ -5023,13 +5740,13 @@ impl EngineRuntime {
                     self.persist_shadow_sizing_rejection(
                         &sym, sig.side, &sig.strategy_id, sig.entry_price,
                         "internal_sizing_reject",
-                        serde_json::json!({"stage": "risk_gateway", "rejection": rej_probe}),
+                        serde_json::json!({"stage": "risk_gateway", "rejection": rej_probe, "source": if is_fixture { shadow_fixture::FIXTURE_SOURCE } else { "organic" }}),
                     );
                 }
                 let rej = approval.rejection_reason.unwrap_or_default();
                 trace.terminal_stage = "risk".into();
                 trace.risk_rejection_reason = Some(rej.clone());
-                if sig.confidence_0_100 >= 55.0 {
+                if sig.confidence_0_100 >= 55.0 && !is_fixture {
                     let hyp_r = plan.expected_rr.to_f64().unwrap_or(1.5) * 0.35;
                     self.learning
                         .write()
@@ -5042,7 +5759,7 @@ impl EngineRuntime {
                     action: "Wait".into(),
                     reason_code: "RISK_GATEWAY_REJECTED".into(),
                     explanation: rej,
-                    evidence_json: serde_json::json!({ "mode": approval.mode }),
+                    evidence_json: serde_json::json!({ "mode": approval.mode, "source": if is_fixture { shadow_fixture::FIXTURE_SOURCE } else { "organic" } }),
                     created_at: Utc::now(),
                 }) {
                     error!(symbol = %sym, error = %e, "Failed persisting risk rejection decision log");
@@ -5071,7 +5788,7 @@ impl EngineRuntime {
                 self.persist_shadow_sizing_rejection(
                     &sym, sig.side, &sig.strategy_id, sig.entry_price,
                     "approval_without_sizing_plan",
-                    serde_json::json!({"stage": "risk_gateway"}),
+                    serde_json::json!({"stage": "risk_gateway", "source": if is_fixture { shadow_fixture::FIXTURE_SOURCE } else { "organic" }}),
                 );
                 trace.terminal_stage = "risk".into();
                 trace.risk_rejection_reason = Some("SIZING_REJECTED".into());
@@ -5197,6 +5914,7 @@ impl EngineRuntime {
                 session_weight,
                 symbol_weight,
                 tournament_score,
+                is_fixture,
             });
         }
 
@@ -5248,6 +5966,7 @@ impl EngineRuntime {
                 fused_score,
                 net_ev_r,
                 tournament_score,
+                is_fixture,
                 ..
             } = contender;
 
@@ -5309,7 +6028,26 @@ impl EngineRuntime {
                     Some(&sizing),
                     serde_json::json!({
                         "shadow_mode": true,
-                        "family": if sig.strategy_id.starts_with("momentum_") { "momentum" } else { "legacy" },
+                        "source": if is_fixture { shadow_fixture::FIXTURE_SOURCE } else { "organic" },
+                        "fixture_id": if is_fixture {
+                            serde_json::json!(self.shadow_fixture.read().unwrap().fixture_id.clone())
+                        } else {
+                            serde_json::Value::Null
+                        },
+                        "positive_control": is_fixture,
+                        "dry_sizing": if is_fixture {
+                            self.shadow_fixture.read().unwrap().dry_sizing.clone()
+                                .unwrap_or(serde_json::Value::Null)
+                        } else {
+                            serde_json::Value::Null
+                        },
+                        "decision_features": if is_fixture {
+                            self.shadow_fixture.read().unwrap().decision_features.clone()
+                                .unwrap_or(serde_json::Value::Null)
+                        } else {
+                            serde_json::Value::Null
+                        },
+                        "family": if is_fixture { "fixture" } else if sig.strategy_id.starts_with("momentum_") { "momentum" } else { "legacy" },
                         "tournament_rank": rank_idx + 1,
                         "fused_score": fused_score,
                         "net_ev_r": net_ev_r,
@@ -5318,7 +6056,11 @@ impl EngineRuntime {
                         "regime": format!("{:?}", analysis.regime.regime),
                     }),
                 );
-                shadow_signals += 1;
+                // Fixture ShadowEnter is a positive control, never an
+                // organic shadow signal statistic.
+                if !is_fixture {
+                    shadow_signals += 1;
+                }
                 evaluations[eval_idx].terminal_stage = "shadow".into();
                 evaluations[eval_idx].execution_outcome =
                     Some(format!("shadow_mode_blocked: {reason}"));
@@ -5815,6 +6557,10 @@ impl EngineRuntime {
                 contenders: tournament_rows,
             })
         };
+
+        // Close out the one-per-run shadow fixture (persist funnel,
+        // positive_control_passed only if it reached the shadow gate).
+        self.complete_shadow_fixture(&evaluations);
 
         let eq = self.portfolio.read().unwrap().equity_usdt;
         let cap = resolve_capital_profile(eq, &self.config.risk);

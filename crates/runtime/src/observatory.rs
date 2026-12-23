@@ -71,9 +71,18 @@ pub struct ScannerFunnelSummary {
     pub rest_refreshes_last_min: usize,
 }
 
+fn default_trace_source() -> String {
+    "organic".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CandidatePipelineTrace {
     pub symbol: Symbol,
+    /// `organic` for real candidates, `fixture` for the shadow
+    /// fixture positive-control candidate (excluded from organic
+    /// statistics).
+    #[serde(default = "default_trace_source")]
+    pub source: String,
     pub from_pullback_watchlist: bool,
     /// Exact stage where this symbol terminated or succeeded:
     /// `freshness` | `analysis` | `strategy` | `timing` | `decision` | `risk` | `shadow` | `execution` | `entered`

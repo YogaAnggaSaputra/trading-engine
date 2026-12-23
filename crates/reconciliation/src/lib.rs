@@ -577,7 +577,7 @@ impl ReconciliationEngine {
                 if let Err(e) = self.store.upsert_position(&adopted) {
                     error!(symbol = %adopted.symbol, error = %e, "SQLite upsert_position failed for adopted orphan");
                 }
-                book.open_positions.insert(sym.clone(), adopted);
+                book.register_adopted_position(adopted);
                 orphans_adopted += 1;
                 actions.push(format!(
                     "Adopted orphan exchange position on {sym} (qty={}) sl_verified={sl_verified}",

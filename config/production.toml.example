@@ -9,6 +9,10 @@ mode = "paper" # Flip to "live" AND testnet=false together ONLY after Gate 1-5 v
 momentum_entries_enabled = false
 # TRUE shadow: block ALL entry execution (legacy+momentum), keep scanning/logging.
 shadow_mode = false
+# Shadow fixture positive control: one deterministic fixture per run through
+# the same gates, tagged source=fixture. Only valid with shadow_mode=true AND
+# momentum_entries_enabled=true (config validation rejects other combos).
+shadow_fixture_injection_enabled = false
 initial_equity_usdt = "1000"
 scan_interval_ms = 10000
 position_guardian_interval_ms = 250
@@ -70,6 +74,9 @@ correlation_threshold = 0.70
 max_trades_per_day = 8
 losing_streak_defensive_threshold = 2
 losing_streak_preservation_threshold = 4
+# Anti-lockout: effective losing streak decays 1 step per 24h with no trade while flat (floor 0).
+losing_streak_decay_secs = 86400
+losing_streak_decay_floor = 0
 max_uncertainty_for_entry = 0.40
 min_net_rr_ratio = "1.8"
 signal_half_life_secs = 900

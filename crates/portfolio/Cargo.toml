@@ -10,3 +10,7 @@ rust_decimal.workspace = true
 serde.workspace = true
 statistics.workspace = true
 utoipa.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+uuid.workspace = true

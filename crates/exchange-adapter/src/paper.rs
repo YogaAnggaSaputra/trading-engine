@@ -241,6 +241,10 @@ impl ExchangeAdapter for PaperExchangeAdapter {
         "binance_futures_paper"
     }
 
+    fn is_paper(&self) -> bool {
+        true
+    }
+
     async fn fetch_server_time_ms(&self) -> Result<i64, DomainError> {
         self.check_available()?;
         Ok(Utc::now().timestamp_millis() + self.faults.clock_drift_ms.load(Ordering::Relaxed))

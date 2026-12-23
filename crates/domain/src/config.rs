@@ -148,6 +148,20 @@ pub struct EngineSection {
     /// guarantees zero entry orders. Absent key = false.
     #[serde(default)]
     pub shadow_mode: bool,
+    /// Shadow fixture injection (positive control). Default FALSE.
+    /// When true, exactly one deterministic fixture candidate per run
+    /// is injected after discovery and must pass the SAME scan filter,
+    /// decision, sizing, EV and shadow gates as an organic candidate,
+    /// proving a sizing-passing candidate stops at the shadow gate
+    /// with zero orders/reservations/margin/leverage mutations. Every
+    /// fixture log is tagged `source=fixture` and excluded from
+    /// organic statistics. HARD INTERLOCK: only valid together with
+    /// `shadow_mode=true` AND `momentum_entries_enabled=true`;
+    /// validate() rejects every other combination fail-closed, so a
+    /// config edit alone can never inject a fixture into live trading.
+    /// Absent key = false.
+    #[serde(default)]
+    pub shadow_fixture_injection_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +238,16 @@ pub struct RiskHardLimits {
     pub max_trades_per_day: u32,
     pub losing_streak_defensive_threshold: u32,
     pub losing_streak_preservation_threshold: u32,
+    /// Anti-lockout streak decay: one effective consecutive-loss step
+    /// decays per this many seconds with no trade while flat. Default
+    /// 86_400 (24 h/step): slow enough that a loss cluster still bites
+    /// for days, bounded so sizing infeasibility cannot lock forever.
+    #[serde(default = "default_losing_streak_decay_secs")]
+    pub losing_streak_decay_secs: i64,
+    /// Floor for time-decayed effective streak. Default 0 (full decay
+    /// after enough no-trade periods); history/audit fields are kept.
+    #[serde(default)]
+    pub losing_streak_decay_floor: u32,
     pub max_uncertainty_for_entry: f64,
     pub min_net_rr_ratio: Decimal,
     pub signal_half_life_secs: i64,
@@ -254,6 +278,10 @@ pub struct ResourceBudgetSection {
     pub cpu_critical_threshold_pct: f64,
     pub ram_throttle_threshold_pct: f64,
     pub ram_critical_threshold_pct: f64,
+}
+
+fn default_losing_streak_decay_secs() -> i64 {
+    86_400
 }
 
 fn default_true() -> bool {
@@ -403,6 +431,13 @@ impl EngineConfig {
         if e.momentum_entries_enabled && !e.shadow_mode {
             return Err(err("momentum_entries_enabled=true requires shadow_mode=true (hard interlock: live momentum needs explicit approval and interlock removal)"));
         }
+        // Shadow fixture injection hard interlock: the positive-control
+        // fixture may only run inside a true shadow soak with momentum
+        // enabled. Every other combination is a startup config error
+        // (fail-closed), never a warning.
+        if e.shadow_fixture_injection_enabled && !(e.shadow_mode && e.momentum_entries_enabled) {
+            return Err(err("shadow_fixture_injection_enabled=true requires shadow_mode=true AND momentum_entries_enabled=true (hard interlock: fixture injection is shadow-soak only)"));
+        }
         // Scanner funnel ordering.
         if sc.deep_limit == 0 || sc.deep_limit > sc.candidate_limit || sc.candidate_limit > sc.broad_limit {
             return Err(err("scanner funnel must satisfy 0 < deep_limit <= candidate_limit <= broad_limit"));
@@ -441,6 +476,12 @@ impl EngineConfig {
         if r.losing_streak_defensive_threshold == 0
             || r.losing_streak_defensive_threshold >= r.losing_streak_preservation_threshold {
             return Err(err("losing streak thresholds must satisfy 0 < defensive < preservation"));
+        }
+        if r.losing_streak_decay_secs < 3_600 || r.losing_streak_decay_secs > 30 * 86_400 {
+            return Err(err("losing_streak_decay_secs must be in [3600, 2592000] (1h..30d per step)"));
+        }
+        if r.losing_streak_decay_floor >= r.losing_streak_preservation_threshold {
+            return Err(err("losing_streak_decay_floor must be < losing_streak_preservation_threshold"));
         }
         if !(0.0..=1.0).contains(&r.max_uncertainty_for_entry) {
             return Err(err("max_uncertainty_for_entry must be in [0, 1]"));
@@ -517,6 +558,7 @@ impl EngineConfig {
                 min_notional_price_buffer_bps: default_min_notional_buffer_bps(),
                 momentum_entries_enabled: false,
                 shadow_mode: false,
+                shadow_fixture_injection_enabled: false,
             },
             exchange: ExchangeSection {
                 name: "binance_futures".into(),
@@ -567,6 +609,8 @@ impl EngineConfig {
                 max_trades_per_day: 12,
                 losing_streak_defensive_threshold: 3,
                 losing_streak_preservation_threshold: 5,
+                losing_streak_decay_secs: default_losing_streak_decay_secs(),
+                losing_streak_decay_floor: 0,
                 max_uncertainty_for_entry: 0.45,
                 min_net_rr_ratio: Decimal::new(15, 1),
                 signal_half_life_secs: 900,
@@ -635,6 +679,37 @@ mod tests {
     }
     #[test] fn tradfi_default_off() { assert!(!ok_cfg().exchange.allow_tradfi_perpetuals); }
     #[test] fn momentum_entries_default_off() { assert!(!ok_cfg().engine.momentum_entries_enabled); }
+    #[test] fn shadow_fixture_requires_shadow_and_momentum_interlock() {
+        // Every combination except (shadow=true, momentum=true) is rejected.
+        for (shadow, momentum, ok) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (true, true, true),
+        ] {
+            let mut cfg = ok_cfg();
+            cfg.engine.shadow_fixture_injection_enabled = true;
+            cfg.engine.shadow_mode = shadow;
+            cfg.engine.momentum_entries_enabled = momentum;
+            assert_eq!(cfg.validate().is_ok(), ok,
+                "fixture with shadow={shadow} momentum={momentum}");
+        }
+        // Fixture off: shadow/momentum combinations keep prior behaviour.
+        let mut cfg = ok_cfg();
+        cfg.engine.shadow_fixture_injection_enabled = false;
+        cfg.engine.shadow_mode = false;
+        cfg.engine.momentum_entries_enabled = false;
+        assert!(cfg.validate().is_ok());
+    }
+    #[test] fn shadow_fixture_default_off_and_absent_key_is_false() {
+        assert!(!ok_cfg().engine.shadow_fixture_injection_enabled);
+        let toml_src = include_str!("../../../config/default.toml");
+        let cfg: EngineConfig = toml::from_str(toml_src).unwrap();
+        assert!(!cfg.engine.shadow_fixture_injection_enabled);
+        let stripped = toml_src.replace("shadow_fixture_injection_enabled = false\n", "");
+        let cfg2: EngineConfig = toml::from_str(&stripped).unwrap();
+        assert!(!cfg2.engine.shadow_fixture_injection_enabled);
+    }
     #[test] fn shadow_mode_default_off_and_absent_key_is_false() {
         assert!(!ok_cfg().engine.shadow_mode);
         // Absent key in TOML must parse as false (serde default).

@@ -143,6 +143,10 @@ pub struct CachedFeasibilityRejection {
     pub sl_dist_pct: f64,
     pub equity_usdt: Decimal,
     pub cap_notional_usdt: Decimal,
+    /// Unified effective risk cap at rejection time; a changed cap
+    /// (e.g. streak decay step) forces re-evaluation immediately.
+    #[serde(default)]
+    pub effective_cap_pct: Decimal,
     pub cached_at_unix: i64,
 }
 
@@ -154,10 +158,24 @@ impl CachedFeasibilityRejection {
         equity_usdt: Decimal,
         cap_notional_usdt: Decimal,
     ) -> bool {
+        self.should_reevaluate_with_cap(now_unix, sl_dist_pct, equity_usdt, cap_notional_usdt, self.effective_cap_pct)
+    }
+
+    pub fn should_reevaluate_with_cap(
+        &self,
+        now_unix: i64,
+        sl_dist_pct: f64,
+        equity_usdt: Decimal,
+        cap_notional_usdt: Decimal,
+        effective_cap_pct: Decimal,
+    ) -> bool {
         if now_unix.saturating_sub(self.cached_at_unix) >= 900 {
             return true;
         }
-        if equity_usdt != self.equity_usdt || cap_notional_usdt != self.cap_notional_usdt {
+        if equity_usdt != self.equity_usdt
+            || cap_notional_usdt != self.cap_notional_usdt
+            || effective_cap_pct != self.effective_cap_pct
+        {
             return true;
         }
         if self.sl_dist_pct > 0.0 && sl_dist_pct.is_finite() {
@@ -213,10 +231,26 @@ impl FeasibilityCache {
         equity_usdt: Decimal,
         cap_notional_usdt: Decimal,
     ) -> Option<FeasibilityReason> {
+        self.active_rejection_with_cap(symbol, side, setup_id, now_unix, sl_dist_pct, equity_usdt, cap_notional_usdt, Decimal::ZERO)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn active_rejection_with_cap(
+        &self,
+        symbol: &str,
+        side: Side,
+        setup_id: &str,
+        now_unix: i64,
+        sl_dist_pct: f64,
+        equity_usdt: Decimal,
+        cap_notional_usdt: Decimal,
+        effective_cap_pct: Decimal,
+    ) -> Option<FeasibilityReason> {
         let cached = self
             .entries
             .get(&(symbol.to_string(), side, setup_id.to_string()))?;
-        if cached.should_reevaluate(now_unix, sl_dist_pct, equity_usdt, cap_notional_usdt) {
+        let cap_cmp = if effective_cap_pct == Decimal::ZERO { cached.effective_cap_pct } else { effective_cap_pct };
+        if cached.should_reevaluate_with_cap(now_unix, sl_dist_pct, equity_usdt, cap_notional_usdt, cap_cmp) {
             None
         } else {
             Some(cached.reason)
@@ -300,6 +334,7 @@ mod tests {
                 sl_dist_pct: 0.06,
                 equity_usdt: Decimal::new(539, 2),
                 cap_notional_usdt: Decimal::new(16, 0),
+                effective_cap_pct: Decimal::new(3375, 4),
                 cached_at_unix: 1_000,
             },
         );

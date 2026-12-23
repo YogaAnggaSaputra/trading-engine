@@ -7620,3 +7620,167 @@ async fn shadow_mode_blocks_legacy_entry_and_persists_decisions() {
     assert_eq!(rows[0].evidence_json["family"], "legacy");
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+/// Shadow fixture positive control: with shadow_mode + momentum +
+/// fixture injection enabled, exactly one deterministic fixture
+/// candidate per run must pass scan filter, decision (uncertainty
+/// gate on real data), dry-sizing proof, sizing and EV, then stop at
+/// the shadow gate as a source=fixture ShadowEnter with zero order
+/// reservations, zero orders and zero positions. A second cycle must
+/// not inject another fixture.
+#[tokio::test]
+async fn shadow_fixture_injection_positive_control() {
+    let tmp = std::env::temp_dir().join(format!("qengine_fixture_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.mode = domain::ExecutionMode::Live;
+    cfg.exchange.testnet = true;
+    cfg.engine.shadow_mode = true;
+    cfg.engine.momentum_entries_enabled = true;
+    cfg.engine.shadow_fixture_injection_enabled = true;
+    // Nano account (equity < 15 USDT) with a feasible risk budget.
+    cfg.engine.initial_equity_usdt = Decimal::new(14, 0);
+    cfg.risk.max_uncertainty_for_entry = 0.55;
+    cfg.risk.min_net_rr_ratio = Decimal::new(12, 1);
+    isolate_host_resources(&mut cfg);
+    cfg.validate().unwrap();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(14, 0),
+        &["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+
+    // Selection may need a few cycles; the fixture is injected once.
+    let mut fixture_rows = Vec::new();
+    for _ in 0..6 {
+        rt.run_entry_scan_cycle().await.unwrap();
+        fixture_rows = store
+            .list_recent_decisions(Some("ShadowEnter"), 50)
+            .unwrap()
+            .into_iter()
+            .filter(|r| r.evidence_json["source"] == "fixture")
+            .collect::<Vec<_>>();
+        if !fixture_rows.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(fixture_rows.len(), 1,
+        "exactly one fixture ShadowEnter expected; fixture funnel: {:?}",
+        store.list_recent_decisions(Some("ShadowFixture"), 5).unwrap()
+            .iter().map(|r| (r.reason_code.clone(), r.evidence_json.clone()))
+            .collect::<Vec<_>>());
+    let row = &fixture_rows[0];
+    assert_eq!(row.reason_code, "SHADOW_MODE_ENTRY_BLOCKED");
+    assert_eq!(row.evidence_json["positive_control"], true);
+    assert_eq!(row.evidence_json["family"], "fixture");
+    assert!(row.evidence_json["fixture_id"].as_str()
+        .map(|s| s.starts_with("fixture-")).unwrap_or(false));
+
+    // Dry-sizing proof: qty above min-qty, notional inside cap with
+    // >=5% margin, fresh spec, Nano tier.
+    let dry = &row.evidence_json["dry_sizing"];
+    assert_eq!(dry["qty_above_min_qty"], true, "dry sizing: {dry}");
+    assert!(dry["cap_margin_pct"].as_f64().unwrap() >= 5.0, "dry sizing: {dry}");
+    assert_eq!(dry["capital_tier"], "Nano");
+    let qty: Decimal = dry["qty"].as_str().unwrap().parse().unwrap();
+    let min_qty: Decimal = dry["min_qty"].as_str().unwrap().parse().unwrap();
+    assert!(qty > min_qty);
+    let notional: Decimal = dry["notional_usdt"].as_str().unwrap().parse().unwrap();
+    let cap: Decimal = dry["cap_notional_usdt"].as_str().unwrap().parse().unwrap();
+    assert!(notional <= cap, "notional {notional} must be inside cap {cap}");
+
+    // Decision features recorded explicitly; uncertainty passed on
+    // data against the unchanged operator limit.
+    let feat = &row.evidence_json["decision_features"];
+    assert_eq!(feat["uncertainty_gate_passed_on_data"], true, "features: {feat}");
+    assert!(feat["uncertainty"].as_f64().unwrap()
+        <= feat["max_uncertainty_for_entry"].as_f64().unwrap());
+    assert!(feat["fused_score_0_100"].as_f64().unwrap() > 0.0);
+    assert!(feat["momentum_class"].as_str().is_some());
+
+    // Funnel completion record: positive control passed.
+    let funnel_rows = store.list_recent_decisions(Some("ShadowFixture"), 10).unwrap();
+    let completion = funnel_rows.iter()
+        .find(|r| r.reason_code == "FIXTURE_FUNNEL")
+        .expect("fixture funnel completion record");
+    assert_eq!(completion.evidence_json["positive_control_passed"], true);
+    assert_eq!(completion.evidence_json["outcome"], "shadow_blocked");
+    assert_eq!(completion.evidence_json["source"], "fixture");
+
+    // Zero mutations: no order reservations, no exchange orders, no
+    // positions anywhere.
+    assert!(store.list_recent_orders(50).unwrap().is_empty(),
+        "fixture must not reserve any order");
+    assert!(paper.fetch_open_orders(None).await.unwrap().is_empty());
+    assert!(paper.fetch_open_positions().await.unwrap().is_empty());
+    assert_eq!(rt.portfolio.read().unwrap().open_positions.len(), 0);
+
+    // One per run: another cycle injects no second fixture.
+    rt.run_entry_scan_cycle().await.unwrap();
+    let fixture_rows_after = store
+        .list_recent_decisions(Some("ShadowEnter"), 50)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.evidence_json["source"] == "fixture")
+        .count();
+    assert_eq!(fixture_rows_after, 1, "fixture must inject exactly once per run");
+    assert!(store.list_recent_orders(50).unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Fixture selection must NOT fabricate a positive control: when the
+/// uncertainty gate rejects every candidate on its data, nothing is
+/// injected, no fixture ShadowEnter exists, and the selection funnel
+/// records positive_control_passed=false split by class/stage/reason.
+#[tokio::test]
+async fn shadow_fixture_blocked_at_uncertainty_is_not_positive_control() {
+    let tmp = std::env::temp_dir().join(format!("qengine_fixture_blk_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let mut cfg = EngineConfig::default_paper();
+    cfg.engine.mode = domain::ExecutionMode::Live;
+    cfg.exchange.testnet = true;
+    cfg.engine.shadow_mode = true;
+    cfg.engine.momentum_entries_enabled = true;
+    cfg.engine.shadow_fixture_injection_enabled = true;
+    cfg.engine.initial_equity_usdt = Decimal::new(14, 0);
+    // Operator uncertainty limit no real prediction can meet: the
+    // gate stays on, fixture data simply cannot pass it.
+    cfg.risk.max_uncertainty_for_entry = 0.01;
+    isolate_host_resources(&mut cfg);
+    cfg.validate().unwrap();
+    let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+    let parquet = ParquetHistoricalStore::new(tmp.join("pq"), 7).unwrap();
+    let paper = Arc::new(PaperExchangeAdapter::new(
+        Decimal::new(14, 0),
+        &["BTCUSDT".into(), "ETHUSDT".into(), "SOLUSDT".into()],
+    ));
+    let rt = EngineRuntime::new(cfg, paper.clone(), store.clone(), parquet).unwrap();
+    rt.bootstrap().await.unwrap();
+    rt.run_entry_scan_cycle().await.unwrap();
+
+    let fixture_enters = store
+        .list_recent_decisions(Some("ShadowEnter"), 50)
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.evidence_json["source"] == "fixture")
+        .count();
+    assert_eq!(fixture_enters, 0,
+        "fixture must not reach ShadowEnter when uncertainty blocks it");
+    let blocked = store.list_recent_decisions(Some("ShadowFixture"), 10).unwrap()
+        .into_iter()
+        .find(|r| r.reason_code == "FIXTURE_SELECTION_BLOCKED")
+        .expect("selection-blocked funnel record");
+    assert_eq!(blocked.evidence_json["positive_control_passed"], false);
+    assert_eq!(blocked.evidence_json["source"], "fixture");
+    let hist = blocked.evidence_json["histogram_by_class_stage_reason"]
+        .as_object().unwrap().clone();
+    assert!(hist.keys().any(|k| k.contains(":decision:HIGH_UNCERTAINTY_WAIT")),
+        "histogram must split uncertainty rejections by class: {hist:?}");
+    assert!(store.list_recent_orders(50).unwrap().is_empty());
+    assert!(paper.fetch_open_orders(None).await.unwrap().is_empty());
+    assert!(paper.fetch_open_positions().await.unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&tmp);
+}

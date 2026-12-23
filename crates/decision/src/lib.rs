@@ -434,6 +434,8 @@ mod v12_tests {
             max_trades_per_day: 10,
             losing_streak_defensive_threshold: 3,
             losing_streak_preservation_threshold: 5,
+            losing_streak_decay_secs: 86_400,
+            losing_streak_decay_floor: 0,
             max_uncertainty_for_entry: 0.55,
             min_net_rr_ratio: Decimal::new(12, 1),
             signal_half_life_secs: 900,

@@ -1,6 +1,6 @@
 use capital_management::{
-    compute_position_sizing_with_costs, resolve_capital_profile, ExecutionCostEstimate,
-    KellyVolContext, SizingPlan,
+    compute_position_sizing_with_risk_context, resolve_capital_profile, ExecutionCostEstimate,
+    KellyVolContext, RiskCapContext, SizingPlan,
 };
 
 pub mod anti_lockout;
@@ -306,7 +306,9 @@ impl RiskGateway {
         }
 
         // 4. Compute Dynamic Position Sizing (with Quarter-Kelly + Continuous Vol Targeting) & Adaptive Leverage
-        let sizing = match compute_position_sizing_with_costs(
+        // Unified effective cap context: same drawdown/heat inputs the
+        // feasibility gate used, effective (decayed) streak from snapshot.
+        let sizing = match compute_position_sizing_with_risk_context(
             snap.equity_usdt,
             snap.available_margin_usdt,
             entry_price,
@@ -318,6 +320,12 @@ impl RiskGateway {
             spec,
             kelly_ctx,
             cost_estimate,
+            RiskCapContext {
+                daily_drawdown_pct: snap.daily_drawdown_pct,
+                weekly_drawdown_pct: snap.weekly_drawdown_pct,
+                total_drawdown_pct: snap.total_drawdown_pct,
+                portfolio_exposure_pct: snap.exposure_pct_of_equity,
+            },
         ) {
             Ok(s) => s,
             Err(e) => return reject(e.to_string()),

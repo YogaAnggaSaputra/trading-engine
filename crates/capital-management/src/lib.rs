@@ -277,6 +277,151 @@ impl ExecutionCostEstimate {
     }
 }
 
+/// Portfolio-state inputs for the unified effective risk cap. All fields
+/// only ever reduce the cap (downward unification): feasibility and
+/// actual sizing must read the SAME cap from `effective_risk_cap`, so a
+/// candidate can never pass feasibility at the tier cap (e.g. 0.75%)
+/// and then deterministically die in sizing at the streak-reduced cap
+/// (streak 3, grade A: 0.75% * 0.45 = 0.3375%).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, ToSchema)]
+pub struct RiskCapContext {
+    pub daily_drawdown_pct: Decimal,
+    pub weekly_drawdown_pct: Decimal,
+    pub total_drawdown_pct: Decimal,
+    /// Current portfolio heat: total notional exposure as % of equity.
+    pub portfolio_exposure_pct: Decimal,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, ToSchema)]
+pub struct EffectiveRiskCap {
+    /// Unified cap in % of equity (bump ceiling + sizing budget base).
+    pub cap_pct: Decimal,
+    pub tier_cap_pct: Decimal,
+    pub streak_mult: Decimal,
+    pub grade_mult: Decimal,
+    pub drawdown_mult: Decimal,
+    pub volatility_mult: Decimal,
+    pub heat_mult: Decimal,
+    /// Drawdown at/over a hard limit: cap is 0, entries halt. Decay or
+    /// any other factor can never relax this.
+    pub hard_halt: bool,
+}
+
+pub fn streak_risk_multiplier(losing_streak: u32) -> Decimal {
+    match losing_streak {
+        0 => Decimal::ONE,
+        1 => Decimal::new(85, 2),
+        2 => Decimal::new(65, 2),
+        3 => Decimal::new(45, 2),
+        _ => Decimal::new(25, 2),
+    }
+}
+
+/// Drawdown factor by worst drawdown fraction of its hard limit:
+/// 1.0 below 35%, 0.75 from 35%, 0.50 from 65%, 0 (hard halt) at 100%.
+pub fn drawdown_risk_multiplier(fraction_of_limit: Decimal) -> Decimal {
+    if fraction_of_limit >= Decimal::ONE {
+        Decimal::ZERO
+    } else if fraction_of_limit >= Decimal::new(65, 2) {
+        Decimal::new(50, 2)
+    } else if fraction_of_limit >= Decimal::new(35, 2) {
+        Decimal::new(75, 2)
+    } else {
+        Decimal::ONE
+    }
+}
+
+/// Portfolio-heat factor by exposure fraction of the exposure cap:
+/// 1.0 up to 50% heat, 0.75 to 75%, 0.50 below 100%, 0 at/over cap.
+pub fn heat_risk_multiplier(fraction_of_cap: Decimal) -> Decimal {
+    if fraction_of_cap >= Decimal::ONE {
+        Decimal::ZERO
+    } else if fraction_of_cap > Decimal::new(75, 2) {
+        Decimal::new(50, 2)
+    } else if fraction_of_cap > Decimal::new(50, 2) {
+        Decimal::new(75, 2)
+    } else {
+        Decimal::ONE
+    }
+}
+
+/// Volatility multiplier exactly as sizing applies it: continuous vol
+/// targeting when a Kelly/vol context exists, ATR bands otherwise.
+pub fn volatility_risk_multiplier(atr_pct: f64, kelly_ctx: Option<KellyVolContext>) -> Decimal {
+    if let Some(kctx) = kelly_ctx {
+        let target_v = kctx.target_bar_vol.max(0.002);
+        let cur_v = kctx.current_forecast_vol.max(atr_pct * 0.5).max(0.002);
+        Decimal::from_f64((target_v / cur_v).clamp(0.35, 1.0))
+            .unwrap_or(Decimal::ONE)
+            .round_dp(3)
+    } else if atr_pct > 0.02 {
+        Decimal::new(60, 2)
+    } else if atr_pct > 0.012 {
+        Decimal::new(80, 2)
+    } else {
+        Decimal::ONE
+    }
+}
+
+/// THE unified effective risk cap. Feasibility (risk budget + bump
+/// ceiling) and actual sizing (budget base + min-notional bump ceiling)
+/// both call this with the same inputs; every factor is <= 1, so the
+/// cap only ever moves down from the tier/hard cap, never up.
+#[allow(clippy::too_many_arguments)]
+pub fn effective_risk_cap(
+    profile: &AdaptiveCapitalProfile,
+    limits: &RiskHardLimits,
+    losing_streak: u32,
+    grade_scale: f64,
+    atr_pct: f64,
+    kelly_ctx: Option<KellyVolContext>,
+    ctx: RiskCapContext,
+) -> EffectiveRiskCap {
+    let frac = |dd: Decimal, lim: Decimal| {
+        if lim > Decimal::ZERO && dd > Decimal::ZERO {
+            dd / lim
+        } else {
+            Decimal::ZERO
+        }
+    };
+    let dd_frac = frac(ctx.daily_drawdown_pct, limits.max_daily_drawdown_pct)
+        .max(frac(ctx.weekly_drawdown_pct, limits.max_weekly_drawdown_pct))
+        .max(frac(ctx.total_drawdown_pct, limits.max_total_drawdown_pct));
+    let drawdown_mult = drawdown_risk_multiplier(dd_frac);
+    let heat_frac = if profile.effective_max_portfolio_exposure_pct > Decimal::ZERO
+        && ctx.portfolio_exposure_pct > Decimal::ZERO
+    {
+        ctx.portfolio_exposure_pct / profile.effective_max_portfolio_exposure_pct
+    } else {
+        Decimal::ZERO
+    };
+    let heat_mult = heat_risk_multiplier(heat_frac);
+    let streak_mult = streak_risk_multiplier(losing_streak);
+    let grade_mult = Decimal::from_f64(grade_scale.clamp(0.25, 1.0))
+        .unwrap_or(Decimal::ONE)
+        .round_dp(3);
+    let volatility_mult = volatility_risk_multiplier(atr_pct, kelly_ctx);
+    let hard_halt = drawdown_mult <= Decimal::ZERO;
+    let cap_pct = (profile.effective_max_risk_per_trade_pct
+        * streak_mult
+        * grade_mult
+        * drawdown_mult
+        * volatility_mult
+        * heat_mult)
+        .min(profile.effective_max_risk_per_trade_pct)
+        .min(limits.max_risk_per_trade_pct);
+    EffectiveRiskCap {
+        cap_pct,
+        tier_cap_pct: profile.effective_max_risk_per_trade_pct,
+        streak_mult,
+        grade_mult,
+        drawdown_mult,
+        volatility_mult,
+        heat_mult,
+        hard_halt,
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SizingPlan {
     pub quantity: Decimal,
@@ -391,6 +536,29 @@ pub fn compute_position_sizing_with_costs(
     kelly_ctx: Option<KellyVolContext>,
     cost_estimate: Option<ExecutionCostEstimate>,
 ) -> Result<SizingPlan, DomainError> {
+    compute_position_sizing_with_risk_context(
+        equity_usdt, available_margin_usdt, entry_price, hard_sl, atr_pct, mode,
+        losing_streak, limits, spec, kelly_ctx, cost_estimate, RiskCapContext::default(),
+    )
+}
+
+/// Sizing with portfolio-state risk context (drawdown/heat). The unified
+/// `effective_risk_cap` computed here is the same cap feasibility used.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_position_sizing_with_risk_context(
+    equity_usdt: Decimal,
+    available_margin_usdt: Decimal,
+    entry_price: Decimal,
+    hard_sl: Decimal,
+    atr_pct: f64,
+    mode: OperationalMode,
+    losing_streak: u32,
+    limits: &RiskHardLimits,
+    spec: &ContractSpec,
+    kelly_ctx: Option<KellyVolContext>,
+    cost_estimate: Option<ExecutionCostEstimate>,
+    risk_ctx: RiskCapContext,
+) -> Result<SizingPlan, DomainError> {
     if equity_usdt <= Decimal::ZERO || entry_price <= Decimal::ZERO {
         return Err(DomainError::RiskViolation("Equity and entry price must be positive".into()));
     }
@@ -413,23 +581,22 @@ pub fn compute_position_sizing_with_costs(
         )));
     }
 
-    // Anti-Revenge Trading: every consecutive loss cuts risk further (never increases!)
-    let streak_mult = match losing_streak {
-        0 => Decimal::ONE,
-        1 => Decimal::new(85, 2),
-        2 => Decimal::new(65, 2),
-        3 => Decimal::new(45, 2),
-        _ => Decimal::new(25, 2),
-    };
-
-    // Continuous Volatility Targeting & Setup Grade Scaling (`GradeA = 1.0`, `GradeB = 0.65`)
+    // Unified effective cap (streak/grade/drawdown/volatility/heat),
+    // identical to the feasibility cap. Downward only, never above tier.
     let grade_scale_f64 = kelly_ctx
         .map(|k| k.setup_grade_risk_scale.clamp(0.25, 1.0))
         .unwrap_or(1.0);
-    let grade_mult = Decimal::from_f64(grade_scale_f64)
-        .unwrap_or(Decimal::ONE)
-        .round_dp(3);
-    let (vol_mult, kelly_risk_suggested) = if let Some(kctx) = kelly_ctx {
+    let cap = effective_risk_cap(
+        &profile, limits, losing_streak, grade_scale_f64, atr_pct, kelly_ctx, risk_ctx,
+    );
+    if cap.hard_halt {
+        return Err(DomainError::RiskViolation(
+            "NO_TRADE:DRAWDOWN_HARD_HALT drawdown at/over hard limit; streak decay cannot relax this".into(),
+        ));
+    }
+    let grade_mult = cap.grade_mult;
+    let vol_mult = cap.volatility_mult;
+    let kelly_risk_suggested = if let Some(kctx) = kelly_ctx {
         let f_kelly = fractional_kelly_risk_fraction(
             kctx.calibrated_win_prob,
             kctx.expected_rr,
@@ -441,31 +608,19 @@ pub fn compute_position_sizing_with_costs(
                 kctx.calibrated_win_prob, kctx.expected_rr
             )));
         }
-        let target_v = kctx.target_bar_vol.max(0.002);
-        let cur_v = kctx.current_forecast_vol.max(atr_pct * 0.5).max(0.002);
-        let cont_vol_mult = (target_v / cur_v).clamp(0.35, 1.0);
-        let vm = Decimal::from_f64(cont_vol_mult)
-            .unwrap_or(Decimal::ONE)
-            .round_dp(3);
         let k_pct = Decimal::from_f64((f_kelly * 100.0).min(25.0))
             .unwrap_or(profile.effective_max_risk_per_trade_pct)
             .round_dp(4);
-        (vm, Some(k_pct))
+        Some(k_pct)
     } else {
-        let vm = if atr_pct > 0.02 {
-            Decimal::new(60, 2)
-        } else if atr_pct > 0.012 {
-            Decimal::new(80, 2)
-        } else {
-            Decimal::ONE
-        };
-        (vm, None)
+        None
     };
 
-    let base_effective_risk_pct =
-        (profile.effective_max_risk_per_trade_pct * mode_mult * streak_mult * vol_mult * grade_mult)
-            .min(profile.effective_max_risk_per_trade_pct)
-            .min(limits.max_risk_per_trade_pct);
+    // Mode multiplier applies to the raw budget only; the min-notional
+    // bump ceiling is the unified cap itself (same as feasibility).
+    let base_effective_risk_pct = (cap.cap_pct * mode_mult)
+        .min(profile.effective_max_risk_per_trade_pct)
+        .min(limits.max_risk_per_trade_pct);
     // Modulate by Fractional Kelly strictly INSIDE the tier & immutable Hard Risk cap!
     let effective_risk_pct = match kelly_risk_suggested {
         Some(k_pct) => base_effective_risk_pct
@@ -525,8 +680,8 @@ pub fn compute_position_sizing_with_costs(
     let capped_qty = raw_qty.min(max_notional / entry_price);
     let mut rounded_qty = spec.round_quantity(capped_qty);
     // Min-notional floor: bump up to the contract minimum ONLY if the bumped
-    // actual risk stays within BOTH the tier/streak/grade cap and the
-    // operator hard cap. Phase 5 removed the old `max(cap, 1%)` exceedance:
+    // actual risk stays within the unified effective cap (streak/grade/
+    // drawdown/volatility/heat), the same cap feasibility checked. Phase 5 removed the old `max(cap, 1%)` exceedance:
     // a bump may never exceed the hard risk cap; infeasible => NO_TRADE.
     let mut bumped_to_min_notional = false;
     if rounded_qty * entry_price < spec.min_notional
@@ -540,8 +695,7 @@ pub fn compute_position_sizing_with_costs(
         let bumped_notional = bumped_qty * entry_price;
         let bumped_risk_pct =
             (bumped_qty * effective_sl_dist / equity_usdt) * Decimal::new(100, 0);
-        let tier_bump_cap = (profile.effective_max_risk_per_trade_pct * streak_mult * grade_mult)
-            .min(limits.max_risk_per_trade_pct);
+        let tier_bump_cap = cap.cap_pct;
         if bumped_notional <= max_notional && bumped_risk_pct <= tier_bump_cap {
             rounded_qty = bumped_qty;
             bumped_to_min_notional = true;
@@ -642,6 +796,8 @@ mod phase5_tests {
             max_trades_per_day: 10,
             losing_streak_defensive_threshold: 3,
             losing_streak_preservation_threshold: 5,
+            losing_streak_decay_secs: 86_400,
+            losing_streak_decay_floor: 0,
             max_uncertainty_for_entry: 0.7,
             min_net_rr_ratio: Decimal::new(12, 1),
             signal_half_life_secs: 900,
@@ -695,5 +851,154 @@ mod phase5_tests {
             Decimal::new(98, 0), 0.015, OperationalMode::Opportunity, 0, &lim5, &spec,
         ).unwrap();
         assert!(ok.risk_pct_of_equity <= Decimal::new(5, 0));
+    }
+
+    #[test]
+    fn unified_cap_streak3_grade_a_is_03375_and_feasibility_agrees_with_sizing() {
+        // Nano equity 5.0124, hard/tier cap 0.75%, streak 3, grade A,
+        // SL floor 0.15% + 20bps friction = 0.35% unit risk.
+        // Bumped $5 risk = 0.3491% > unified cap 0.3375%: BOTH
+        // feasibility and sizing must reject (old feasibility used
+        // 0.75% and passed a candidate sizing then killed).
+        let lim = limits(Decimal::new(75, 2));
+        let eq = Decimal::new(50124, 4);
+        let profile = resolve_capital_profile(eq, &lim);
+        let cap = effective_risk_cap(
+            &profile, &lim, 3, 1.0, 0.004, None, RiskCapContext::default(),
+        );
+        assert_eq!(cap.cap_pct, Decimal::new(3375, 4)); // 0.3375%
+        let feas = check_sizing_feasibility(&FeasibilityInputs {
+            equity_usdt: eq,
+            risk_budget_usdt: eq * cap.cap_pct / Decimal::new(100, 0),
+            hard_risk_cap_pct: cap.cap_pct,
+            entry_price: Decimal::new(100, 0),
+            hard_sl: Decimal::new(9985, 2),
+            min_notional_usdt: Decimal::new(5, 0),
+            cap_notional_usdt: profile.max_affordable_notional_usdt,
+            available_margin_usdt: eq,
+            max_leverage: Decimal::new(5, 0),
+            friction_bps: 20.0,
+        });
+        assert!(!feas.feasible, "{feas:?}");
+        assert_eq!(feas.reason, FeasibilityReason::RiskSizeBelowMinNotional);
+        let spec = ContractSpec::default_usdt_perp("SOLUSDT");
+        let err = compute_position_sizing(
+            eq, eq, Decimal::new(100, 0), Decimal::new(9985, 2),
+            0.004, OperationalMode::Opportunity, 3, &lim, &spec,
+        ).unwrap_err();
+        assert!(err.to_string().contains("MIN_NOTIONAL_EXCEEDS_RISK"), "{err}");
+        // After one decay step (streak 2, cap 0.4875%) the same setup
+        // is feasible in both gates.
+        let cap2 = effective_risk_cap(
+            &profile, &lim, 2, 1.0, 0.004, None, RiskCapContext::default(),
+        );
+        assert_eq!(cap2.cap_pct, Decimal::new(4875, 4));
+        let ok = compute_position_sizing(
+            eq, eq, Decimal::new(100, 0), Decimal::new(9985, 2),
+            0.004, OperationalMode::Opportunity, 2, &lim, &spec,
+        ).unwrap();
+        assert!(ok.risk_pct_of_equity <= cap2.cap_pct + Decimal::new(1, 4));
+    }
+
+    #[test]
+    fn unified_cap_all_factors_only_down_and_hard_halt() {
+        let lim = limits(Decimal::new(75, 2));
+        let profile = resolve_capital_profile(Decimal::new(10, 0), &lim);
+        // Grade B + drawdown 65% of daily limit + vol band + heat >75%.
+        let ctx = RiskCapContext {
+            daily_drawdown_pct: Decimal::new(195, 2), // 1.95/3.0 = 65%
+            weekly_drawdown_pct: Decimal::ZERO,
+            total_drawdown_pct: Decimal::ZERO,
+            portfolio_exposure_pct: Decimal::new(240, 0), // 240/300 = 80% heat
+        };
+        let cap = effective_risk_cap(&profile, &lim, 3, 0.65, 0.025, None, ctx);
+        assert_eq!(cap.streak_mult, Decimal::new(45, 2));
+        assert_eq!(cap.grade_mult, Decimal::new(65, 2));
+        assert_eq!(cap.drawdown_mult, Decimal::new(50, 2));
+        assert_eq!(cap.volatility_mult, Decimal::new(60, 2));
+        assert_eq!(cap.heat_mult, Decimal::new(50, 2));
+        assert!(cap.cap_pct < Decimal::new(3375, 4));
+        assert!(!cap.hard_halt);
+        // Drawdown at limit: hard halt, cap 0 regardless of streak 0.
+        let halt = effective_risk_cap(
+            &profile, &lim, 0, 1.0, 0.004, None,
+            RiskCapContext { daily_drawdown_pct: Decimal::new(3, 0), ..Default::default() },
+        );
+        assert!(halt.hard_halt);
+        assert_eq!(halt.cap_pct, Decimal::ZERO);
+    }
+
+    #[test]
+    fn min_equity_sensitivity_bumped_5usdt_sl_floor() {
+        // Bumped risk USDT = 5.0 * (0.15% SL + friction). Equity minimum
+        // = bumped risk / cap fraction. Friction 20bps fallback.
+        let bumped_risk = Decimal::new(5, 0) * Decimal::new(35, 4); // 0.0175
+        let eq_min = |cap_pct: Decimal| bumped_risk / (cap_pct / Decimal::new(100, 0));
+        assert_eq!(eq_min(Decimal::new(3375, 4)).round_dp(4), Decimal::new(51852, 4)); // streak 3
+        assert_eq!(eq_min(Decimal::new(4875, 4)).round_dp(4), Decimal::new(35897, 4)); // streak 2
+        assert_eq!(eq_min(Decimal::new(6375, 4)).round_dp(4), Decimal::new(27451, 4)); // streak 1
+        assert_eq!(eq_min(Decimal::new(75, 2)).round_dp(4), Decimal::new(23333, 4)); // streak 0
+    }
+
+    #[test]
+    fn cap_factor_table_per_streak_and_grade() {
+        // Full factor table at tier/hard cap 0.75% with drawdown,
+        // volatility and heat factors all 1.0. Grade A scale = 1.0,
+        // grade B scale = 0.65 (SetupGrade sizing scale). Every cell is
+        // tier_cap * streak_mult * grade_mult and never above tier cap.
+        //   streak | streak_mult | cap A (%) | cap B (%)
+        //        0 |        1.00 |    0.7500 |  0.487500
+        //        1 |        0.85 |    0.6375 |  0.414375
+        //        2 |        0.65 |    0.4875 |  0.316875
+        //        3 |        0.45 |    0.3375 |  0.219375
+        //       >=4 |        0.25 |    0.1875 |  0.121875
+        let lim = limits(Decimal::new(75, 2));
+        let profile = resolve_capital_profile(Decimal::new(50124, 4), &lim);
+        assert_eq!(profile.effective_max_risk_per_trade_pct, Decimal::new(75, 2));
+        let table: [(u32, Decimal, Decimal, Decimal); 6] = [
+            (0, Decimal::ONE, Decimal::new(75, 2), Decimal::new(4875, 4)),
+            (1, Decimal::new(85, 2), Decimal::new(6375, 4), Decimal::new(414375, 6)),
+            (2, Decimal::new(65, 2), Decimal::new(4875, 4), Decimal::new(316875, 6)),
+            (3, Decimal::new(45, 2), Decimal::new(3375, 4), Decimal::new(219375, 6)),
+            (4, Decimal::new(25, 2), Decimal::new(1875, 4), Decimal::new(121875, 6)),
+            (9, Decimal::new(25, 2), Decimal::new(1875, 4), Decimal::new(121875, 6)),
+        ];
+        for (streak, streak_mult, cap_a, cap_b) in table {
+            assert_eq!(streak_risk_multiplier(streak), streak_mult, "streak {streak}");
+            for (grade_scale, grade_mult, expected) in [
+                (1.0_f64, Decimal::ONE, cap_a),
+                (0.65_f64, Decimal::new(65, 2), cap_b),
+            ] {
+                let cap = effective_risk_cap(
+                    &profile,
+                    &lim,
+                    streak,
+                    grade_scale,
+                    0.004,
+                    None,
+                    RiskCapContext::default(),
+                );
+                assert_eq!(cap.streak_mult, streak_mult, "streak {streak}");
+                assert_eq!(cap.grade_mult, grade_mult, "streak {streak}");
+                assert_eq!(cap.drawdown_mult, Decimal::ONE);
+                assert_eq!(cap.volatility_mult, Decimal::ONE);
+                assert_eq!(cap.heat_mult, Decimal::ONE);
+                assert_eq!(cap.cap_pct, expected, "streak {streak} grade {grade_scale}");
+                assert!(cap.cap_pct <= cap.tier_cap_pct);
+                assert!(!cap.hard_halt);
+            }
+        }
+        // Grade scale is clamped: above 1.0 cannot raise the cap, and
+        // the floor is 0.25 even for a degenerate scale.
+        let over = effective_risk_cap(
+            &profile, &lim, 0, 2.0, 0.004, None, RiskCapContext::default(),
+        );
+        assert_eq!(over.grade_mult, Decimal::ONE);
+        assert_eq!(over.cap_pct, Decimal::new(75, 2));
+        let under = effective_risk_cap(
+            &profile, &lim, 0, 0.0, 0.004, None, RiskCapContext::default(),
+        );
+        assert_eq!(under.grade_mult, Decimal::new(25, 2));
+        assert_eq!(under.cap_pct, Decimal::new(1875, 4));
     }
 }

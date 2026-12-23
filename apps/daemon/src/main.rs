@@ -114,6 +114,9 @@ async fn main() -> anyhow::Result<()> {
         tracing::warn!("SHADOW MODE ACTIVE (engine.shadow_mode=true): ALL entry execution BLOCKED (legacy + pullback + momentum). Scanning/classification/ranking/sizing/logging continue; would-be entries persisted to decision_logs. Existing-position protection unaffected. NO entry orders will be sent.");
         tracing::warn!("==============================================================");
     }
+    if cfg.engine.shadow_fixture_injection_enabled {
+        tracing::warn!("SHADOW FIXTURE INJECTION ACTIVE (engine.shadow_fixture_injection_enabled=true): one deterministic fixture candidate per run through the same gates, tagged source=fixture, blocked at the shadow gate. Positive control only; excluded from organic statistics.");
+    }
     if cfg.risk.kill_switch_enabled {
         tracing::error!("kill_switch_enabled=true in config: RiskGateway starts in Emergency, NO new entries will be approved");
     }

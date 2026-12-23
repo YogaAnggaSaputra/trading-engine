@@ -11,6 +11,14 @@ use rust_decimal::Decimal;
 pub trait ExchangeAdapter: Send + Sync {
     fn exchange_name(&self) -> &'static str;
 
+    /// True for the deterministic paper simulator. Its contract
+    /// specs are authoritative for the mock universe even though
+    /// there are only a handful; a live adapter returning <100 specs
+    /// is treated as a fallback/partial fetch instead.
+    fn is_paper(&self) -> bool {
+        false
+    }
+
     /// Fetches exchange server time in ms (used to compute & guard clock drift).
     async fn fetch_server_time_ms(&self) -> Result<i64, DomainError>;
 
