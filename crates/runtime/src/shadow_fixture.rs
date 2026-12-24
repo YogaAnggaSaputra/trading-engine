@@ -264,6 +264,108 @@ pub fn fixture_spec_block_reason(
     None
 }
 
+/// Analytic feasible SL window (bps of entry) for fixture
+/// construction, intersecting every hard bound BEFORE probing:
+///
+/// - ATR-plausible band `[0.8, 2.5] x ATR`
+/// - decision fee-drag floor: `cost / sl <= 0.18` (with 5% margin)
+/// - sizing hard minimum 0.15% (16 bps with margin)
+/// - dry-sizing ceiling: a min-notional bump must stay inside the
+///   real effective risk cap, i.e.
+///   `min_notional * (sl + friction) / equity <= cap_pct`, so
+///   `sl <= cap_pct * equity / min_notional - friction` (bps).
+///
+/// 2026-12-24 shortlist soak shape: equity 5.0124, streak 3 cap
+/// 0.3375%, min_notional 5, cost >= 7 bps (maker+taker alone) gives
+/// fee-drag floor >= 38.9 bps but sizing ceiling <= 26.8 bps — the
+/// window is mathematically empty, so no SL construction can pass
+/// both gates and waiting for streak decay was the only thing that
+/// would change it. Recording the empty window explicitly (instead
+/// of 58 opaque `sl_window` rejections with no dry-sizing record)
+/// is the honest evidence; a symbol with a smaller min_notional
+/// reopens the window, which is why shortlist ranking by
+/// min_notional matters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FixtureSlWindow {
+    pub lo_bps: f64,
+    pub hi_bps: f64,
+    pub atr_lo_bps: f64,
+    pub atr_hi_bps: f64,
+    pub fee_drag_floor_bps: f64,
+    pub sizing_ceiling_bps: f64,
+}
+
+impl FixtureSlWindow {
+    pub fn feasible(&self) -> bool {
+        self.lo_bps.is_finite() && self.hi_bps.is_finite() && self.lo_bps <= self.hi_bps
+    }
+    /// Width of the window; negative when infeasible (how far the
+    /// bounds miss each other). Used to keep the closest attempt.
+    pub fn margin_bps(&self) -> f64 {
+        self.hi_bps - self.lo_bps
+    }
+}
+
+pub fn fixture_sl_window(
+    atr_pct: f64,
+    total_cost_bps: f64,
+    equity_usdt: f64,
+    cap_pct: f64,
+    min_notional_usdt: f64,
+    friction_bps: f64,
+) -> FixtureSlWindow {
+    let atr_bps = if atr_pct.is_finite() && atr_pct > 0.0 {
+        atr_pct * 10_000.0
+    } else {
+        0.0
+    };
+    let atr_lo_bps = atr_bps * SL_ATR_MIN_MULT;
+    let atr_hi_bps = atr_bps * SL_ATR_MAX_MULT;
+    let fee_drag_floor_bps = if total_cost_bps.is_finite() && total_cost_bps > 0.0 {
+        total_cost_bps / 0.18 * 1.05
+    } else {
+        0.0
+    };
+    // cap_pct is % of equity; unit-risk budget in bps of notional:
+    // (cap_pct/100 * equity / min_notional) * 10_000.
+    let sizing_ceiling_bps = if equity_usdt > 0.0 && min_notional_usdt > 0.0 && cap_pct > 0.0 {
+        cap_pct * equity_usdt / min_notional_usdt * 100.0
+            - if friction_bps.is_finite() { friction_bps.max(0.0) } else { 0.0 }
+    } else {
+        f64::NEG_INFINITY
+    };
+    FixtureSlWindow {
+        lo_bps: atr_lo_bps.max(fee_drag_floor_bps).max(16.0),
+        hi_bps: atr_hi_bps.min(sizing_ceiling_bps),
+        atr_lo_bps,
+        atr_hi_bps,
+        fee_drag_floor_bps,
+        sizing_ceiling_bps,
+    }
+}
+
+/// Deterministic SL-distance candidates (bps of entry) inside a
+/// feasible window: exact lower bound first (the sizing-friendliest
+/// legal distance), then 5 bps steps, exact upper bound last.
+/// Empty when the window is infeasible.
+pub fn fixture_sl_candidates_in_window(window: &FixtureSlWindow) -> Vec<f64> {
+    if !window.feasible() {
+        return Vec::new();
+    }
+    let mut out = vec![window.lo_bps];
+    let mut v = (window.lo_bps / 5.0).ceil() * 5.0;
+    while v < window.hi_bps && out.len() < 64 {
+        if (v - window.lo_bps).abs() > f64::EPSILON {
+            out.push(v);
+        }
+        v += 5.0;
+    }
+    if (window.hi_bps - *out.last().unwrap()).abs() > f64::EPSILON {
+        out.push(window.hi_bps);
+    }
+    out
+}
+
 /// Deterministic SL-distance candidates (bps of entry) for the
 /// fixture construction search: inside the ATR-plausible band,
 /// above the decision fee-drag floor (`cost / sl <= 0.18`) and above
@@ -271,31 +373,36 @@ pub fn fixture_spec_block_reason(
 /// when the band cannot satisfy the floors — an honest infeasible
 /// window, recorded in the funnel instead of worked around.
 pub fn fixture_sl_candidates_bps(atr_pct: f64, total_cost_bps: f64) -> Vec<f64> {
-    if !atr_pct.is_finite() || atr_pct <= 0.0 {
-        return Vec::new();
-    }
-    let atr_bps = atr_pct * 10_000.0;
-    let band_lo = atr_bps * SL_ATR_MIN_MULT;
-    let band_hi = atr_bps * SL_ATR_MAX_MULT;
-    let fee_drag_floor = if total_cost_bps.is_finite() && total_cost_bps > 0.0 {
-        total_cost_bps / 0.18 * 1.05
-    } else {
-        0.0
-    };
-    let lo = band_lo.max(fee_drag_floor).max(16.0);
-    if lo > band_hi {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut v = (lo / 5.0).ceil() * 5.0;
-    while v <= band_hi && out.len() < 64 {
-        out.push(v);
-        v += 5.0;
-    }
-    if out.is_empty() {
-        out.push(lo);
-    }
-    out
+    // No sizing ceiling: equity/cap/min_notional chosen so the
+    // ceiling never binds (legacy ATR+fee-drag-only behaviour).
+    let window = fixture_sl_window(atr_pct, total_cost_bps, 1e12, 100.0, 1.0, 0.0);
+    fixture_sl_candidates_in_window(&window)
+}
+
+/// Rank eligible fixture probes by min_notional ascending (stable:
+/// pool order preserved within equal min_notional), then cap.
+///
+/// The dry-sizing ceiling scales inversely with min_notional, so
+/// the smallest-minimum symbols are the only ones whose SL window
+/// can be non-empty at a streak-reduced cap. Capping the shortlist
+/// in pool order (2026-12-24 soak) could spend all 24 probes on
+/// min_notional=5 symbols while a feasible smaller-minimum symbol
+/// sat behind them unprobed.
+pub fn fixture_rank_probes_by_min_notional<T, F>(
+    mut eligible: Vec<T>,
+    limit: usize,
+    mut min_notional: F,
+) -> Vec<T>
+where
+    F: FnMut(&T) -> f64,
+{
+    eligible.sort_by(|a, b| {
+        min_notional(a)
+            .partial_cmp(&min_notional(b))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    eligible.truncate(limit);
+    eligible
 }
 
 /// Build the declared fixture signal at the real market price.
@@ -464,6 +571,54 @@ mod tests {
         assert!(fixture_sl_candidates_bps(0.001, 9.0).is_empty());
         // No ATR -> no candidates, never a fabricated distance.
         assert!(fixture_sl_candidates_bps(0.0, 9.0).is_empty());
+    }
+
+    #[test]
+    fn sl_window_soak_shape_empty_at_streak3_min_notional_5() {
+        // 2026-12-24 shortlist soak: equity 5.0124, streak-3 cap
+        // 0.3375%, min_notional 5, cost 9 bps, ATR 0.40%.
+        // Fee-drag floor 52.5 bps > sizing ceiling ~24.8 bps:
+        // window empty, recorded explicitly, no candidate invented.
+        let w = fixture_sl_window(0.004, 9.0, 5.0124, 0.3375, 5.0, 9.0);
+        assert!(!w.feasible(), "{w:?}");
+        assert!((w.fee_drag_floor_bps - 52.5).abs() < 0.01);
+        assert!((w.sizing_ceiling_bps - 24.83).abs() < 0.1, "{w:?}");
+        assert!(w.margin_bps() < 0.0);
+        assert!(fixture_sl_candidates_in_window(&w).is_empty());
+        // Even at the cheapest possible cost (maker+taker = 7 bps,
+        // zero spread/slippage) the window stays empty at min 5.
+        let cheapest = fixture_sl_window(0.004, 7.0, 5.0124, 0.3375, 5.0, 7.0);
+        assert!(!cheapest.feasible(), "{cheapest:?}");
+    }
+
+    #[test]
+    fn sl_window_opens_for_smaller_min_notional_same_cap() {
+        // Same streak-3 cap/equity/cost, min_notional 1: ceiling
+        // ~160 bps, window [52.5, 100] feasible, exact bounds in grid.
+        let w = fixture_sl_window(0.004, 9.0, 5.0124, 0.3375, 1.0, 9.0);
+        assert!(w.feasible(), "{w:?}");
+        let grid = fixture_sl_candidates_in_window(&w);
+        assert_eq!(grid.first().copied(), Some(52.5));
+        assert_eq!(grid.last().copied(), Some(100.0));
+        assert!(grid.iter().all(|v| *v >= w.lo_bps && *v <= w.hi_bps));
+        // Narrow window the old 5 bps ceil grid would have skipped:
+        // lo 52.5, sizing ceiling 54 -> exact bounds both probed.
+        let narrow = FixtureSlWindow {
+            lo_bps: 52.5, hi_bps: 54.0, atr_lo_bps: 32.0, atr_hi_bps: 100.0,
+            fee_drag_floor_bps: 52.5, sizing_ceiling_bps: 54.0,
+        };
+        assert_eq!(fixture_sl_candidates_in_window(&narrow), vec![52.5, 54.0]);
+    }
+
+    #[test]
+    fn rank_probes_smallest_min_notional_first() {
+        // 24 min-5 symbols in front, one min-1 behind: ranking must
+        // surface the feasible-window symbol inside the probe cap.
+        let mut pool: Vec<(&str, f64)> = (0..24).map(|_| ("MIN5", 5.0)).collect();
+        pool.push(("MIN1", 1.0));
+        let ranked = fixture_rank_probes_by_min_notional(pool, 24, |(_, m)| *m);
+        assert_eq!(ranked.len(), 24);
+        assert_eq!(ranked.first().unwrap().0, "MIN1");
     }
 
     #[test]

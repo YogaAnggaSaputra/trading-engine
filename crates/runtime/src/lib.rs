@@ -4444,11 +4444,11 @@ impl EngineRuntime {
         // dry-sizing unreachable). Shortlisted candidates still
         // re-run spec/scan/freshness and every downstream gate in
         // the loop below, unchanged.
-        let (probe_shortlist, probe_skipped) = {
+        let (eligible_probes, probe_skipped) = {
             let market_guard = self.market_data.read().unwrap();
             shadow_fixture::fixture_probe_shortlist(
                 probe_pool,
-                shadow_fixture::MAX_FIXTURE_PROBES,
+                usize::MAX,
                 |sym| {
                     let spec = specs_guard.get(sym);
                     if let Some(code) = shadow_fixture::fixture_spec_block_reason(
@@ -4493,6 +4493,33 @@ impl EngineRuntime {
             record(&mut funnel, &mut histogram, class_label, stage, code,
                 format!("symbol={sym} prefilter_skipped"));
         }
+        // Rank ALL eligible probes by min_notional ascending before
+        // capping expensive probes: the dry-sizing ceiling scales
+        // inversely with min_notional, so smallest-minimum symbols
+        // are the only ones whose SL window can be non-empty at a
+        // streak-reduced cap (2026-12-24 soak: 72 probes in pool
+        // order, all gugur SL/decision, dry-sizing never recorded).
+        let eligible_total = eligible_probes.len();
+        let probe_shortlist = shadow_fixture::fixture_rank_probes_by_min_notional(
+            eligible_probes,
+            shadow_fixture::MAX_FIXTURE_PROBES,
+            |sym| {
+                specs_guard
+                    .get(sym)
+                    .and_then(|s| s.min_notional.to_f64())
+                    .unwrap_or(f64::MAX)
+            },
+        );
+        if eligible_total > probe_shortlist.len() {
+            record(&mut funnel, &mut histogram, "unclassified", "probe_cap",
+                "ELIGIBLE_BEYOND_PROBE_CAP",
+                format!("eligible_total={eligible_total} probed={} ranked_by=min_notional_asc",
+                    probe_shortlist.len()));
+        }
+        // Closest dry-sizing attempt this cycle, recorded in the
+        // blocked evidence even when no candidate passes.
+        let mut dry_sizing_best: Option<serde_json::Value> = None;
+        let mut dry_sizing_best_margin = f64::NEG_INFINITY;
         for sym in probe_shortlist {
             let snap = self.momentum_snapshot(&sym);
             let class_label = match snap.map(|s| s.class) {
@@ -4576,15 +4603,68 @@ impl EngineRuntime {
                 + taker_bps
                 + analysis.liquidity.spread_bps
                 + analysis.liquidity.effective_slippage_bps();
-            let sl_grid = shadow_fixture::fixture_sl_candidates_bps(
+            // Analytic SL window intersecting ATR band, fee-drag
+            // floor and the dry-sizing ceiling at the REAL effective
+            // cap (streak/grade/drawdown/vol/heat; kelly omitted so
+            // cap is an upper bound — downstream gates still decide).
+            // Empty window = explicit dry-sizing record, not an
+            // opaque sl_window rejection with no sizing evidence.
+            let cap_snap = self.portfolio.read().unwrap().snapshot(&HashMap::new());
+            let eff_cap = effective_risk_cap(
+                &cap_prof,
+                &self.config.risk,
+                cap_snap.consecutive_losses,
+                1.0,
+                analysis.features.atr_pct,
+                None,
+                RiskCapContext {
+                    daily_drawdown_pct: cap_snap.daily_drawdown_pct,
+                    weekly_drawdown_pct: cap_snap.weekly_drawdown_pct,
+                    total_drawdown_pct: cap_snap.total_drawdown_pct,
+                    portfolio_exposure_pct: cap_snap.exposure_pct_of_equity,
+                },
+            );
+            let sl_window = shadow_fixture::fixture_sl_window(
                 analysis.features.atr_pct,
                 total_cost_bps,
+                equity.to_f64().unwrap_or(0.0),
+                eff_cap.cap_pct.to_f64().unwrap_or(0.0),
+                spec.min_notional.to_f64().unwrap_or(f64::MAX),
+                total_cost_bps,
             );
+            let dry_attempt = serde_json::json!({
+                "source": shadow_fixture::FIXTURE_SOURCE,
+                "fixture_id": fixture_id,
+                "symbol": sym.as_str(),
+                "dry_sizing_recorded": true,
+                "window_feasible": sl_window.feasible(),
+                "sl_lo_bps": sl_window.lo_bps,
+                "sl_hi_bps": sl_window.hi_bps,
+                "window_margin_bps": sl_window.margin_bps(),
+                "atr_lo_bps": sl_window.atr_lo_bps,
+                "atr_hi_bps": sl_window.atr_hi_bps,
+                "fee_drag_floor_bps": sl_window.fee_drag_floor_bps,
+                "sizing_ceiling_bps": sl_window.sizing_ceiling_bps,
+                "atr_pct": analysis.features.atr_pct,
+                "total_cost_bps": total_cost_bps,
+                "equity_usdt": equity.to_string(),
+                "effective_cap_pct_upper_bound": eff_cap.cap_pct.to_string(),
+                "consecutive_losses": cap_snap.consecutive_losses,
+                "min_notional_usdt": spec.min_notional.to_string(),
+            });
+            if sl_window.margin_bps() > dry_sizing_best_margin {
+                dry_sizing_best_margin = sl_window.margin_bps();
+                dry_sizing_best = Some(dry_attempt);
+            }
+            let sl_grid = shadow_fixture::fixture_sl_candidates_in_window(&sl_window);
             if sl_grid.is_empty() {
-                record(&mut funnel, &mut histogram, class_label, "sl_window",
-                    "SL_WINDOW_INFEASIBLE",
-                    format!("symbol={sym} atr_pct={:.5} cost_bps={total_cost_bps:.1}",
-                        analysis.features.atr_pct));
+                record(&mut funnel, &mut histogram, class_label, "dry_sizing",
+                    "DRY_SIZING_WINDOW_EMPTY",
+                    format!("symbol={sym} sl_lo_bps={:.1} sl_hi_bps={:.1} fee_drag_floor_bps={:.1} sizing_ceiling_bps={:.1} atr_pct={:.5} cost_bps={total_cost_bps:.1} equity={equity} cap_pct={} min_notional={} dry_sizing_recorded=true",
+                        sl_window.lo_bps, sl_window.hi_bps,
+                        sl_window.fee_drag_floor_bps, sl_window.sizing_ceiling_bps,
+                        analysis.features.atr_pct, eff_cap.cap_pct,
+                        spec.min_notional));
                 continue;
             }
             // 4. SL-distance construction search: every candidate
@@ -4854,6 +4934,8 @@ impl EngineRuntime {
             "cap_notional_usdt": cap_prof.max_affordable_notional_usdt.to_string(),
             "operational_mode": format!("{mode:?}"),
             "histogram_by_class_stage_reason": histogram_json,
+            "dry_sizing_recorded": dry_sizing_best.is_some(),
+            "dry_sizing_best_attempt": dry_sizing_best,
             "funnel": serde_json::to_value(&funnel).unwrap_or(serde_json::Value::Null),
         });
         let anchor = candidate_syms
