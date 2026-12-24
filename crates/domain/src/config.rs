@@ -162,6 +162,17 @@ pub struct EngineSection {
     /// Absent key = false.
     #[serde(default)]
     pub shadow_fixture_injection_enabled: bool,
+    /// Synthetic-spec/equity shadow fixture. Default FALSE. When true
+    /// (only valid with shadow+momentum+fixture all true), the ONE
+    /// fixture candidate is sized dry against a DECLARED simulated
+    /// equity/min-notional (tagged SYNTHETIC in every record) because
+    /// the real SL window can be mathematically empty at Nano equity
+    /// + streak-reduced cap. Decision/uncertainty/EV/tournament/
+    /// shadow gates stay real; real config/risk/equity are never
+    /// mutated and no order can result (shadow gate + runtime
+    /// fail-closed guard). Absent key = false.
+    #[serde(default)]
+    pub shadow_fixture_synthetic_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,6 +449,13 @@ impl EngineConfig {
         if e.shadow_fixture_injection_enabled && !(e.shadow_mode && e.momentum_entries_enabled) {
             return Err(err("shadow_fixture_injection_enabled=true requires shadow_mode=true AND momentum_entries_enabled=true (hard interlock: fixture injection is shadow-soak only)"));
         }
+        // Synthetic fixture is a stricter subset: simulated spec/equity
+        // sizing may only exist inside the shadow fixture interlock.
+        if e.shadow_fixture_synthetic_enabled
+            && !(e.shadow_mode && e.momentum_entries_enabled && e.shadow_fixture_injection_enabled)
+        {
+            return Err(err("shadow_fixture_synthetic_enabled=true requires shadow_mode=true AND momentum_entries_enabled=true AND shadow_fixture_injection_enabled=true (hard interlock: synthetic fixture is shadow-soak only, never live)"));
+        }
         // Scanner funnel ordering.
         if sc.deep_limit == 0 || sc.deep_limit > sc.candidate_limit || sc.candidate_limit > sc.broad_limit {
             return Err(err("scanner funnel must satisfy 0 < deep_limit <= candidate_limit <= broad_limit"));
@@ -559,6 +577,7 @@ impl EngineConfig {
                 momentum_entries_enabled: false,
                 shadow_mode: false,
                 shadow_fixture_injection_enabled: false,
+                shadow_fixture_synthetic_enabled: false,
             },
             exchange: ExchangeSection {
                 name: "binance_futures".into(),
@@ -709,6 +728,27 @@ mod tests {
         let stripped = toml_src.replace("shadow_fixture_injection_enabled = false\n", "");
         let cfg2: EngineConfig = toml::from_str(&stripped).unwrap();
         assert!(!cfg2.engine.shadow_fixture_injection_enabled);
+    }
+    #[test] fn shadow_fixture_synthetic_requires_full_interlock_fail_closed() {
+        // Synthetic on: only (shadow, momentum, fixture) all true validates;
+        // every live-reachable combination is a startup error.
+        for bits in 0..8u8 {
+            let (shadow, momentum, fixture) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let mut cfg = ok_cfg();
+            cfg.engine.shadow_fixture_synthetic_enabled = true;
+            cfg.engine.shadow_mode = shadow;
+            cfg.engine.momentum_entries_enabled = momentum;
+            cfg.engine.shadow_fixture_injection_enabled = fixture;
+            assert_eq!(cfg.validate().is_ok(), shadow && momentum && fixture,
+                "synthetic shadow={shadow} momentum={momentum} fixture={fixture}");
+        }
+        assert!(!ok_cfg().engine.shadow_fixture_synthetic_enabled);
+        let toml_src = include_str!("../../../config/default.toml");
+        let cfg: EngineConfig = toml::from_str(toml_src).unwrap();
+        assert!(!cfg.engine.shadow_fixture_synthetic_enabled);
+        let stripped = toml_src.replace("shadow_fixture_synthetic_enabled = false\n", "");
+        let cfg2: EngineConfig = toml::from_str(&stripped).unwrap();
+        assert!(!cfg2.engine.shadow_fixture_synthetic_enabled);
     }
     #[test] fn shadow_mode_default_off_and_absent_key_is_false() {
         assert!(!ok_cfg().engine.shadow_mode);

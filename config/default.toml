@@ -13,6 +13,10 @@ shadow_mode = false
 # the same gates, tagged source=fixture. Only valid with shadow_mode=true AND
 # momentum_entries_enabled=true (config validation rejects other combos).
 shadow_fixture_injection_enabled = false
+# Synthetic-spec/equity fixture: dry-size the one fixture against declared
+# simulated equity/min-notional (tagged SYNTHETIC), real gates unchanged.
+# Only valid with shadow+momentum+fixture all true; never live.
+shadow_fixture_synthetic_enabled = false
 initial_equity_usdt = "10000"
 scan_interval_ms = 5000
 position_guardian_interval_ms = 500

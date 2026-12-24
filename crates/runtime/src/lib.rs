@@ -4346,6 +4346,22 @@ impl EngineRuntime {
         }
     }
 
+    /// Simulated book for synthetic-fixture dry-sizing ONLY: equity
+    /// anchors scaled by the same ratio (drawdown % preserved),
+    /// streak/positions/trades carried unchanged. The real book is
+    /// never mutated; caller must hold the shadow interlock.
+    fn synthetic_fixture_book(&self, simulated_equity: Decimal) -> PortfolioBook {
+        let mut book = self.portfolio.read().unwrap().clone();
+        if book.equity_usdt > Decimal::ZERO && simulated_equity > Decimal::ZERO {
+            let ratio = simulated_equity / book.equity_usdt;
+            book.peak_equity_usdt *= ratio;
+            book.day_start_equity_usdt *= ratio;
+            book.week_start_equity_usdt *= ratio;
+            book.equity_usdt = simulated_equity;
+        }
+        book
+    }
+
     /// Shadow fixture selection + injection. Runs after discovery and
     /// candidate assembly, before the tournament loop's scan filter.
     ///
@@ -4374,6 +4390,19 @@ impl EngineRuntime {
         if !self.config.engine.shadow_fixture_injection_enabled {
             return;
         }
+        // Runtime fail-closed (defense in depth behind config
+        // validation): synthetic sizing never runs outside the full
+        // shadow interlock, whatever the config object holds.
+        if !shadow_fixture::synthetic_fixture_allowed(
+            self.config.engine.shadow_mode,
+            self.config.engine.momentum_entries_enabled,
+            self.config.engine.shadow_fixture_injection_enabled,
+            self.config.engine.shadow_fixture_synthetic_enabled,
+        ) {
+            error!("SYNTHETIC fixture blocked: shadow interlock not satisfied (fail-closed, no injection)");
+            return;
+        }
+        let synthetic_enabled = self.config.engine.shadow_fixture_synthetic_enabled;
         let (fixture_id, attempts) = {
             let mut st = self.shadow_fixture.write().unwrap();
             if !st.is_pending() {
@@ -4383,7 +4412,22 @@ impl EngineRuntime {
             (st.fixture_id.clone(), st.selection_attempts)
         };
         let now = Utc::now();
-        let equity = self.portfolio.read().unwrap().equity_usdt;
+        let real_equity = self.portfolio.read().unwrap().equity_usdt;
+        // Synthetic variant dry-sizes against declared simulated
+        // equity (tagged SYNTHETIC everywhere); real equity/config/
+        // risk are untouched. Flat-only: simulated exposure against
+        // real open positions would misstate the risk gateway.
+        if synthetic_enabled
+            && !self.portfolio.read().unwrap().open_positions.is_empty()
+        {
+            warn!("SYNTHETIC fixture selection skipped: real open positions present (flat-only positive control)");
+            return;
+        }
+        let equity = if synthetic_enabled {
+            shadow_fixture::synthetic_equity_usdt(real_equity)
+        } else {
+            real_equity
+        };
         let cap_prof = resolve_capital_profile(equity, &self.config.risk);
         let mode = self.risk.read().unwrap().mode();
         let maker_bps = self.config.exchange.maker_fee_bps.to_f64().unwrap_or(2.0);
@@ -4450,7 +4494,15 @@ impl EngineRuntime {
                 probe_pool,
                 usize::MAX,
                 |sym| {
-                    let spec = specs_guard.get(sym);
+                    let real_spec = specs_guard.get(sym);
+                    let eff_spec = real_spec.map(|sp| {
+                        if synthetic_enabled {
+                            shadow_fixture::synthetic_spec(sp)
+                        } else {
+                            sp.clone()
+                        }
+                    });
+                    let spec = eff_spec.as_ref();
                     if let Some(code) = shadow_fixture::fixture_spec_block_reason(
                         spec,
                         specs_len,
@@ -4530,7 +4582,13 @@ impl EngineRuntime {
             };
             // 1. Fixture spec eligibility (non-TradFi, trading, fresh
             //    non-fallback spec, min-notional margin vs cap).
-            let spec = specs_guard.get(&sym).cloned();
+            let spec = specs_guard.get(&sym).cloned().map(|sp| {
+                if synthetic_enabled {
+                    shadow_fixture::synthetic_spec(&sp)
+                } else {
+                    sp
+                }
+            });
             if let Some(code) = shadow_fixture::fixture_spec_block_reason(
                 spec.as_ref(),
                 specs_len,
@@ -4544,6 +4602,12 @@ impl EngineRuntime {
                 continue;
             }
             let spec = spec.expect("eligible spec present");
+            let synthetic_ctx = synthetic_enabled.then(|| {
+                shadow_fixture::SyntheticFixtureContext::new(
+                    real_equity,
+                    specs_guard.get(&sym).map(|sp| sp.min_notional)
+                        .unwrap_or(spec.min_notional))
+            });
             // 2. Organic scan filter, same call as the tournament loop.
             if let Some(code) = scan_candidate_block_reason(
                 Some(&spec),
@@ -4651,6 +4715,8 @@ impl EngineRuntime {
                 "effective_cap_pct_upper_bound": eff_cap.cap_pct.to_string(),
                 "consecutive_losses": cap_snap.consecutive_losses,
                 "min_notional_usdt": spec.min_notional.to_string(),
+                "synthetic": synthetic_ctx.as_ref().map(|c| c.evidence())
+                    .unwrap_or(serde_json::Value::Null),
             });
             if sl_window.margin_bps() > dry_sizing_best_margin {
                 dry_sizing_best_margin = sl_window.margin_bps();
@@ -4679,12 +4745,16 @@ impl EngineRuntime {
                 strategy::StrategySignal,
                 serde_json::Value,
                 serde_json::Value,
+                Option<shadow_fixture::SyntheticFixtureContext>,
             )> = None;
             for sl_bps in sl_grid {
-                let sig = shadow_fixture::fixture_signal(
+                let mut sig = shadow_fixture::fixture_signal(
                     &fixture_id, &sym, side, analysis.regime.regime,
                     entry_price, sl_bps, now,
                 );
+                if let Some(ctx) = &synthetic_ctx {
+                    shadow_fixture::tag_signal_synthetic(&mut sig, ctx);
+                }
                 let timing = evaluate_entry_timing(
                     &sig, &analysis.features, &analysis.structure,
                     &analysis.order_flow, &analysis.regime, now,
@@ -4734,7 +4804,13 @@ impl EngineRuntime {
                 }
                 let approval = {
                     let risk = self.risk.read().unwrap();
-                    let book = self.portfolio.read().unwrap();
+                    // Synthetic: simulated book (drawdown %/streak
+                    // preserved); real book never mutated.
+                    let book = if synthetic_enabled {
+                        self.synthetic_fixture_book(equity)
+                    } else {
+                        self.portfolio.read().unwrap().clone()
+                    };
                     risk.approve_entry_with_kelly(
                         &sym, side, sig.entry_price, sig.suggested_hard_sl,
                         analysis.features.atr_pct, &spec, &book, marks,
@@ -4840,6 +4916,8 @@ impl EngineRuntime {
                     "leverage": sizing.leverage.to_string(),
                     "risk_pct_of_equity": sizing.risk_pct_of_equity.to_string(),
                     "bumped_to_min_notional": sizing.bumped_to_min_notional,
+                    "synthetic": synthetic_ctx.as_ref().map(|c| c.evidence())
+                        .unwrap_or(serde_json::Value::Null),
                 });
                 let decision_features = serde_json::json!({
                     "source": shadow_fixture::FIXTURE_SOURCE,
@@ -4871,16 +4949,19 @@ impl EngineRuntime {
                     "win_prob": win_prob,
                     "net_ev_r": net_ev_r,
                     "decision_reason_code": dec.reason_code,
+                    "synthetic": synthetic_ctx.as_ref().map(|c| c.evidence())
+                        .unwrap_or(serde_json::Value::Null),
                 });
-                injected = Some((sig, dry_sizing, decision_features));
+                injected = Some((sig, dry_sizing, decision_features, synthetic_ctx.clone()));
                 break;
             }
             match injected {
-                Some((sig, dry_sizing, decision_features)) => {
+                Some((sig, dry_sizing, decision_features, synthetic_ctx)) => {
                     funnel.push(shadow_fixture::FixtureFunnelStage::pass(
                         "selection",
                         format!("class={class_label} symbol={sym} side={side:?} \
-                                 dry_sizing and decision features recorded"),
+                                 dry_sizing and decision features recorded{}",
+                                 if synthetic_enabled { " SYNTHETIC simulated equity/spec" } else { "" }),
                     ));
                     {
                         let mut st = self.shadow_fixture.write().unwrap();
@@ -4891,6 +4972,7 @@ impl EngineRuntime {
                         st.funnel = funnel;
                         st.dry_sizing = Some(dry_sizing);
                         st.decision_features = Some(decision_features);
+                        st.synthetic = synthetic_ctx;
                     }
                     candidate_syms.retain(|s| s != &sym);
                     candidate_syms.insert(0, sym.clone());
@@ -4934,6 +5016,11 @@ impl EngineRuntime {
             "cap_notional_usdt": cap_prof.max_affordable_notional_usdt.to_string(),
             "operational_mode": format!("{mode:?}"),
             "histogram_by_class_stage_reason": histogram_json,
+            "synthetic_enabled": synthetic_enabled,
+            "simulated_equity_usdt": if synthetic_enabled {
+                serde_json::json!(equity.to_string())
+            } else { serde_json::Value::Null },
+            "real_equity_usdt": real_equity.to_string(),
             "dry_sizing_recorded": dry_sizing_best.is_some(),
             "dry_sizing_best_attempt": dry_sizing_best,
             "funnel": serde_json::to_value(&funnel).unwrap_or(serde_json::Value::Null),
@@ -4961,7 +5048,7 @@ impl EngineRuntime {
     /// `positive_control_passed` is true only when the fixture
     /// reached the shadow gate (`terminal_stage == "shadow"`).
     fn complete_shadow_fixture(&self, evaluations: &[CandidatePipelineTrace]) {
-        let (fixture_id, sym, funnel, dry_sizing, decision_features, attempts) = {
+        let (fixture_id, sym, funnel, dry_sizing, decision_features, attempts, synthetic) = {
             let st = self.shadow_fixture.read().unwrap();
             if st.status != shadow_fixture::FixtureStatus::Injected {
                 return;
@@ -4973,6 +5060,7 @@ impl EngineRuntime {
                 st.dry_sizing.clone(),
                 st.decision_features.clone(),
                 st.selection_attempts,
+                st.synthetic.clone(),
             )
         };
         let Some(sym) = sym else { return };
@@ -5025,6 +5113,8 @@ impl EngineRuntime {
             "selection_attempts": attempts,
             "dry_sizing": dry_sizing,
             "decision_features": decision_features,
+            "synthetic": synthetic.as_ref().map(|c| c.evidence())
+                .unwrap_or(serde_json::Value::Null),
             "funnel": serde_json::to_value(&funnel).unwrap_or(serde_json::Value::Null),
         });
         self.persist_shadow_fixture_funnel("FIXTURE_FUNNEL", &sym, evidence, false);
@@ -5278,6 +5368,7 @@ impl EngineRuntime {
             symbol_weight: f64,
             tournament_score: f64,
             is_fixture: bool,
+            synthetic: Option<shadow_fixture::SyntheticFixtureContext>,
         }
 
         let mut evaluated_count = 0usize;
@@ -5292,6 +5383,13 @@ impl EngineRuntime {
             }
             let from_wl = wl_set.contains(&sym);
             let is_fixture = self.shadow_fixture.read().unwrap().is_injected_symbol(&sym);
+            // Synthetic fixture: declared simulated equity/spec for
+            // sizing stages only; every other gate stays real.
+            let fixture_synthetic = if is_fixture {
+                self.shadow_fixture.read().unwrap().synthetic.clone()
+            } else {
+                None
+            };
             let mut trace = CandidatePipelineTrace {
                 symbol: sym.clone(),
                 source: if is_fixture {
@@ -5345,11 +5443,20 @@ impl EngineRuntime {
             // symbol was watchlisted. TradFi/not-signed and
             // sizing-impossible symbols never reach evaluation.
             {
-                let eq_now = self.portfolio.read().unwrap().equity_usdt;
+                let eq_now = fixture_synthetic.as_ref()
+                    .map(|c| c.simulated_equity_usdt)
+                    .unwrap_or_else(|| self.portfolio.read().unwrap().equity_usdt);
                 let cap_now = resolve_capital_profile(eq_now, &self.config.risk);
                 let specs_guard = self.specs.read().unwrap();
+                let eff_spec = specs_guard.get(&sym).map(|sp| {
+                    if fixture_synthetic.is_some() {
+                        shadow_fixture::synthetic_spec(sp)
+                    } else {
+                        sp.clone()
+                    }
+                });
                 if let Some(code) = scan_candidate_block_reason(
-                    specs_guard.get(&sym),
+                    eff_spec.as_ref(),
                     self.config.engine.mode != domain::ExecutionMode::Paper
                         && specs_guard.len() >= 100,
                     self.config.exchange.allow_tradfi_perpetuals,
@@ -5619,16 +5726,26 @@ impl EngineRuntime {
                 continue;
             }
 
-            let spec = self
-                .specs
-                .read()
-                .unwrap()
-                .get(&sym)
-                .cloned()
-                .unwrap_or_else(|| ContractSpec::default_usdt_perp(sym.as_str()));
+            let spec = {
+                let real = self
+                    .specs
+                    .read()
+                    .unwrap()
+                    .get(&sym)
+                    .cloned()
+                    .unwrap_or_else(|| ContractSpec::default_usdt_perp(sym.as_str()));
+                if fixture_synthetic.is_some() {
+                    shadow_fixture::synthetic_spec(&real)
+                } else {
+                    real
+                }
+            };
 
             // Pre-trade TP adaptation (consistent with actual Nano/Micro/Standard notional!)
-            let live_eq_now = self.portfolio.read().unwrap().equity_usdt;
+            // Synthetic fixture: simulated equity (declared, tagged).
+            let live_eq_now = fixture_synthetic.as_ref()
+                .map(|c| c.simulated_equity_usdt)
+                .unwrap_or_else(|| self.portfolio.read().unwrap().equity_usdt);
             let cap_prof = resolve_capital_profile(live_eq_now, &self.config.risk);
             let tp_plan = signal
                 .as_ref()
@@ -5711,6 +5828,11 @@ impl EngineRuntime {
                         serde_json::json!(shadow_fixture::FIXTURE_SOURCE));
                     obj.insert("fixture_id".into(), serde_json::json!(
                         self.shadow_fixture.read().unwrap().fixture_id.clone()));
+                    if let Some(ctx) = &fixture_synthetic {
+                        obj.insert("synthetic".into(), ctx.evidence());
+                        obj.insert("tag".into(),
+                            serde_json::json!(shadow_fixture::SYNTHETIC_TAG));
+                    }
                 }
             }
             trace.decision_action = Some(format!("{:?}", dec.action));
@@ -5827,7 +5949,7 @@ impl EngineRuntime {
                     );
                     self.persist_shadow_sizing_rejection(
                         &sym, sig.side, &sig.strategy_id, sig.entry_price, &code,
-                        serde_json::json!({"stage": "sizing_feasibility", "min_notional": spec.min_notional.to_string(), "tier_cap_notional": cap_prof.max_affordable_notional_usdt.to_string(), "source": if is_fixture { shadow_fixture::FIXTURE_SOURCE } else { "organic" }}),
+                        serde_json::json!({"stage": "sizing_feasibility", "min_notional": spec.min_notional.to_string(), "tier_cap_notional": cap_prof.max_affordable_notional_usdt.to_string(), "source": if is_fixture { shadow_fixture::FIXTURE_SOURCE } else { "organic" }, "synthetic": fixture_synthetic.as_ref().map(|c| c.evidence()).unwrap_or(serde_json::Value::Null)}),
                     );
                     evaluations.push(trace);
                     continue;
@@ -5836,7 +5958,10 @@ impl EngineRuntime {
 
             let approval = {
                 let risk = self.risk.read().unwrap();
-                let book = self.portfolio.read().unwrap();
+                let book = match &fixture_synthetic {
+                    Some(ctx) => self.synthetic_fixture_book(ctx.simulated_equity_usdt),
+                    None => self.portfolio.read().unwrap().clone(),
+                };
                 risk.approve_entry_with_kelly(
                     &sym,
                     sig.side,
@@ -6053,6 +6178,7 @@ impl EngineRuntime {
                 symbol_weight,
                 tournament_score,
                 is_fixture,
+                synthetic: fixture_synthetic.clone(),
             });
         }
 
@@ -6105,6 +6231,7 @@ impl EngineRuntime {
                 net_ev_r,
                 tournament_score,
                 is_fixture,
+                synthetic: contender_synthetic,
                 ..
             } = contender;
 
@@ -6113,7 +6240,10 @@ impl EngineRuntime {
             if rank_idx > 0 {
                 let recheck = {
                     let risk = self.risk.read().unwrap();
-                    let book = self.portfolio.read().unwrap();
+                    let book = match &contender_synthetic {
+                        Some(ctx) => self.synthetic_fixture_book(ctx.simulated_equity_usdt),
+                        None => self.portfolio.read().unwrap().clone(),
+                    };
                     risk.approve_entry_with_kelly(
                         &sym,
                         sig.side,
@@ -6138,6 +6268,20 @@ impl EngineRuntime {
                 if let Some(new_sz) = recheck.sizing {
                     sizing = new_sz;
                 }
+            }
+
+            // Fail-closed: a fixture contender (real or SYNTHETIC)
+            // can NEVER execute. Config validation already requires
+            // shadow mode, but if shadow is somehow off at runtime
+            // the fixture stops here instead of reaching any order
+            // path (virtual or live).
+            if is_fixture && !self.config.engine.shadow_mode {
+                error!(symbol = %sym, "Fixture contender blocked: shadow_mode off (fail-closed, no order sent)");
+                evaluations[eval_idx].terminal_stage = "fixture_live_blocked".into();
+                evaluations[eval_idx].execution_outcome =
+                    Some("fixture_live_blocked: shadow_mode off".into());
+                tournament_rows[rank_idx].outcome = "fixture_live_blocked".into();
+                continue;
             }
 
             // TRUE SHADOW MODE (config [engine] shadow_mode): block ALL
@@ -6173,6 +6317,11 @@ impl EngineRuntime {
                             serde_json::Value::Null
                         },
                         "positive_control": is_fixture,
+                        "synthetic": contender_synthetic.as_ref()
+                            .map(|c| c.evidence()).unwrap_or(serde_json::Value::Null),
+                        "tag": if contender_synthetic.is_some() {
+                            serde_json::json!(shadow_fixture::SYNTHETIC_TAG)
+                        } else { serde_json::Value::Null },
                         "dry_sizing": if is_fixture {
                             self.shadow_fixture.read().unwrap().dry_sizing.clone()
                                 .unwrap_or(serde_json::Value::Null)

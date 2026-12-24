@@ -35,6 +35,22 @@
 //!   is only valid with `shadow_mode=true` AND
 //!   `momentum_entries_enabled=true`; every other combination is a
 //!   startup error, so the fixture can never run live.
+//!
+//! Synthetic variant (`shadow_fixture_synthetic_enabled`, stricter
+//! interlock: shadow+momentum+fixture): at Nano equity with a
+//! streak-reduced cap the real SL window is mathematically empty
+//! (fee-drag floor > sizing ceiling at min_notional 5), so no honest
+//! real-spec fixture can reach the shadow gate. The synthetic
+//! fixture therefore dry-sizes against a DECLARED simulated equity
+//! and simulated min_notional, tagged `SYNTHETIC` in the signal,
+//! decision attribution, funnel and dry-sizing evidence, with real
+//! equity/spec recorded alongside. Everything else stays real:
+//! market data, analysis, timing, decision incl. uncertainty, EV,
+//! tournament and the shadow gate; streak/drawdown state is carried
+//! into the simulated book unchanged. Real config, risk limits,
+//! equity and specs are never mutated, exactly one injection per
+//! run, and a runtime guard blocks any fixture contender from
+//! execution if shadow mode is somehow off (fail-closed).
 
 use chrono::{DateTime, Duration, Utc};
 use domain::{ContractSpec, ContractStatus, MarketRegime, Side, Symbol};
@@ -64,6 +80,79 @@ pub const MIN_NOTIONAL_CAP_MARGIN: f64 = 0.80;
 /// evaluated over the whole pool first; this cap applies only to
 /// candidates that already passed those checks.
 pub const MAX_FIXTURE_PROBES: usize = 24;
+/// Tag carried by every synthetic-fixture record.
+pub const SYNTHETIC_TAG: &str = "SYNTHETIC";
+/// Declared simulated equity floor (USDT) for synthetic dry-sizing.
+/// 14 stays inside the Nano tier (<15) so the tier/risk profile is
+/// the same one the real account faces; only the equity magnitude
+/// inside that tier is simulated. Never below real equity.
+pub const SYNTHETIC_EQUITY_FLOOR_USDT: i64 = 14;
+/// Declared simulated min_notional (USDT): the value that reopens
+/// the SL window at a streak-reduced cap (see fixture_sl_window).
+pub const SYNTHETIC_MIN_NOTIONAL_USDT: i64 = 1;
+
+/// Declared simulated sizing context for the synthetic fixture.
+/// Recorded verbatim in evidence; real values kept alongside so no
+/// reader can mistake simulated sizing for real-account sizing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyntheticFixtureContext {
+    pub tag: String,
+    pub simulated_equity_usdt: Decimal,
+    pub simulated_min_notional_usdt: Decimal,
+    pub real_equity_usdt: Decimal,
+    pub real_min_notional_usdt: Decimal,
+}
+
+impl SyntheticFixtureContext {
+    pub fn new(real_equity_usdt: Decimal, real_min_notional_usdt: Decimal) -> Self {
+        Self {
+            tag: SYNTHETIC_TAG.into(),
+            simulated_equity_usdt: synthetic_equity_usdt(real_equity_usdt),
+            simulated_min_notional_usdt: Decimal::new(SYNTHETIC_MIN_NOTIONAL_USDT, 0),
+            real_equity_usdt,
+            real_min_notional_usdt,
+        }
+    }
+    pub fn evidence(&self) -> serde_json::Value {
+        serde_json::json!({
+            "tag": self.tag,
+            "synthetic": true,
+            "simulated_equity_usdt": self.simulated_equity_usdt.to_string(),
+            "simulated_min_notional_usdt": self.simulated_min_notional_usdt.to_string(),
+            "real_equity_usdt": self.real_equity_usdt.to_string(),
+            "real_min_notional_usdt": self.real_min_notional_usdt.to_string(),
+            "note": "SYNTHETIC dry-sizing only: simulated equity/spec, real decision/uncertainty/EV/tournament/shadow gates, zero orders; not evidence the real account can size this entry",
+        })
+    }
+}
+
+/// Simulated equity: declared floor, never below real equity (a
+/// larger real account is simulated as itself, only the spec's
+/// min_notional is simulated then).
+pub fn synthetic_equity_usdt(real_equity_usdt: Decimal) -> Decimal {
+    real_equity_usdt.max(Decimal::new(SYNTHETIC_EQUITY_FLOOR_USDT, 0))
+}
+
+/// Simulated spec: clone of the real (fresh, trading, non-TradFi)
+/// spec with ONLY min_notional replaced by the declared simulated
+/// value. Tick/lot/min-qty/status/freshness stay exchange-real.
+pub fn synthetic_spec(real: &ContractSpec) -> ContractSpec {
+    let mut spec = real.clone();
+    spec.min_notional = Decimal::new(SYNTHETIC_MIN_NOTIONAL_USDT, 0);
+    spec
+}
+
+/// Runtime fail-closed predicate (defense in depth behind config
+/// validation): synthetic fixture work is allowed only inside the
+/// full shadow interlock.
+pub fn synthetic_fixture_allowed(
+    shadow_mode: bool,
+    momentum_entries_enabled: bool,
+    fixture_enabled: bool,
+    synthetic_enabled: bool,
+) -> bool {
+    !synthetic_enabled || (shadow_mode && momentum_entries_enabled && fixture_enabled)
+}
 
 /// Shortlist fixture probes from the full pool.
 ///
@@ -189,6 +278,9 @@ pub struct ShadowFixtureState {
     /// uncertainty/confidence/spread/cost/RR/funding/regime/class),
     /// proving the uncertainty gate was passed on data, not disabled.
     pub decision_features: Option<serde_json::Value>,
+    /// Declared simulated sizing context when the synthetic variant
+    /// injected this fixture; `None` for a real-spec fixture.
+    pub synthetic: Option<SyntheticFixtureContext>,
 }
 
 impl ShadowFixtureState {
@@ -207,6 +299,7 @@ impl ShadowFixtureState {
             outcome: None,
             dry_sizing: None,
             decision_features: None,
+            synthetic: None,
         }
     }
 
@@ -445,6 +538,21 @@ pub fn fixture_signal(
     }
 }
 
+/// Tag a fixture signal as SYNTHETIC (rationale + confluence
+/// factors), so decision logs/statistics can never absorb it as a
+/// real-spec fixture, let alone organic.
+pub fn tag_signal_synthetic(sig: &mut StrategySignal, ctx: &SyntheticFixtureContext) {
+    sig.rationale = format!(
+        "{} SYNTHETIC simulated_equity_usdt={} simulated_min_notional_usdt={} real_equity_usdt={} real_min_notional_usdt={}",
+        sig.rationale, ctx.simulated_equity_usdt, ctx.simulated_min_notional_usdt,
+        ctx.real_equity_usdt, ctx.real_min_notional_usdt);
+    sig.confluence_factors.push(SYNTHETIC_TAG.into());
+    sig.confluence_factors.push(format!(
+        "simulated_equity_usdt={}", ctx.simulated_equity_usdt));
+    sig.confluence_factors.push(format!(
+        "simulated_min_notional_usdt={}", ctx.simulated_min_notional_usdt));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +727,56 @@ mod tests {
         let ranked = fixture_rank_probes_by_min_notional(pool, 24, |(_, m)| *m);
         assert_eq!(ranked.len(), 24);
         assert_eq!(ranked.first().unwrap().0, "MIN1");
+    }
+
+    #[test]
+    fn synthetic_window_opens_at_soak_shape_and_is_tagged() {
+        // Soak shape (streak-3 cap 0.3375%, real equity 5.0124,
+        // real min 5, cost 9): real window empty (proven above);
+        // declared simulation (equity 14 Nano, min 1) opens it.
+        let ctx = SyntheticFixtureContext::new(
+            Decimal::new(50124, 4), Decimal::new(5, 0));
+        assert_eq!(ctx.simulated_equity_usdt, Decimal::new(14, 0));
+        assert_eq!(ctx.simulated_min_notional_usdt, Decimal::ONE);
+        let w = fixture_sl_window(0.004, 9.0,
+            ctx.simulated_equity_usdt.to_f64().unwrap(), 0.3375,
+            ctx.simulated_min_notional_usdt.to_f64().unwrap(), 9.0);
+        assert!(w.feasible(), "{w:?}");
+        assert!(!fixture_sl_candidates_in_window(&w).is_empty());
+        // Simulated equity never below real equity.
+        assert_eq!(synthetic_equity_usdt(Decimal::new(100, 0)), Decimal::new(100, 0));
+        // Spec clone changes ONLY min_notional.
+        let real = spec(5, false, ContractStatus::Trading, 60);
+        let sim = synthetic_spec(&real);
+        assert_eq!(sim.min_notional, Decimal::ONE);
+        assert_eq!(sim.tick_size, real.tick_size);
+        assert_eq!(sim.lot_size, real.lot_size);
+        assert_eq!(sim.status, real.status);
+        assert_eq!(sim.updated_at, real.updated_at);
+        // Evidence + signal carry the SYNTHETIC tag and both values.
+        let ev = ctx.evidence();
+        assert_eq!(ev["tag"], "SYNTHETIC");
+        assert_eq!(ev["real_equity_usdt"], "5.0124");
+        let sym = Symbol::new("BTCUSDT");
+        let mut sig = fixture_signal("fixture-abc", &sym, Side::Long,
+            MarketRegime::Trending, Decimal::new(100_000, 0), 60.0, Utc::now());
+        tag_signal_synthetic(&mut sig, &ctx);
+        assert!(sig.rationale.contains("SYNTHETIC"));
+        assert!(sig.confluence_factors.iter().any(|f| f == "SYNTHETIC"));
+    }
+
+    #[test]
+    fn synthetic_allowed_only_inside_full_shadow_interlock() {
+        // Fail-closed matrix: synthetic on requires shadow+momentum+
+        // fixture; synthetic off never blocks the real fixture path.
+        for bits in 0..16u8 {
+            let (shadow, momentum, fixture, synthetic) = (
+                bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+            assert_eq!(
+                synthetic_fixture_allowed(shadow, momentum, fixture, synthetic),
+                !synthetic || (shadow && momentum && fixture),
+                "shadow={shadow} momentum={momentum} fixture={fixture} synthetic={synthetic}");
+        }
     }
 
     #[test]
