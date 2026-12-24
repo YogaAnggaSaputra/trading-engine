@@ -59,6 +59,52 @@ pub const SPEC_MAX_AGE_MS: i64 = 6 * 3_600_000;
 /// of the tier's max affordable notional (safety margin, so sizing
 /// is not decided by rounding at the cap edge).
 pub const MIN_NOTIONAL_CAP_MARGIN: f64 = 0.80;
+/// Maximum expensive fixture probes (analysis + gate search) per
+/// selection cycle. Cheap eligibility (spec/scan/freshness) is
+/// evaluated over the whole pool first; this cap applies only to
+/// candidates that already passed those checks.
+pub const MAX_FIXTURE_PROBES: usize = 24;
+
+/// Shortlist fixture probes from the full pool.
+///
+/// Regression guard for the 2026-12-23 soak: the pool was truncated
+/// to the first 24 symbols BEFORE eligibility checks, and those 24
+/// were exactly 19 stale + 5 not-trading, so valid candidates later
+/// in the pool were never probed and dry-sizing was unreachable.
+/// Here every pool entry is cheap-checked in order until `limit`
+/// eligible candidates are found or the pool is exhausted; blocked
+/// entries examined along the way are returned with their reason for
+/// funnel/histogram evidence. Order is preserved (ranked discovery
+/// candidates first). Fail-closed: an entry is shortlisted only when
+/// `block_reason` returns `None`; the caller still re-runs every
+/// real gate on shortlisted candidates.
+pub fn fixture_probe_shortlist<T, F>(
+    pool: impl IntoIterator<Item = T>,
+    limit: usize,
+    mut block_reason: F,
+) -> (Vec<T>, Vec<(T, &'static str)>)
+where
+    F: FnMut(&T) -> Option<&'static str>,
+{
+    let mut shortlist = Vec::new();
+    let mut skipped = Vec::new();
+    if limit == 0 {
+        return (shortlist, skipped);
+    }
+    for item in pool {
+        match block_reason(&item) {
+            None => {
+                shortlist.push(item);
+                if shortlist.len() >= limit {
+                    break;
+                }
+            }
+            Some(reason) => skipped.push((item, reason)),
+        }
+    }
+    (shortlist, skipped)
+}
+
 /// SL distance search band, in ATR multiples. The fixture SL must be
 /// a plausible strategy stop for the symbol's current volatility,
 /// not an arbitrary distance chosen only to satisfy sizing.
@@ -357,6 +403,55 @@ mod tests {
         assert_eq!(
             fixture_spec_block_reason(None, 919, 60_000, now, cap, false),
             Some("FIXTURE_SPEC_MISSING"));
+    }
+
+    #[test]
+    fn probe_shortlist_skips_stale_and_not_trading_to_reach_valid() {
+        // Soak regression shape: first 24 pool entries are blocked
+        // (19 stale + 5 not-trading); valid candidates sit behind
+        // them and must still be shortlisted.
+        let mut pool: Vec<(&str, Option<&'static str>)> = Vec::new();
+        for _ in 0..19 {
+            pool.push(("STALE", Some("STALE_DATA")));
+        }
+        for _ in 0..5 {
+            pool.push(("HALTED", Some("CONTRACT_NOT_TRADING")));
+        }
+        pool.push(("VALID_A", None));
+        pool.push(("VALID_B", None));
+        let (shortlist, skipped) =
+            fixture_probe_shortlist(pool, MAX_FIXTURE_PROBES, |(_, reason)| *reason);
+        assert_eq!(
+            shortlist.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            vec!["VALID_A", "VALID_B"]
+        );
+        assert_eq!(skipped.len(), 24);
+        assert_eq!(skipped.iter().filter(|(_, r)| *r == "STALE_DATA").count(), 19);
+        assert_eq!(
+            skipped.iter().filter(|(_, r)| *r == "CONTRACT_NOT_TRADING").count(),
+            5
+        );
+    }
+
+    #[test]
+    fn probe_shortlist_fail_closed_and_capped() {
+        // All blocked -> empty shortlist, never a fallback pick.
+        let pool = vec![("A", Some("STALE_DATA")), ("B", Some("FIXTURE_SPEC_STALE"))];
+        let (shortlist, skipped) = fixture_probe_shortlist(pool, 24, |(_, r)| *r);
+        assert!(shortlist.is_empty());
+        assert_eq!(skipped.len(), 2);
+        // Cap applies to eligible probes, order preserved.
+        let pool: Vec<(u32, Option<&'static str>)> =
+            (0..30).map(|i| (i, None)).collect();
+        let (shortlist, skipped) = fixture_probe_shortlist(pool, 24, |(_, r)| *r);
+        assert_eq!(shortlist.len(), 24);
+        assert_eq!(shortlist.first().unwrap().0, 0);
+        assert_eq!(shortlist.last().unwrap().0, 23);
+        assert!(skipped.is_empty());
+        // Zero limit probes nothing.
+        let (shortlist, skipped) =
+            fixture_probe_shortlist(vec![("A", None)], 0, |(_, r)| *r);
+        assert!(shortlist.is_empty() && skipped.is_empty());
     }
 
     #[test]

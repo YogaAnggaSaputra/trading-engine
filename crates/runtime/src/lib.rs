@@ -4437,7 +4437,63 @@ impl EngineRuntime {
             record(&mut funnel, &mut histogram, "unclassified", "discovery",
                 "DISCOVERY_EMPTY", "no ranked candidates and no market-data symbols".into());
         }
-        for sym in probe_pool.iter().take(24).cloned().collect::<Vec<_>>() {
+        // Cheap eligibility over the WHOLE pool before capping
+        // expensive probes: truncating to the first 24 first let
+        // 19 stale + 5 not-trading symbols exhaust the probe budget
+        // while valid candidates sat behind them (2026-12-23 soak,
+        // dry-sizing unreachable). Shortlisted candidates still
+        // re-run spec/scan/freshness and every downstream gate in
+        // the loop below, unchanged.
+        let (probe_shortlist, probe_skipped) = {
+            let market_guard = self.market_data.read().unwrap();
+            shadow_fixture::fixture_probe_shortlist(
+                probe_pool,
+                shadow_fixture::MAX_FIXTURE_PROBES,
+                |sym| {
+                    let spec = specs_guard.get(sym);
+                    if let Some(code) = shadow_fixture::fixture_spec_block_reason(
+                        spec,
+                        specs_len,
+                        specs_refresh_age_ms,
+                        now,
+                        cap_prof.max_affordable_notional_usdt,
+                        paper_mode,
+                    ) {
+                        return Some(code);
+                    }
+                    if let Some(code) = scan_candidate_block_reason(
+                        spec,
+                        specs_loaded,
+                        self.config.exchange.allow_tradfi_perpetuals,
+                        cap_prof.max_affordable_notional_usdt,
+                    ) {
+                        return Some(code);
+                    }
+                    if market_guard.validate_freshness(sym, now).is_err() {
+                        return Some("STALE_DATA");
+                    }
+                    None
+                },
+            )
+        };
+        for (sym, code) in probe_skipped {
+            let class_label = match self.momentum_snapshot(&sym).map(|s| s.class) {
+                Some(momentum::MomentumClass::Early) => "early",
+                Some(momentum::MomentumClass::Established) => "established",
+                Some(momentum::MomentumClass::Exhausted) => "exhausted",
+                _ => "unclassified",
+            };
+            let stage = if code == "STALE_DATA" {
+                "freshness"
+            } else if code.starts_with("FIXTURE_") {
+                "spec"
+            } else {
+                "scan_filter"
+            };
+            record(&mut funnel, &mut histogram, class_label, stage, code,
+                format!("symbol={sym} prefilter_skipped"));
+        }
+        for sym in probe_shortlist {
             let snap = self.momentum_snapshot(&sym);
             let class_label = match snap.map(|s| s.class) {
                 Some(momentum::MomentumClass::Early) => "early",
