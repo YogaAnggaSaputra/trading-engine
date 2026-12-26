@@ -141,6 +141,9 @@ pub struct AdaptiveLearningEngine {
     self_tuning: SelfTuningState,
     missed_opportunities: Vec<MissedOpportunityRecord>,
     suspended: HashMap<String, String>,
+    /// Virtual trading: losses cost nothing and a suspended strategy would
+    /// stop producing the evidence the run exists to collect.
+    decay_suspension_off: bool,
     /// Post-suspension shadow outcomes (net R) per strategy, bounded.
     shadow_by_strategy: HashMap<String, VecDeque<f64>>,
     /// Remaining probation trades after rehabilitation (weight-capped).
@@ -183,6 +186,10 @@ struct CounterfactualSample {
 impl AdaptiveLearningEngine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn disable_decay_suspension(&mut self) {
+        self.decay_suspension_off = true;
     }
 
     pub fn record_trade(&mut self, trade: &TradeRecord) {
@@ -228,7 +235,7 @@ impl AdaptiveLearningEngine {
             None
         };
         if let Some(recent_exp) = decay_exp {
-            if recent_exp < -0.25 && !self.suspended.contains_key(&trade.strategy_id) {
+            if recent_exp < -0.25 && !self.decay_suspension_off && !self.suspended.contains_key(&trade.strategy_id) {
                 self.suspend_strategy(
                     trade.strategy_id.clone(),
                     format!(

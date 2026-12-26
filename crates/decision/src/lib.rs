@@ -167,7 +167,12 @@ pub fn evaluate_entry_decision_full(
     } else {
         prediction.uncertainty_score
     };
-    if eff_uncertainty > max_uncert {
+    // The trend breakout carries its own tested entry rules. The 5m scenario
+    // model behind uncertainty/fused score/grade is not calibrated for a
+    // 1h trend and would veto it exactly when price moves; mode, cost,
+    // funding, spread, suspension, risk and sizing gates still apply.
+    let is_trend = signal.is_some_and(|s| strategy::is_trend_breakout_strategy(&s.strategy_id));
+    if !is_trend && eff_uncertainty > max_uncert {
         return make_wait(
             "HIGH_UNCERTAINTY_WAIT",
             format!(
@@ -275,7 +280,7 @@ pub fn evaluate_entry_decision_full(
     }
     // Grade B reduced-risk probes are ONLY permitted in healthy Opportunity mode;
     // during Selective / Defensive modes (drawdown or losing streak), enforce Grade A exclusively!
-    if sig.setup_grade == SetupGrade::GradeB && mode != OperationalMode::Opportunity {
+    if !is_trend && sig.setup_grade == SetupGrade::GradeB && mode != OperationalMode::Opportunity {
         return make_wait(
             "GRADE_B_BLOCKED_IN_CAUTIOUS_MODE",
             format!(
@@ -339,7 +344,11 @@ pub fn evaluate_entry_decision_full(
     } else {
         prediction.directional_confidence_0_100 * 0.50 + sig.confluence_score_0_100 * 0.50
     };
-    let fused_score = (blended_signal_strength * perf_weight * liq_factor).clamp(0.0, 100.0);
+    let fused_score = if is_trend {
+        sig.confluence_score_0_100
+    } else {
+        (blended_signal_strength * perf_weight * liq_factor).clamp(0.0, 100.0)
+    };
 
     let min_fused = match mode {
         OperationalMode::Opportunity => 50.0,
@@ -347,7 +356,7 @@ pub fn evaluate_entry_decision_full(
         OperationalMode::Defensive => 70.0,
         _ => 101.0,
     };
-    if fused_score < min_fused {
+    if !is_trend && fused_score < min_fused {
         return make_wait(
             "FUSED_SCORE_BELOW_THRESHOLD",
             format!(
@@ -420,6 +429,7 @@ mod v12_tests {
 
     fn limits() -> RiskHardLimits {
         RiskHardLimits {
+            min_order_risk_pct: Decimal::ZERO,
             max_risk_per_trade_pct: Decimal::new(75, 2),
             max_daily_drawdown_pct: Decimal::new(3, 0),
             max_weekly_drawdown_pct: Decimal::new(7, 0),

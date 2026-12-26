@@ -63,6 +63,14 @@ fn default_consensus_count() -> u8 {
     1
 }
 
+/// Trend-breakout momentum on 1h bars. The id contains "breakout" so entry
+/// routing pays taker, as its backtest assumed.
+pub const TREND_BREAKOUT_STRATEGY_ID: &str = "momentum_trend_breakout_1h";
+
+pub fn is_trend_breakout_strategy(strategy_id: &str) -> bool {
+    strategy_id == TREND_BREAKOUT_STRATEGY_ID
+}
+
 /// Returns `true` when `strategy_id` is a range, sweep-reclaim, squeeze-reversal, or compression-release
 /// strategy that naturally originates inside `Sideways` or `Transition` regimes.
 pub fn is_range_or_reversal_strategy(strategy_id: &str) -> bool {

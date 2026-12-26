@@ -10,6 +10,7 @@ pub use anti_lockout::{
     FailureResponse, FailureSignals, ProtectionKind, RecoveryLadder, ResumeCondition,
     RiskBudgetFactors, SetupGuardAction,
 };
+use chrono::{DateTime, Utc};
 use domain::{ContractSpec, DomainError, OperationalMode, RiskHardLimits, Side, Symbol};
 use portfolio::{PortfolioBook, PortfolioRiskSnapshot};
 use profit_protection::assert_monotonic_stop;
@@ -41,6 +42,10 @@ pub struct RiskGateway {
     mode: OperationalMode,
     kill_switch_active: bool,
     emergency_reason: Option<String>,
+    /// Self-clearing entry pause (API outage, single protection failure).
+    /// Unlike the kill switch it never flattens open positions and needs
+    /// no operator reset; exchange-side SL stays the protection.
+    transient_halt: Option<(DateTime<Utc>, String)>,
 }
 
 impl RiskGateway {
@@ -59,7 +64,24 @@ impl RiskGateway {
             } else {
                 None
             },
+            transient_halt: None,
         }
+    }
+
+    /// Pause new entries until `until` (Recovery mode), then resume
+    /// automatically. An active longer pause is never shortened, and the
+    /// kill switch always takes precedence.
+    pub fn trigger_transient_halt(&mut self, reason: impl Into<String>, until: DateTime<Utc>) {
+        if self.transient_halt.as_ref().is_none_or(|(cur, _)| until > *cur) {
+            self.transient_halt = Some((until, reason.into()));
+        }
+        if !self.kill_switch_active {
+            self.mode = OperationalMode::Recovery;
+        }
+    }
+
+    pub fn transient_halt(&self) -> Option<&(DateTime<Utc>, String)> {
+        self.transient_halt.as_ref()
     }
 
     pub fn limits(&self) -> &RiskHardLimits {
@@ -126,7 +148,10 @@ impl RiskGateway {
             self.emergency_reason = Some("Market shock / flash crash detected".into());
             return self.mode;
         }
-        if !system_healthy || !reconciled {
+        if self.transient_halt.as_ref().is_some_and(|(until, _)| Utc::now() >= *until) {
+            self.transient_halt = None;
+        }
+        if !system_healthy || !reconciled || self.transient_halt.is_some() {
             self.mode = OperationalMode::Recovery;
             return self.mode;
         }

@@ -1156,7 +1156,10 @@ impl ExecutionEngine {
             return Err(DomainError::Validation(format!("protective qty/trigger invalid: {qty}@{base_trigger}")));
         }
         let max_attempts = self.protection.verify_max_attempts.max(1);
-        let mut generation: u32 = 0;
+        // Order ids are single-use. Start at the newest one used for this intent
+        // (it may still rest), not at the first: a stop that vanished more than
+        // `verify_max_attempts` times could otherwise never be installed again.
+        let mut generation: u32 = self.store.count_reserved_generations(idempotency_base)?.saturating_sub(1);
         let mut trigger = base_trigger;
         let mut last_err: Option<DomainError> = None;
         for attempt in 0..max_attempts {

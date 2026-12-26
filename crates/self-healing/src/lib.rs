@@ -132,8 +132,15 @@ impl SelfHealingCoordinator {
                 self.api_backoff_until =
                     Some(now + chrono::Duration::milliseconds(backoff as i64));
                 if self.consecutive_api_errors >= 3 {
-                    // Enter safe Recovery/Observation posture (no new entries; exchange SL stays active)
-                    risk.trigger_emergency(format!("Exchange API outage ({} consecutive failures): {detail}", self.consecutive_api_errors));
+                    // Self-clearing entry pause, NOT the kill switch: a latched
+                    // Emergency market-closes every healthy position into an
+                    // outage and then stays silent until an operator resets it.
+                    // 5 min, doubling per further failure, capped at 30 min.
+                    let pause_secs = (300i64 << (self.consecutive_api_errors - 3).min(3)).min(1_800);
+                    risk.trigger_transient_halt(
+                        format!("Exchange API outage ({} consecutive failures): {detail}", self.consecutive_api_errors),
+                        now + chrono::Duration::seconds(pause_secs),
+                    );
                 }
                 warn!(consecutive = self.consecutive_api_errors, backoff_ms = backoff, "Self-healing: Exchange API error");
                 HealingActionRecord {
@@ -141,7 +148,7 @@ impl SelfHealingCoordinator {
                     action_taken: format!(
                         "Enforced {backoff}ms API backoff deadline{}",
                         if self.consecutive_api_errors >= 3 {
-                            "; halted new entries via Emergency; exchange-side SL remains the protection"
+                            "; paused new entries (auto-resume); open positions keep their exchange-side SL"
                         } else {
                             "; entries not halted below 3 consecutive failures"
                         }
@@ -299,6 +306,7 @@ mod honesty_tests {
 
     fn limits() -> RiskHardLimits {
         RiskHardLimits {
+            min_order_risk_pct: Decimal::ZERO,
             max_risk_per_trade_pct: Decimal::new(75, 2),
             max_daily_drawdown_pct: Decimal::new(3, 0),
             max_weekly_drawdown_pct: Decimal::new(7, 0),
@@ -367,5 +375,27 @@ mod honesty_tests {
         assert!(!rec.resolved);
         assert!(rec.backoff_ms.unwrap() > 0);
         assert!(sh.api_backoff_until().is_some());
+    }
+
+    #[test]
+    fn api_outage_pauses_entries_without_latching_kill_switch() {
+        let tmp = std::env::temp_dir().join(format!("sh_pause_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store = SqliteStore::open(tmp.join("e.db")).unwrap();
+        let mut risk = RiskGateway::new(limits());
+        let mut md = MarketDataStore::new(50, 50, 50, 10_000, 2000);
+        let metrics = InternalMetrics::default();
+        let mut sh = SelfHealingCoordinator::new();
+        for _ in 0..3 {
+            sh.handle_trigger(
+                HealingTrigger::ExchangeApiFailure { consecutive_errors: 1, detail: "503".into() },
+                &mut risk, &mut md, &store, None, &metrics,
+            );
+        }
+        assert!(!risk.mode().allows_new_entries());
+        assert!(!risk.is_kill_switch_active(), "outage must not flatten positions or need an operator");
+        let (until, _) = risk.transient_halt().unwrap();
+        assert!(*until > Utc::now() && *until <= Utc::now() + chrono::Duration::seconds(301));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

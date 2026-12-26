@@ -129,13 +129,27 @@ pub struct EngineSection {
     /// Run3 found no gross edge, so momentum is evaluated and logged as
     /// shadow only (no execution, legacy suite unaffected) until fresh
     /// out-of-sample/paper evidence justifies enabling. Absent key = false.
-    /// HARD INTERLOCK: `momentum_entries_enabled=true` is only valid
-    /// together with `shadow_mode=true` (soak evidence collection with
-    /// all execution blocked). Live momentum requires Yoga's explicit
-    /// approval and a deliberate code/config change removing this
-    /// interlock; validate() rejects momentum-on + shadow-off.
+    /// HARD INTERLOCK: `momentum_entries_enabled=true` is only valid with
+    /// `shadow_mode=true` (all execution blocked), `mode=shadow` (virtual
+    /// positions on real market data, no API keys, no orders; approved by
+    /// the operator 2026-12-24), or `mode=live` against a known Binance demo
+    /// host (virtual money; approved 2026-12-25, see `is_demo_exchange`).
+    /// Real money additionally needs `momentum_real_money_enabled=true`;
+    /// validate() rejects every other combination.
     #[serde(default)]
     pub momentum_entries_enabled: bool,
+    /// Lets momentum trade real money: required, on top of
+    /// `momentum_entries_enabled`, for `mode=live` on the real exchange.
+    /// Approved by the operator on 2026-12-25 for a $5 account they can
+    /// afford to lose entirely. Default FALSE.
+    #[serde(default)]
+    pub momentum_real_money_enabled: bool,
+    /// Entries from the 8 built-in 5m strategies and their pullback
+    /// watchlist. Default FALSE since 2026-12-25: after costs all six with
+    /// enough signals lose (docs/BACKTEST-RUN5). Only the 1h trend lane remains;
+    /// open positions keep their full protection either way.
+    #[serde(default = "default_legacy_entries_enabled")]
+    pub legacy_entries_enabled: bool,
     /// TRUE shadow mode. Default FALSE. When true, ALL entry execution
     /// (legacy suite, pullback watchlist, and momentum) is blocked at the
     /// tournament execution choke point while scanning, classification,
@@ -211,6 +225,21 @@ impl ExchangeSection {
         }
     }
 
+    /// True only when orders can reach nothing but a Binance demo exchange:
+    /// both active addresses must be known demo hosts, so `testnet = true`
+    /// with a real address typed into the testnet fields does not count.
+    pub fn is_demo_exchange(&self) -> bool {
+        const DEMO: [(&str, &str); 2] = [
+            ("https://demo-fapi.binance.com", "wss://demo-fstream.binance.com"),
+            ("https://testnet.binancefuture.com", "wss://stream.binancefuture.com"),
+        ];
+        let active = (
+            self.active_rest_url().trim_end_matches('/'),
+            self.active_ws_url().trim_end_matches('/'),
+        );
+        self.testnet && DEMO.contains(&active)
+    }
+
     pub fn active_ws_url(&self) -> &str {
         if self.testnet {
             &self.testnet_ws_base_url
@@ -236,6 +265,13 @@ pub struct ScannerSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskHardLimits {
     pub max_risk_per_trade_pct: Decimal,
+    /// Largest loss, in % of equity, that the exchange's smallest order may
+    /// carry when the normal size falls below it. A small account cannot
+    /// shrink an order any further, so the factors that reduce size (losing
+    /// streak, volatility, setup grade) would only lock it out for good. The
+    /// drawdown limits still stop it. 0 = off: such trades are skipped.
+    #[serde(default)]
+    pub min_order_risk_pct: Decimal,
     pub max_daily_drawdown_pct: Decimal,
     pub max_weekly_drawdown_pct: Decimal,
     pub max_total_drawdown_pct: Decimal,
@@ -251,8 +287,9 @@ pub struct RiskHardLimits {
     pub losing_streak_preservation_threshold: u32,
     /// Anti-lockout streak decay: one effective consecutive-loss step
     /// decays per this many seconds with no trade while flat. Default
-    /// 86_400 (24 h/step): slow enough that a loss cluster still bites
-    /// for days, bounded so sizing infeasibility cannot lock forever.
+    /// 21_600 (6 h/step): a trend system wins ~37% of trades, so five
+    /// losses in a row are routine. The preservation pause must be hours,
+    /// not days; drawdown limits remain the hard stop.
     #[serde(default = "default_losing_streak_decay_secs")]
     pub losing_streak_decay_secs: i64,
     /// Floor for time-decayed effective streak. Default 0 (full decay
@@ -292,7 +329,7 @@ pub struct ResourceBudgetSection {
 }
 
 fn default_losing_streak_decay_secs() -> i64 {
-    86_400
+    21_600
 }
 
 fn default_true() -> bool {
@@ -305,6 +342,10 @@ fn default_guardian_stale_mark_ms() -> i64 {
 
 fn default_setup_abort_backoff_secs() -> Vec<u64> {
     vec![30, 60, 120, 300]
+}
+
+fn default_legacy_entries_enabled() -> bool {
+    false
 }
 
 fn default_setup_max_ttl_secs() -> i64 {
@@ -436,11 +477,13 @@ impl EngineConfig {
             _ => {}
         }
         // Momentum/shadow hard interlock: momentum entries may only be
-        // enabled under true shadow mode. Live momentum still requires
-        // Yoga's explicit approval; until then this is a config error,
-        // not a warning, so a config edit alone can never go live.
-        if e.momentum_entries_enabled && !e.shadow_mode {
-            return Err(err("momentum_entries_enabled=true requires shadow_mode=true (hard interlock: live momentum needs explicit approval and interlock removal)"));
+        // enabled where no real money can be traded, unless the config says
+        // in a second, separate key that real money is meant.
+        let demo_orders = e.mode == ExecutionMode::Live && x.is_demo_exchange();
+        if e.momentum_entries_enabled && !e.shadow_mode && e.mode != ExecutionMode::Shadow && !demo_orders
+            && !(e.mode == ExecutionMode::Live && e.momentum_real_money_enabled)
+        {
+            return Err(err("momentum_entries_enabled=true requires shadow_mode=true, mode=shadow, or mode=live on a Binance demo host; real money also requires momentum_real_money_enabled=true"));
         }
         // Shadow fixture injection hard interlock: the positive-control
         // fixture may only run inside a true shadow soak with momentum
@@ -469,6 +512,9 @@ impl EngineConfig {
         // Risk hard limits.
         if r.max_risk_per_trade_pct <= Decimal::ZERO || r.max_risk_per_trade_pct > Decimal::new(5, 0) {
             return Err(err("max_risk_per_trade_pct must be in (0, 5]"));
+        }
+        if r.min_order_risk_pct < Decimal::ZERO || r.min_order_risk_pct > Decimal::new(15, 0) {
+            return Err(err("min_order_risk_pct must be in [0, 15]"));
         }
         if r.max_daily_drawdown_pct <= Decimal::ZERO
             || r.max_daily_drawdown_pct > r.max_weekly_drawdown_pct
@@ -575,6 +621,8 @@ impl EngineConfig {
                 setup_sustained_invalid_ticks: default_setup_sustained_invalid_ticks(),
                 min_notional_price_buffer_bps: default_min_notional_buffer_bps(),
                 momentum_entries_enabled: false,
+                momentum_real_money_enabled: false,
+                legacy_entries_enabled: true,
                 shadow_mode: false,
                 shadow_fixture_injection_enabled: false,
                 shadow_fixture_synthetic_enabled: false,
@@ -614,6 +662,7 @@ impl EngineConfig {
                 ring_buffer_snapshots: 256,
             },
             risk: RiskHardLimits {
+                min_order_risk_pct: Decimal::ZERO,
                 max_risk_per_trade_pct: Decimal::new(75, 2),
                 max_daily_drawdown_pct: Decimal::new(30, 1),
                 max_weekly_drawdown_pct: Decimal::new(70, 1),
@@ -630,7 +679,7 @@ impl EngineConfig {
                 losing_streak_preservation_threshold: 5,
                 losing_streak_decay_secs: default_losing_streak_decay_secs(),
                 losing_streak_decay_floor: 0,
-                max_uncertainty_for_entry: 0.45,
+                max_uncertainty_for_entry: 0.55,
                 min_net_rr_ratio: Decimal::new(15, 1),
                 signal_half_life_secs: 900,
                 kill_switch_enabled: false,
@@ -690,6 +739,39 @@ mod tests {
         cfg.engine.momentum_entries_enabled = true;
         cfg.engine.shadow_mode = false;
         assert!(cfg.validate().is_err(), "momentum on + shadow off must be rejected");
+        cfg.engine.mode = ExecutionMode::Live;
+        assert!(cfg.validate().is_ok(), "live orders on a demo exchange use virtual money");
+        for (rest, ws) in [
+            ("https://demo-fapi.binance.com/", "wss://demo-fstream.binance.com"),
+            ("https://testnet.binancefuture.com", "wss://stream.binancefuture.com"),
+        ] {
+            cfg.exchange.testnet_rest_base_url = rest.into();
+            cfg.exchange.testnet_ws_base_url = ws.into();
+            assert!(cfg.validate().is_ok(), "{rest}");
+        }
+        for (rest, ws) in [
+            ("https://fapi.binance.com", "wss://demo-fstream.binance.com"),
+            ("https://demo-fapi.binance.com", "wss://fstream.binance.com"),
+            ("https://demo-fapi.binance.com.evil.example", "wss://demo-fstream.binance.com"),
+            ("http://demo-fapi.binance.com", "wss://demo-fstream.binance.com"),
+        ] {
+            cfg.exchange.testnet_rest_base_url = rest.into();
+            cfg.exchange.testnet_ws_base_url = ws.into();
+            assert!(cfg.validate().is_err(), "not a demo exchange: {rest} {ws}");
+        }
+        cfg.exchange = ok_cfg().exchange;
+        cfg.exchange.testnet = false;
+        assert!(cfg.validate().is_err(), "real money needs its own switch");
+        cfg.engine.momentum_real_money_enabled = true;
+        assert!(cfg.validate().is_ok(), "real money, switched on deliberately");
+        cfg.engine.mode = ExecutionMode::Paper;
+        assert!(cfg.validate().is_err(), "the switch does nothing outside live mode");
+        cfg.engine.mode = ExecutionMode::Live;
+        cfg.engine.momentum_real_money_enabled = false;
+        cfg.exchange.testnet = true;
+        cfg.engine.mode = ExecutionMode::Shadow;
+        assert!(cfg.validate().is_ok(), "virtual positions send no orders");
+        cfg.engine.mode = ExecutionMode::Paper;
         cfg.engine.shadow_mode = true;
         assert!(cfg.validate().is_ok(), "momentum on under shadow must validate");
         cfg.engine.momentum_entries_enabled = false;
@@ -756,8 +838,9 @@ mod tests {
         let toml_src = include_str!("../../../config/default.toml");
         let cfg: EngineConfig = toml::from_str(toml_src).unwrap();
         assert!(!cfg.engine.shadow_mode);
+        let toml_src = &toml_src.replace("\r\n", "\n"); // Windows checkouts use CRLF
         let stripped = toml_src.replace("shadow_mode = false\n", "");
-        assert_ne!(stripped, toml_src);
+        assert_ne!(&stripped, toml_src);
         let cfg2: EngineConfig = toml::from_str(&stripped).unwrap();
         assert!(!cfg2.engine.shadow_mode);
     }

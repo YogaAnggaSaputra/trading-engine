@@ -3570,6 +3570,50 @@ async fn regression_observatory_tailscale_gate_and_live_pipeline_trace() {
         .unwrap();
     assert_eq!(r_chart.status(), StatusCode::OK);
 
+    // The phone app's endpoints sit behind the same gate.
+    for path in ["pulse", "trades", "places", "path/BTCUSDT", "facts", "market", "inside"] {
+        let ask = |from: &str| {
+            let req = Request::builder().uri(format!("/ui/api/{path}")).header("x-forwarded-for", from);
+            app.clone().oneshot(req.body(Body::empty()).unwrap())
+        };
+        assert_eq!(ask("8.8.8.8").await.unwrap().status(), StatusCode::FORBIDDEN, "{path}");
+        let ok = ask("100.77.12.5").await.unwrap();
+        assert_eq!(ok.status(), StatusCode::OK, "{path}");
+        let body = axum::body::to_bytes(ok.into_body(), 64 * 1024).await.unwrap();
+        let data = &serde_json::from_slice::<serde_json::Value>(&body).unwrap()["data"];
+        if path == "pulse" {
+            assert_eq!(data["execution_mode"], "paper");
+            assert!(data["portfolio"]["equity_usdt"].is_string());
+            assert!(data["ranking"].is_null(), "this runtime has no ranker");
+        } else if path == "market" {
+            assert!(data["pairs"].is_array());
+        } else if path == "inside" {
+            assert!(data["funnel"]["tickers"].is_number());
+            assert!(data["looked"].is_array() && data["rules"]["stop_atr"] == 6.0);
+            let text = String::from_utf8_lossy(&body);
+            for secret in ["client_order_id", "exchange_order_id", "idempotency_key", "api_key"] {
+                assert!(!text.contains(secret), "{secret} must stay in the engine");
+            }
+        } else {
+            assert!(data.is_array(), "{path}");
+        }
+    }
+
+    // The live line: gated like the rest, first a beat with the numbers the app moves on.
+    let live = |from: &str| {
+        let req = Request::builder().uri("/ui/api/live").header("x-forwarded-for", from);
+        app.clone().oneshot(req.body(Body::empty()).unwrap())
+    };
+    assert_eq!(live("8.8.8.8").await.unwrap().status(), StatusCode::FORBIDDEN);
+    let mut frames = live("100.77.12.5").await.unwrap().into_body().into_data_stream();
+    let first = futures_util::StreamExt::next(&mut frames).await.unwrap().unwrap();
+    let text = String::from_utf8(first.to_vec()).unwrap();
+    let beat = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+    let beat: serde_json::Value = serde_json::from_str(beat).unwrap();
+    assert!(text.starts_with("event: beat"));
+    assert!(beat["scan"]["id"].as_u64().unwrap() >= 1);
+    assert!(beat["news"].as_array().unwrap().is_empty(), "the backlog is not repeated");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

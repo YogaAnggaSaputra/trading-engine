@@ -285,6 +285,14 @@ pub fn observatory_routes() -> Router<ApiState> {
             "/ui/api/snapshot",
             get(get_observatory_snapshot).options(cors_preflight),
         )
+        .route("/ui/api/pulse", get(get_pulse))
+        .route("/ui/api/trades", get(get_pulse_trades))
+        .route("/ui/api/places", get(get_places))
+        .route("/ui/api/path/{pair}", get(get_path))
+        .route("/ui/api/facts", get(get_facts))
+        .route("/ui/api/market", get(get_market))
+        .route("/ui/api/inside", get(get_inside))
+        .route("/ui/api/live", get(get_live))
         .route(
             "/ui/api/stream",
             get(get_observatory_stream).options(cors_preflight),
@@ -335,6 +343,157 @@ async fn get_observatory_snapshot(
     };
     let snap = state.runtime.observatory_snapshot();
     Json(ObservatoryEnvelope { viewer, data: snap }).into_response()
+}
+
+/// Runs `read` off the async threads (it touches SQLite) once the viewer is allowed in.
+async fn read_only<T, F>(
+    state: ApiState,
+    extensions: Extensions,
+    headers: HeaderMap,
+    token: Option<String>,
+    read: F,
+) -> Response
+where
+    T: Serialize + Send + 'static,
+    F: FnOnce(&runtime::EngineRuntime) -> T + Send + 'static,
+{
+    let peer = peer_from_extensions(&extensions);
+    let viewer = match authorize_tailscale_viewer(peer, &headers, token.as_deref(), true) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match tokio::task::spawn_blocking(move || read(&state.runtime)).await {
+        Ok(data) => Json(ObservatoryEnvelope { viewer, data }).into_response(),
+        Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, "READ_FAILED", e.to_string()),
+    }
+}
+
+/// Everything the phone app polls: account, positions, ranking, health.
+async fn get_pulse(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    read_only(state, extensions, headers, q.token, |rt| rt.pulse()).await
+}
+
+async fn get_pulse_trades(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(100).min(300);
+    read_only(state, extensions, headers, q.token, move |rt| rt.pulse_trades(limit)).await
+}
+
+/// Where every ranked pair stands in its 96h range; changes once an hour.
+async fn get_places(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    read_only(state, extensions, headers, q.token, |rt| {
+        rt.ranker().map(|r| r.places()).unwrap_or_default()
+    })
+    .await
+}
+
+/// Closed hourly bars of one pair as `[open time ms, high, low, close]`.
+async fn get_path(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Path(pair): Path<String>,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    let limit = q.limit.unwrap_or(120).min(744);
+    read_only(state, extensions, headers, q.token, move |rt| {
+        let bars = rt.ranker().map(|r| r.path(&Symbol::new(pair), limit)).unwrap_or_default();
+        bars.iter().map(|b| (b.t, b.h, b.l, b.c)).collect::<Vec<_>>()
+    })
+    .await
+}
+
+/// Why every ranked pair got its score; changes once an hour.
+async fn get_facts(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    read_only(state, extensions, headers, q.token, |rt| {
+        rt.ranker().map(|r| r.facts()).unwrap_or_default()
+    })
+    .await
+}
+
+/// Last price, 24h change and volume of the whole market.
+async fn get_market(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    read_only(state, extensions, headers, q.token, |rt| rt.market_view()).await
+}
+
+/// Orders, decisions, checks and settings: the parts `pulse` leaves out.
+async fn get_inside(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    read_only(state, extensions, headers, q.token, |rt| rt.inside_view()).await
+}
+
+/// The phone app's live line: one `beat` a second, plus `market` whenever the
+/// prices of all pairs were read again. Ends when the phone hangs up.
+async fn get_live(
+    State(state): State<ApiState>,
+    extensions: Extensions,
+    headers: HeaderMap,
+    Query(q): Query<ObservatoryQuery>,
+) -> Response {
+    if let Err(resp) =
+        authorize_tailscale_viewer(peer_from_extensions(&extensions), &headers, q.token.as_deref(), true)
+    {
+        return resp;
+    }
+    let rt = state.runtime.clone();
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut seen = None;
+        let mut market_at = None;
+        loop {
+            tick.tick().await;
+            let beat = rt.beat(seen);
+            seen = Some(beat.feed_seq);
+            let Ok(event) = Event::default().event("beat").json_data(&beat) else { return };
+            if tx.send(Ok(event)).await.is_err() {
+                return;
+            }
+            let at = rt.market_view_at();
+            if at.is_some() && at != market_at {
+                market_at = at;
+                let Ok(event) = Event::default().event("market").json_data(rt.market_view()) else { return };
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) });
+    let mut resp = Sse::new(stream).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-transform"));
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+    resp
 }
 
 async fn get_observatory_stream(

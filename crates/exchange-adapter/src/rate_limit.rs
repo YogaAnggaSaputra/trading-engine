@@ -68,7 +68,11 @@ impl AdaptiveRateLimiter {
         // total-reserved so it can never starve a P0 Hard SL / close.
         let allowed_cap = match priority {
             PriorityLevel::P0 => self.max_weight_per_min,
-            _ => self.max_weight_per_min.saturating_sub(self.reserved_p0_weight),
+            PriorityLevel::P1 => self.max_weight_per_min.saturating_sub(self.reserved_p0_weight),
+            // Market scanning stops earlier still: reading positions and
+            // checking that a stop rests (P1) must not wait for the next
+            // minute because a scan spent the shared budget.
+            _ => self.max_weight_per_min.saturating_sub(self.reserved_p0_weight + self.reserved_p0_weight / 2),
         };
         if st.used_weight + weight <= allowed_cap {
             st.used_weight += weight;
@@ -164,7 +168,10 @@ mod tests {
     use super::*;
     #[test] fn p1_cannot_starve_p0_reservation() {
         let rl = AdaptiveRateLimiter::new(1000, 400);
-        assert!(rl.try_acquire(600, PriorityLevel::P1).is_ok());
+        assert!(rl.try_acquire(401, PriorityLevel::P3).is_err());
+        assert!(rl.try_acquire(400, PriorityLevel::P3).is_ok());
+        assert!(rl.try_acquire(1, PriorityLevel::P2).is_err());
+        assert!(rl.try_acquire(200, PriorityLevel::P1).is_ok());
         assert!(rl.try_acquire(1, PriorityLevel::P1).is_err());
         assert!(rl.try_acquire(400, PriorityLevel::P0).is_ok());
     }

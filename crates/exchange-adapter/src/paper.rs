@@ -17,6 +17,7 @@ use domain::{
     ExchangePositionSnapshot, OrderBookLevel, OrderBookSnapshot, OrderFill, OrderRequest,
     OrderSide, OrderStatus, OrderType, PriorityLevel, Side, Symbol, Ticker24h, Timeframe,
 };
+use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -262,14 +263,30 @@ impl ExchangeAdapter for PaperExchangeAdapter {
         Ok(st
             .prices
             .iter()
-            .map(|(sym, &px)| Ticker24h {
-                symbol: sym.clone(),
-                last_price: px,
-                price_change_pct_24h: 1.25,
-                quote_volume_24h: Decimal::new(250_000_000, 0),
-                high_24h: px * Decimal::new(103, 2),
-                low_24h: px * Decimal::new(97, 2),
-                timestamp: Utc::now(),
+            .map(|(sym, &px)| {
+                let mut ticker = Ticker24h {
+                    symbol: sym.clone(),
+                    last_price: px,
+                    price_change_pct_24h: 1.25,
+                    quote_volume_24h: Decimal::new(250_000_000, 0),
+                    high_24h: px * Decimal::new(103, 2),
+                    low_24h: px * Decimal::new(97, 2),
+                    timestamp: Utc::now(),
+                };
+                // Scripted hourly candles define a consistent 24h ticker.
+                if let Some(h1) = st.candles.get(sym).filter(|c| {
+                    c.len() > 24 && c.iter().all(|b| b.timeframe == Timeframe::H1)
+                }) {
+                    let day = &h1[h1.len() - 24..];
+                    let base = h1[h1.len() - 25].close;
+                    ticker.high_24h = day.iter().map(|c| c.high).max().unwrap_or(px);
+                    ticker.low_24h = day.iter().map(|c| c.low).min().unwrap_or(px);
+                    ticker.quote_volume_24h = day.iter().map(|c| c.quote_volume).sum();
+                    ticker.price_change_pct_24h = ((px / base - Decimal::ONE) * Decimal::from(100))
+                        .to_f64()
+                        .unwrap_or(0.0);
+                }
+                ticker
             })
             .collect())
     }
@@ -282,7 +299,11 @@ impl ExchangeAdapter for PaperExchangeAdapter {
     ) -> Result<Vec<Candle>, DomainError> {
         self.check_available()?;
         let st = self.state.read().unwrap();
-        if let Some(existing) = st.candles.get(symbol) {
+        if let Some(existing) = st
+            .candles
+            .get(symbol)
+            .filter(|c| c.first().is_none_or(|b| b.timeframe == timeframe))
+        {
             let start = existing.len().saturating_sub(limit);
             return Ok(existing[start..].to_vec());
         }
@@ -393,6 +414,8 @@ impl ExchangeAdapter for PaperExchangeAdapter {
     }
 
     async fn fetch_open_positions(&self) -> Result<Vec<ExchangePositionSnapshot>, DomainError> {
+        // A real request suspends here; keep that interleaving in tests.
+        tokio::task::yield_now().await;
         self.check_available()?;
         let st = self.state.read().unwrap();
         Ok(st
@@ -404,6 +427,8 @@ impl ExchangeAdapter for PaperExchangeAdapter {
     }
 
     async fn fetch_open_orders(&self, symbol: Option<&Symbol>) -> Result<Vec<OrderFill>, DomainError> {
+        // A real request suspends here; keep that interleaving in tests.
+        tokio::task::yield_now().await;
         self.check_available()?;
         let st = self.state.read().unwrap();
         Ok(st
@@ -427,6 +452,8 @@ impl ExchangeAdapter for PaperExchangeAdapter {
         req: &OrderRequest,
         _priority: PriorityLevel,
     ) -> Result<OrderFill, DomainError> {
+        // A real request suspends here; keep that interleaving in tests.
+        tokio::task::yield_now().await;
         self.check_available()?;
         if req.reduce_only && self.faults.disconnect_on_exit.load(Ordering::Relaxed) {
             return Err(DomainError::Exchange(
@@ -642,6 +669,19 @@ impl ExchangeAdapter for PaperExchangeAdapter {
             .filter(|f| &f.symbol == symbol && f.timestamp.timestamp_millis() >= since_ms)
             .cloned()
             .collect())
+    }
+
+    /// The pair's current rate, settled every 8 hours.
+    async fn fetch_funding_history(
+        &self,
+        symbol: &Symbol,
+        since_ms: i64,
+    ) -> Result<Vec<(i64, Decimal)>, DomainError> {
+        self.check_available()?;
+        const EVERY_MS: i64 = 8 * 3_600_000;
+        let rate = *self.state.read().unwrap().funding_rates.get(symbol).unwrap_or(&Decimal::new(1, 4));
+        let first = since_ms.div_euclid(EVERY_MS) + 1;
+        Ok((first..=Utc::now().timestamp_millis() / EVERY_MS).map(|k| (k * EVERY_MS, rate)).collect())
     }
 
     async fn fetch_funding_income(

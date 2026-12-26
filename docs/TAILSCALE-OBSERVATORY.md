@@ -2,6 +2,8 @@
 
 Panduan singkat untuk memantau seluruh cara kerja autonomous trading engine secara **live** — mulai dari broad scanner 500 pair, hygiene filter, breadth & relative strength, deep quant (HMM 3-state, Bayesian, Student-t, Order Flow, Derivatives & Hawkes Cascade), strategy matching, anti-FOMO pullback watchlist, Bayesian decision, risk & Kelly sizing, 11-stage position guardian, sampai post-trade counterfactual & adaptive learning — secara privat melalui **Tailscale**.
 
+Aplikasi HP (`mobile/`, `bot hp`): lihat `docs/VPS-LIVE-5USD.md`, bagian "Pantau dari HP".
+
 ## Arsitektur Keamanan (Zero Public Exposure)
 
 1. **Single Process (Hemat RAM VPS 2-Core / 4 GB):** Frontend React/TypeScript dikompilasi menjadi static asset ringan (`web/dist`, ~75 KB gzipped + self-hosted fonts tanpa CDN eksternal) dan disajikan langsung oleh `trading-engine-daemon` (Axum).

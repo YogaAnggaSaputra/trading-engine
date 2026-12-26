@@ -74,10 +74,10 @@ correlation_threshold = 0.70
 max_trades_per_day = 8
 losing_streak_defensive_threshold = 2
 losing_streak_preservation_threshold = 4
-# Anti-lockout: effective losing streak decays 1 step per 24h with no trade while flat (floor 0).
-losing_streak_decay_secs = 86400
+# Anti-lockout: effective losing streak decays 1 step per 6h with no trade while flat (floor 0).
+losing_streak_decay_secs = 21600
 losing_streak_decay_floor = 0
-max_uncertainty_for_entry = 0.40
+max_uncertainty_for_entry = 0.55
 min_net_rr_ratio = "1.8"
 signal_half_life_secs = 900
 kill_switch_enabled = false

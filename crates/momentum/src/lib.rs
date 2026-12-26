@@ -22,11 +22,13 @@ pub mod discovery;
 pub mod entry;
 pub mod features;
 pub mod momentum;
+pub mod ranker;
 pub mod ranking;
 pub mod regime;
 pub mod reasons;
 pub mod rehab;
 pub mod sizing;
+pub mod trend;
 pub mod types;
 
 pub use bundle::{compute_features, FeatureConfig, MomentumFeatures};

@@ -6,6 +6,9 @@ edition.workspace = true
 [dependencies]
 domain.workspace = true
 rust_decimal.workspace = true
+serde.workspace = true
+# Exact floats: model thresholds equal feature values, one unit in the last place flips a split.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [dev-dependencies]
 chrono.workspace = true

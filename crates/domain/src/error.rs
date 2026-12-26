@@ -29,3 +29,17 @@ pub enum DomainError {
     #[error("validation failed: {0}")]
     Validation(String),
 }
+
+impl DomainError {
+    /// Worth waiting for at startup: no connection, a busy server, or a spent
+    /// request budget. An HTTP 4xx answer (wrong key, wrong account mode) or a
+    /// local problem does not go away by itself.
+    pub fn is_temporary(&self) -> bool {
+        match self {
+            DomainError::RateLimited { .. } => true,
+            // -1021: request timestamp; the clock offset is synced again before each try.
+            DomainError::Exchange(m) => !m.contains("HTTP 4") || m.contains("-1021"),
+            _ => false,
+        }
+    }
+}

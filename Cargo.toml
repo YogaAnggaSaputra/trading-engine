@@ -155,3 +155,7 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
+
+# The ranker rereads a month of bars for every pair; unoptimized it takes minutes.
+[profile.dev.package.momentum]
+opt-level = 3

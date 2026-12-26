@@ -336,6 +336,19 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// First stop price of the newest `limit` positions, open or closed, by position id.
+    pub fn first_stops(&self, limit: usize) -> Result<std::collections::HashMap<String, Decimal>, DomainError> {
+        let conn = self.conn.lock().map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let err = |e: rusqlite::Error| DomainError::Persistence(e.to_string());
+        let mut stmt = conn
+            .prepare("SELECT position_id, hard_sl FROM positions ORDER BY opened_at DESC LIMIT ?1")
+            .map_err(err)?;
+        let rows = stmt
+            .query_map([limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(err)?;
+        Ok(rows.flatten().filter_map(|(id, sl)| Some((id, sl.parse().ok()?))).collect())
+    }
+
     pub fn load_open_positions(&self) -> Result<Vec<Position>, DomainError> {
         let conn = self
             .conn
@@ -517,6 +530,22 @@ impl SqliteStore {
                 "reserve_order_idempotent: {e}"
             ))),
         }
+    }
+
+    /// How many orders were ever reserved for one protective intent
+    /// (keys `{base}_a0`, `{base}_a1`, ...).
+    pub fn count_reserved_generations(&self, idempotency_base: &str) -> Result<u32, DomainError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| DomainError::Persistence("mutex poisoned".into()))?;
+        let prefix = format!("{idempotency_base}_a");
+        conn.query_row(
+            "SELECT COUNT(*) FROM orders WHERE substr(idempotency_key, 1, length(?1)) = ?1",
+            params![prefix],
+            |row| row.get(0),
+        )
+        .map_err(|e| DomainError::Persistence(format!("count_reserved_generations: {e}")))
     }
 
     pub fn record_order_fill(&self, fill: &OrderFill) -> Result<(), DomainError> {

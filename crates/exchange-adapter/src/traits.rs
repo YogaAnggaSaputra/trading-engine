@@ -167,6 +167,15 @@ pub trait ExchangeAdapter: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Settled funding rates (`/fapi/v1/fundingRate`) since `since_ms` as (time ms, rate), oldest first.
+    async fn fetch_funding_history(
+        &self,
+        _symbol: &Symbol,
+        _since_ms: i64,
+    ) -> Result<Vec<(i64, Decimal)>, DomainError> {
+        Err(DomainError::Exchange("funding history is not available here".into()))
+    }
+
     /// Fetches latest global account long/short positioning ratio (`/futures/data/globalLongShortAccountRatio`).
     async fn fetch_long_short_ratio(&self, _symbol: &Symbol) -> Result<f64, DomainError> {
         Ok(1.0)

@@ -1567,9 +1567,11 @@ dependencies = [
  "exchange-adapter",
  "execution",
  "exit-intelligence",
+ "futures-util",
  "liquidity",
  "market-data",
  "market-structure",
+ "momentum",
  "notification",
  "observability",
  "opportunity",
@@ -1864,6 +1866,8 @@ dependencies = [
  "chrono",
  "domain",
  "rust_decimal",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

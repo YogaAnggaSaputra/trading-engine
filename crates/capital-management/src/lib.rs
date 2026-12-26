@@ -296,6 +296,9 @@ pub struct RiskCapContext {
 pub struct EffectiveRiskCap {
     /// Unified cap in % of equity (bump ceiling + sizing budget base).
     pub cap_pct: Decimal,
+    /// Ceiling for the exchange's smallest order: `cap_pct`, or
+    /// `min_order_risk_pct` when that is higher. Zero on a hard halt.
+    pub min_order_cap_pct: Decimal,
     pub tier_cap_pct: Decimal,
     pub streak_mult: Decimal,
     pub grade_mult: Decimal,
@@ -412,6 +415,7 @@ pub fn effective_risk_cap(
         .min(limits.max_risk_per_trade_pct);
     EffectiveRiskCap {
         cap_pct,
+        min_order_cap_pct: if hard_halt { Decimal::ZERO } else { cap_pct.max(limits.min_order_risk_pct) },
         tier_cap_pct: profile.effective_max_risk_per_trade_pct,
         streak_mult,
         grade_mult,
@@ -683,19 +687,25 @@ pub fn compute_position_sizing_with_risk_context(
     // actual risk stays within the unified effective cap (streak/grade/
     // drawdown/volatility/heat), the same cap feasibility checked. Phase 5 removed the old `max(cap, 1%)` exceedance:
     // a bump may never exceed the hard risk cap; infeasible => NO_TRADE.
+    // Size 30 bps above the exchange minimum: the pre-send check demands a
+    // live-price buffer, so a size exactly at the minimum is always rejected.
+    // Accounts that live at the minimum get 1%: a rejected order would waste
+    // the signal over a price move of a few ticks.
+    let headroom = if limits.min_order_risk_pct > Decimal::ZERO { Decimal::new(101, 2) } else { Decimal::new(1003, 3) };
+    let safe_min_notional = spec.min_notional * headroom;
     let mut bumped_to_min_notional = false;
-    if rounded_qty * entry_price < spec.min_notional
+    if rounded_qty * entry_price < safe_min_notional
         && spec.min_notional <= max_notional
         && spec.lot_size > Decimal::ZERO
     {
-        let qty_needed = spec.min_notional / entry_price;
+        let qty_needed = safe_min_notional / entry_price;
         let lot = spec.lot_size.normalize();
         let steps = (qty_needed / lot).ceil();
         let bumped_qty = (steps * lot).normalize();
         let bumped_notional = bumped_qty * entry_price;
         let bumped_risk_pct =
             (bumped_qty * effective_sl_dist / equity_usdt) * Decimal::new(100, 0);
-        let tier_bump_cap = cap.cap_pct;
+        let tier_bump_cap = cap.min_order_cap_pct;
         if bumped_notional <= max_notional && bumped_risk_pct <= tier_bump_cap {
             rounded_qty = bumped_qty;
             bumped_to_min_notional = true;
@@ -719,8 +729,13 @@ pub fn compute_position_sizing_with_risk_context(
 
     let actual_risk_usdt = rounded_qty * effective_sl_dist;
     let actual_risk_pct = (actual_risk_usdt / equity_usdt) * Decimal::new(100, 0);
-    // Double-check hard risk cap invariant: no bump exception, ever.
-    let hard_risk_cap = limits.max_risk_per_trade_pct;
+    // Double-check the hard cap: only the exchange's smallest order may use
+    // the operator's separate ceiling for it.
+    let hard_risk_cap = if bumped_to_min_notional {
+        limits.max_risk_per_trade_pct.max(limits.min_order_risk_pct)
+    } else {
+        limits.max_risk_per_trade_pct
+    };
     if actual_risk_pct > hard_risk_cap + Decimal::new(1, 4) {
         return Err(DomainError::RiskViolation(format!(
             "Actual trade risk (incl. fee/slippage friction) {:.3}% exceeded hard cap {:.3}%",
@@ -782,6 +797,7 @@ mod phase5_tests {
 
     fn limits(hard_cap_pct: Decimal) -> RiskHardLimits {
         RiskHardLimits {
+            min_order_risk_pct: Decimal::ZERO,
             max_risk_per_trade_pct: hard_cap_pct,
             max_daily_drawdown_pct: Decimal::new(3, 0),
             max_weekly_drawdown_pct: Decimal::new(7, 0),

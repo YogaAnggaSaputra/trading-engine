@@ -1,11 +1,11 @@
 use anyhow::Context;
 use api::{build_router, ApiState};
 use clap::Parser;
-use domain::{EngineConfig, ExecutionMode};
+use domain::{DomainError, EngineConfig, ExecutionMode};
 use exchange_adapter::{BinanceFuturesAdapter, ExchangeAdapter, PaperExchangeAdapter};
 use observability::init_logging;
 use persistence::{ParquetHistoricalStore, SqliteStore};
-use runtime::EngineRuntime;
+use runtime::{trend_ranker::TrendRanker, EngineRuntime};
 use security::{ApiScope, AuthRegistry};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -67,16 +67,17 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             let adapter = BinanceFuturesAdapter::new(&cfg.exchange, api_key, api_secret)?;
-            match adapter.sync_clock_offset().await {
-                Ok(offset) => info!(clock_offset_ms = offset, "Synchronized Binance Futures server clock offset"),
-                Err(e) => warn!(error = %e, "Failed initial Binance clock offset sync; continuing with local clock"),
-            }
             // Fail fast if Binance Futures account is accidentally left in Hedge Mode
             // (reduceOnly=true Hard SL & exits require One-Way Mode!).
-            adapter
-                .verify_one_way_mode()
-                .await
-                .context("verifying Binance Futures One-Way Position Mode")?;
+            wait_for_exchange("position mode check", || async {
+                match adapter.sync_clock_offset().await {
+                    Ok(offset) => report_clock_offset(offset, cfg.engine.max_clock_drift_ms),
+                    Err(e) => warn!(error = %e, "Failed initial Binance clock offset sync; continuing with local clock"),
+                }
+                adapter.verify_one_way_mode().await
+            })
+            .await
+            .context("verifying Binance Futures One-Way Position Mode")?;
             info!("Verified Binance Futures One-Way Position Mode (reduceOnly SL/TP compatible)");
             Arc::new(adapter)
         }
@@ -85,7 +86,7 @@ async fn main() -> anyhow::Result<()> {
             // with ZERO API keys required and ZERO live orders placed!
             let adapter = BinanceFuturesAdapter::new(&cfg.exchange, None, None)?;
             match adapter.sync_clock_offset().await {
-                Ok(offset) => info!(clock_offset_ms = offset, "Shadow mode synchronized Binance Futures server clock offset"),
+                Ok(offset) => report_clock_offset(offset, cfg.engine.max_clock_drift_ms),
                 Err(e) => warn!(error = %e, "Shadow mode failed initial Binance clock offset sync; continuing with local clock"),
             }
             Arc::new(adapter)
@@ -129,12 +130,29 @@ async fn main() -> anyhow::Result<()> {
     if cfg.exchange.allow_tradfi_perpetuals {
         warn!("allow_tradfi_perpetuals=true: TradFi perps included in specs; requires signed Binance TradFi agreement");
     }
-    let rt = EngineRuntime::new(cfg.clone(), exchange, store, parquet)?;
-    if let Err(e) = rt.bootstrap().await {
+    let rt = EngineRuntime::new(cfg.clone(), exchange.clone(), store, parquet)?;
+    if cfg.engine.momentum_entries_enabled && cfg.engine.mode != ExecutionMode::Paper {
+        // The learned ranker judges the real market. A demo exchange copies its
+        // prices but not its volumes, so there the public data comes from the
+        // real exchange through a second connection that has no API key.
+        let source: Arc<dyn ExchangeAdapter> = if cfg.exchange.testnet {
+            let mut public = cfg.exchange.clone();
+            public.testnet = false;
+            info!(host = %public.active_rest_url(), "Momentum ranker reads real market data (public, no key)");
+            Arc::new(BinanceFuturesAdapter::new(&public, None, None)?)
+        } else {
+            exchange
+        };
+        let kept = std::path::Path::new(&cfg.storage.sqlite_path).with_extension("funding.json");
+        rt.use_trend_ranker(Arc::new(TrendRanker::new(source)?.keep_funding_in(kept)));
+        info!("Momentum entries are chosen by the learned ranker; none until its history is loaded (a few minutes)");
+    }
+    if cfg.engine.mode == ExecutionMode::Live {
         // Live: never enter trading loops against unknown exchange state.
-        if cfg.engine.mode == ExecutionMode::Live {
+        if let Err(e) = wait_for_exchange("startup reconciliation", || rt.bootstrap()).await {
             anyhow::bail!("startup bootstrap/reconciliation failed in LIVE mode, refusing to trade: {e}");
         }
+    } else if let Err(e) = rt.bootstrap().await {
         warn!(error = %e, "Startup bootstrap finished with warnings; continuing in self-healing mode (paper/shadow only)");
     }
 
@@ -237,6 +255,75 @@ async fn shutdown_signal() {
         }
         _ = terminate => {
             info!("SIGTERM (systemd stop/restart) received; stopping background tasks cleanly");
+        }
+    }
+}
+
+/// A computer clock that is off blocks every entry, so say it plainly at start.
+/// Repeats a startup step while the exchange is temporarily out of reach.
+/// After a crash the request budget may be spent or the network not up yet;
+/// exiting then would leave an open position with nobody watching it, and
+/// systemd stops restarting after five quick failures.
+async fn wait_for_exchange<T, F, Fut>(step: &str, mut run: F) -> Result<T, DomainError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, DomainError>>,
+{
+    let mut tries = 0u32;
+    loop {
+        let e = match run().await {
+            Err(e) if e.is_temporary() => e,
+            done => return done,
+        };
+        let wait_ms = match &e {
+            DomainError::RateLimited { retry_after_ms } => (*retry_after_ms).clamp(500, 60_000),
+            _ => 1_000u64 << tries.min(5),
+        };
+        tries += 1;
+        warn!(step, tries, wait_ms, error = %e, "Exchange not reachable yet; waiting before trying again");
+        tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+    }
+}
+
+fn report_clock_offset(offset_ms: i64, limit_ms: i64) {
+    if offset_ms.abs() > limit_ms {
+        tracing::error!(
+            clock_offset_ms = offset_ms,
+            limit_ms,
+            "COMPUTER CLOCK IS WRONG: no entry will be opened until the operating system clock is synchronized"
+        );
+    } else {
+        info!(clock_offset_ms = offset_ms, "Synchronized Binance Futures server clock offset");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Fails `fail_first` times with `error`, then succeeds. Returns (result, tries).
+    async fn start(fail_first: u32, error: fn() -> DomainError) -> (Result<(), DomainError>, u32) {
+        let tries = AtomicU32::new(0);
+        let r = wait_for_exchange("test", || async {
+            if tries.fetch_add(1, Ordering::Relaxed) < fail_first { Err(error()) } else { Ok(()) }
+        })
+        .await;
+        (r, tries.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn startup_waits_out_temporary_trouble_and_stops_on_real_problems() {
+        let (r, tries) = start(2, || DomainError::RateLimited { retry_after_ms: 1 }).await;
+        assert!(r.is_ok() && tries == 3);
+        let (r, tries) = start(1, || DomainError::Exchange("signed /fapi/v2/account failed: connection refused".into())).await;
+        assert!(r.is_ok() && tries == 2);
+        for fatal in [
+            || DomainError::Exchange("Binance signed HTTP 401: {\"code\":-2015}".into()),
+            || DomainError::Config("account is in HEDGE MODE".into()),
+        ] {
+            let (r, tries) = start(1, fatal).await;
+            assert!(r.is_err() && tries == 1);
         }
     }
 }

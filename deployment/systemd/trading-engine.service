@@ -2,8 +2,8 @@
 Description=Autonomous Predictive Quantitative Trading Engine (Binance Futures, Zero AI)
 After=network-online.target time-sync.target
 Wants=network-online.target time-sync.target
-StartLimitIntervalSec=60
-StartLimitBurst=5
+# Never give up: a bot that stays down leaves an open position with only its resting stop.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -13,7 +13,7 @@ WorkingDirectory=/opt/trading-engine
 EnvironmentFile=/etc/trading-engine/env
 ExecStart=/opt/trading-engine/bin/trading-engine-daemon --config /etc/trading-engine/production.toml --json-logs
 Restart=always
-RestartSec=3
+RestartSec=10
 TimeoutStopSec=25
 
 # Strict VPS Resource Budget (2 Core / 4 GB RAM -> App cap 1024 MB)

@@ -441,6 +441,39 @@ impl MarketDataStore {
         Ok(())
     }
 
+    /// Merge a fetched candle history into the buffer: fills gaps and
+    /// prepends older bars, which `push_candle` drops once any newer bar
+    /// (e.g. the first WS frame) is present. Fetched bars win on conflict.
+    pub fn merge_candles(&mut self, candles: &[Candle]) -> Result<(), DomainError> {
+        let Some(first) = candles.first() else {
+            return Ok(());
+        };
+        let (symbol, timeframe) = (first.symbol.clone(), first.timeframe);
+        let mut merged: std::collections::BTreeMap<_, Candle> = self
+            .get(&symbol)
+            .and_then(|s| s.candles_by_tf.get(&timeframe))
+            .map(|b| b.as_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|c| (c.open_time, c))
+            .collect();
+        merged.extend(candles.iter().map(|c| (c.open_time, c.clone())));
+        let previous_update = self.get(&symbol).map(|s| s.last_update_utc);
+        self.entry_mut(&symbol).candles_by_tf.remove(&timeframe);
+        let mut result = Ok(());
+        for candle in merged.into_values() {
+            if let Err(e) = self.push_candle(candle) {
+                result = Err(e);
+            }
+        }
+        // Replaying old bars must not make fresher data look stale.
+        if let Some(prev) = previous_update {
+            let state = self.entry_mut(&symbol);
+            state.last_update_utc = state.last_update_utc.max(prev);
+        }
+        result
+    }
+
     pub fn push_trade(&mut self, trade: TickTrade) {
         let state = self.entry_mut(&trade.symbol);
         state.last_update_utc = trade.timestamp;

@@ -93,6 +93,28 @@ pub struct BroadScanCandidate {
     /// Liquidity stability metric favoring sustained volume over erratic pump-and-dump wicks.
     pub volume_to_range_efficiency: f64,
     pub broad_activity_score: f64,
+    /// Strength of a one-way 24h move still at its extreme (0 = none).
+    #[serde(default)]
+    pub trend_score: f64,
+}
+
+/// Ticker-level precondition of a trend breakout, either side: liquid,
+/// moved >= 3% and still in the outer fifth of its 24h range. Uses only
+/// the ticker feed, so it covers the whole market without extra requests.
+pub fn trend_ticker_score(t: &Ticker24h) -> f64 {
+    let f = |d: Decimal| d.to_f64().unwrap_or(0.0);
+    let (hi, lo, last) = (f(t.high_24h), f(t.low_24h), f(t.last_price));
+    let chg = t.price_change_pct_24h;
+    if f(t.quote_volume_24h) < 25_000_000.0 || hi <= lo || lo <= 0.0 || chg.abs() < 3.0 {
+        return 0.0;
+    }
+    let position = (last - lo) / (hi - lo);
+    let outer = if chg > 0.0 { position } else { 1.0 - position };
+    if outer < 0.8 {
+        return 0.0;
+    }
+    let range_pct = (hi - lo) / lo * 100.0;
+    chg.abs() * (chg.abs() / range_pct).min(1.0)
 }
 
 /// Structured input for smart opportunity-cost ranking.
@@ -284,7 +306,11 @@ impl HierarchicalScanner {
                 // small pairs on small equity. Fixed config floor is
                 // only the fallback when no cap is supplied.
                 let min_quote_volume = match max_affordable_notional {
-                    Some(cap) if cap > Decimal::ZERO => cap * Decimal::new(200, 0),
+                    // Absolute 5M floor (never above the configured one): on a
+                    // Nano cap, 200x alone is ~$1.6k/day, i.e. untradable books.
+                    Some(cap) if cap > Decimal::ZERO => (cap * Decimal::new(200, 0)).max(
+                        Decimal::new(5_000_000, 0).min(self.cfg.min_24h_quote_volume_usdt),
+                    ),
                     _ => self.cfg.min_24h_quote_volume_usdt,
                 };
                 if t.quote_volume_24h < min_quote_volume
@@ -367,6 +393,7 @@ impl HierarchicalScanner {
                     relative_strength_vs_btc: rs_vs_btc,
                     volume_to_range_efficiency: vol_range_eff,
                     broad_activity_score: score,
+                    trend_score: trend_ticker_score(t),
                 }
             })
             .collect();
@@ -376,7 +403,28 @@ impl HierarchicalScanner {
                 .partial_cmp(&a.broad_activity_score)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        candidates.truncate(self.cfg.candidate_limit.min(self.cfg.broad_limit));
+        // Real movers must survive the cut even when slow, high-volume
+        // pairs outscore them: they take the lowest-scored places.
+        let limit = self.cfg.candidate_limit.min(self.cfg.broad_limit);
+        if candidates.len() > limit {
+            let mut movers: Vec<BroadScanCandidate> = candidates
+                .iter()
+                .filter(|c| c.trend_score > 0.0)
+                .cloned()
+                .collect();
+            movers.sort_by(|a, b| b.trend_score.total_cmp(&a.trend_score));
+            movers.truncate(self.cfg.deep_limit.min(limit));
+            candidates.truncate(limit);
+            movers.retain(|m| candidates.iter().all(|c| c.symbol != m.symbol));
+            for mover in movers {
+                if let Some(slot) = candidates.iter().rposition(|c| c.trend_score <= 0.0) {
+                    candidates.remove(slot);
+                } else {
+                    candidates.pop();
+                }
+                candidates.push(mover);
+            }
+        }
         (candidates, breadth)
     }
 

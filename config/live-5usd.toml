@@ -1,0 +1,126 @@
+# UANG ASLI. Bot momentum dengan pemilih (docs/BACKTEST-RUN16-RANKER.md) untuk akun $5 "uang dingin" yang boleh habis.
+# Izin pemilik 2026-12-25: jalan di VPS, uang asli. Pasang: docs/VPS-LIVE-5USD.md
+# Key dan token TIDAK di sini, hanya di /etc/trading-engine/env pada VPS.
+
+[engine]
+name = "autonomous-quant-futures-engine"
+mode = "live"
+momentum_entries_enabled = true
+# Kunci kedua untuk uang asli. false = bot menolak jalan di bursa asli.
+momentum_real_money_enabled = true
+# false = 8 strategi bawaan 5 menit mati, hanya tren 1 jam yang boleh entry.
+legacy_entries_enabled = false
+shadow_mode = false
+shadow_fixture_injection_enabled = false
+shadow_fixture_synthetic_enabled = false
+initial_equity_usdt = "5" # diganti saldo dompet asli saat mulai
+scan_interval_ms = 5000
+position_guardian_interval_ms = 500
+reconciliation_interval_secs = 30
+stale_data_max_age_ms = 10000
+max_clock_drift_ms = 1000
+max_network_latency_ms = 1500
+rayon_threads = 1 # Keep at 1-2 to preserve CPU headroom on 2-core VPS
+# Previously hidden code defaults, now explicit:
+guardian_stale_mark_max_age_ms = 10000
+setup_abort_backoff_secs = [30, 60, 120, 300]
+setup_max_ttl_secs = 900
+setup_sustained_invalid_ticks = 3
+min_notional_price_buffer_bps = "15"
+
+[exchange]
+name = "binance_futures"
+rest_base_url = "https://fapi.binance.com"
+ws_base_url = "wss://fstream.binance.com"
+testnet = false
+testnet_rest_base_url = "https://demo-fapi.binance.com"
+testnet_ws_base_url = "wss://demo-fstream.binance.com"
+recv_window_ms = 5000
+max_weight_per_minute = 2400
+reserved_p0_weight = 400
+maker_fee_bps = "2.0"
+taker_fee_bps = "5.0"
+default_margin_type = "ISOLATED"
+use_exchange_side_hard_sl = true
+default_trigger_type = "MARK_PRICE"
+# Empty = 100% Pure Market-Driven (in Paper mode, auto-seeds 5 synthetic pairs; in Shadow/Live, scans all active Binance Futures fairly)
+universe = []
+# TradFi (tokenized equity) perps: opt-in only, requires signed Binance TradFi agreement.
+allow_tradfi_perpetuals = false
+
+[scanner]
+broad_limit = 500
+candidate_limit = 50
+deep_limit = 10
+min_24h_quote_volume_usdt = "25000000"
+max_spread_bps = "12.0"
+ring_buffer_candles = 512
+ring_buffer_trades = 2048
+ring_buffer_snapshots = 256
+
+[risk]
+# Order terkecil Binance $5, sebesar seluruh akun, jadi ukurannya tidak bisa dikecilkan lagi. Order
+# terkecil itu boleh rugi sampai min_order_risk_pct dari saldo; pilihan yang butuh lebih dilewati.
+# Order yang lebih besar dari minimum tetap dibatasi max_risk_per_trade_pct.
+max_risk_per_trade_pct = "1.0"
+min_order_risk_pct = "10.0" # pilihan pemilik 2026-12-26, sebelumnya 15
+# Berhenti buka posisi: rugi 25% sehari, 40% seminggu, 70% dari saldo tertinggi (yang terakhir permanen).
+max_daily_drawdown_pct = "25.0"
+max_weekly_drawdown_pct = "40.0"
+max_total_drawdown_pct = "70.0"
+max_leverage_hard_cap = "5"
+min_leverage_policy = "1"
+max_open_positions = 1
+max_portfolio_exposure_pct = "300.0"
+mandatory_margin_reserve_pct = "30.0"
+max_correlated_exposure_pct = "100.0"
+correlation_threshold = 0.75
+max_trades_per_day = 6
+losing_streak_defensive_threshold = 2
+losing_streak_preservation_threshold = 4
+# Anti-lockout: effective losing streak decays 1 step per 6h with no trade while flat (floor 0).
+losing_streak_decay_secs = 21600
+losing_streak_decay_floor = 0
+max_uncertainty_for_entry = 0.55
+min_net_rr_ratio = "1.5"
+signal_half_life_secs = 900
+kill_switch_enabled = false
+# true = start in Emergency, no new entries (RiskGateway). DB override is separate.
+
+[storage]
+sqlite_path = "/var/lib/trading-engine/engine.db"
+parquet_dir = "/var/lib/trading-engine/parquet"
+logs_dir = "/var/log/trading-engine"
+retention_days = 90
+max_storage_gb = 10.0
+min_free_storage_gb = 2.0
+duckdb_memory_limit_mb = 512
+duckdb_threads = 1
+
+[resources]
+total_vps_ram_mb = 4096
+app_ram_budget_mb = 1024
+worker_ram_budget_mb = 512
+cpu_throttle_threshold_pct = 90.0
+cpu_critical_threshold_pct = 98.0
+ram_throttle_threshold_pct = 88.0
+ram_critical_threshold_pct = 95.0
+
+[api]
+bind_addr = "127.0.0.1:8080"
+enable_openapi = true
+hmac_window_secs = 60
+rate_limit_rpm = 120
+enable_observatory_ui = true
+# Tokens are loaded from environment or hashed config; never store exchange secrets here
+
+[notification]
+enabled = true
+webhook_url = ""
+store_in_db = true
+
+[protection]
+# Bounded resting-order verification + emergency close (Phase 1).
+verify_max_attempts = 3
+verify_backoff_ms = [250, 500, 1000]
+emergency_close_max_attempts = 3

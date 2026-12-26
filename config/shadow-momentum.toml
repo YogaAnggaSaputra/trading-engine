@@ -1,0 +1,129 @@
+# Uji strategi tren dengan DATA PASAR ASLI dan POSISI VIRTUAL.
+# Tidak memakai API key dan tidak mengirim order apa pun.
+#   trading-engine-daemon --config config/shadow-momentum.toml
+#   python scripts/soak_report.py data/shadow-momentum.db
+# Modal virtual 1000 supaya batas min-notional tidak mendistorsi hasil;
+# bacalah hasil dalam R, bukan USDT.
+
+[engine]
+name = "autonomous-quant-futures-engine"
+mode = "shadow"
+# Hanya sah di mode shadow atau shadow_mode=true; live tetap ditolak.
+momentum_entries_enabled = true
+# TRUE shadow: block ALL entry execution (legacy+momentum), keep scanning/logging.
+shadow_mode = false
+# Shadow fixture positive control: one deterministic fixture per run through
+# the same gates, tagged source=fixture. Only valid with shadow_mode=true AND
+# momentum_entries_enabled=true (config validation rejects other combos).
+shadow_fixture_injection_enabled = false
+# Synthetic-spec/equity fixture: dry-size the one fixture against declared
+# simulated equity/min-notional (tagged SYNTHETIC), real gates unchanged.
+# Only valid with shadow+momentum+fixture all true; never live.
+shadow_fixture_synthetic_enabled = false
+initial_equity_usdt = "1000"
+scan_interval_ms = 5000
+position_guardian_interval_ms = 500
+reconciliation_interval_secs = 30
+stale_data_max_age_ms = 10000
+max_clock_drift_ms = 1000
+max_network_latency_ms = 1500
+rayon_threads = 1 # Keep at 1-2 to preserve CPU headroom on 2-core VPS
+# Previously hidden code defaults, now explicit:
+guardian_stale_mark_max_age_ms = 10000
+setup_abort_backoff_secs = [30, 60, 120, 300]
+setup_max_ttl_secs = 900
+setup_sustained_invalid_ticks = 3
+min_notional_price_buffer_bps = "15"
+
+[exchange]
+name = "binance_futures"
+rest_base_url = "https://fapi.binance.com"
+ws_base_url = "wss://fstream.binance.com"
+testnet = false # data pasar asli; mode shadow tidak pernah mengirim order
+testnet_rest_base_url = "https://testnet.binancefuture.com"
+testnet_ws_base_url = "wss://stream.binancefuture.com"
+recv_window_ms = 5000
+max_weight_per_minute = 2400
+reserved_p0_weight = 400
+maker_fee_bps = "2.0"
+taker_fee_bps = "5.0"
+default_margin_type = "ISOLATED"
+use_exchange_side_hard_sl = true
+default_trigger_type = "MARK_PRICE"
+# Empty = 100% Pure Market-Driven (in Paper mode, auto-seeds 5 synthetic pairs; in Shadow/Live, scans all active Binance Futures fairly)
+universe = []
+# TradFi (tokenized equity) perps: opt-in only, requires signed Binance TradFi agreement.
+allow_tradfi_perpetuals = false
+
+[scanner]
+broad_limit = 500
+candidate_limit = 50
+deep_limit = 10
+min_24h_quote_volume_usdt = "25000000"
+max_spread_bps = "12.0"
+ring_buffer_candles = 512
+ring_buffer_trades = 2048
+ring_buffer_snapshots = 256
+
+[risk]
+# HARD LIMITS: Engine is strictly forbidden from raising these programmatically
+max_risk_per_trade_pct = "0.75"
+max_daily_drawdown_pct = "3.0"
+max_weekly_drawdown_pct = "7.0"
+max_total_drawdown_pct = "15.0"
+max_leverage_hard_cap = "10"
+min_leverage_policy = "1"
+max_open_positions = 4
+max_portfolio_exposure_pct = "150.0"
+mandatory_margin_reserve_pct = "30.0"
+max_correlated_exposure_pct = "60.0"
+correlation_threshold = 0.75
+max_trades_per_day = 12
+losing_streak_defensive_threshold = 3
+losing_streak_preservation_threshold = 5
+# Anti-lockout: effective losing streak decays 1 step per 6h with no trade while flat (floor 0).
+losing_streak_decay_secs = 21600
+losing_streak_decay_floor = 0
+max_uncertainty_for_entry = 0.45
+min_net_rr_ratio = "1.5"
+signal_half_life_secs = 900
+kill_switch_enabled = false
+# true = start in Emergency, no new entries (RiskGateway). DB override is separate.
+
+[storage]
+sqlite_path = "data/shadow-momentum.db"
+parquet_dir = "data/shadow-parquet"
+logs_dir = "logs"
+retention_days = 90
+max_storage_gb = 45.0
+min_free_storage_gb = 15.0
+duckdb_memory_limit_mb = 512
+duckdb_threads = 1
+
+[resources]
+total_vps_ram_mb = 4096
+app_ram_budget_mb = 1024
+worker_ram_budget_mb = 512
+cpu_throttle_threshold_pct = 75.0
+cpu_critical_threshold_pct = 90.0
+ram_throttle_threshold_pct = 80.0
+ram_critical_threshold_pct = 92.0
+
+[api]
+bind_addr = "127.0.0.1:8080"
+enable_openapi = true
+hmac_window_secs = 60
+rate_limit_rpm = 120
+enable_observatory_ui = true
+# Tokens are loaded from environment or hashed config; never store exchange secrets here
+
+[notification]
+enabled = true
+webhook_url = ""
+store_in_db = true
+
+[protection]
+# Bounded resting-order verification + emergency close (Phase 1).
+verify_max_attempts = 3
+verify_backoff_ms = [250, 500, 1000]
+emergency_close_max_attempts = 3

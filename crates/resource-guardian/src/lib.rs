@@ -137,8 +137,11 @@ impl ResourceGuardian {
         storage_critical: bool,
     ) -> ResourcePressure {
         let app_ram_exceeded = process_ram_mb > self.budget.app_ram_budget_mb;
-        if cpu_pct >= self.budget.cpu_critical_threshold_pct
-            || ram_pct >= self.budget.ram_critical_threshold_pct
+        // A threshold of 100 means "never": a saturated core reads exactly
+        // 100.0 and must not trip a limit the operator switched off.
+        let over = |value: f64, limit: f64| limit < 100.0 && value >= limit;
+        if over(cpu_pct, self.budget.cpu_critical_threshold_pct)
+            || over(ram_pct, self.budget.ram_critical_threshold_pct)
             || app_ram_exceeded
             || storage_critical
         {

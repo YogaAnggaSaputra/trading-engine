@@ -5,8 +5,10 @@
 name = "autonomous-quant-futures-engine"
 mode = "paper" # paper | shadow | live (live requires passing validation & crisis checks)
 # Safety gate: momentum evaluated/logged as shadow only, no execution
-# (backtest Run3: no gross edge). Legacy entries unaffected.
+# (backtest Run3: no gross edge). Orders only on a Binance demo host; real money also needs momentum_real_money_enabled.
 momentum_entries_enabled = false
+# false = the 8 built-in 5m strategies never open positions (1h trend lane only).
+legacy_entries_enabled = false
 # TRUE shadow: block ALL entry execution (legacy+momentum), keep scanning/logging.
 shadow_mode = false
 # Shadow fixture positive control: one deterministic fixture per run through
@@ -78,10 +80,10 @@ correlation_threshold = 0.75
 max_trades_per_day = 12
 losing_streak_defensive_threshold = 3
 losing_streak_preservation_threshold = 5
-# Anti-lockout: effective losing streak decays 1 step per 24h with no trade while flat (floor 0).
-losing_streak_decay_secs = 86400
+# Anti-lockout: effective losing streak decays 1 step per 6h with no trade while flat (floor 0).
+losing_streak_decay_secs = 21600
 losing_streak_decay_floor = 0
-max_uncertainty_for_entry = 0.45
+max_uncertainty_for_entry = 0.55
 min_net_rr_ratio = "1.5"
 signal_half_life_secs = 900
 kill_switch_enabled = false

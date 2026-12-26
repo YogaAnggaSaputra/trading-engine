@@ -63,6 +63,12 @@ enum Commands {
     },
     /// Reset local operator Kill Switch to safe Recovery posture
     ResetKillSwitch,
+    /// Check the Binance account before the bot starts on it (reads only, sends no order)
+    CheckAccount {
+        /// Refuse when the futures wallet holds more than this
+        #[arg(long)]
+        max_usdt: Option<rust_decimal::Decimal>,
+    },
     /// Emergency panic button: cancel all open orders & close all open Binance Futures positions via reduceOnly
     EmergencyCloseAll {
         #[arg(long, default_value_t = false)]
@@ -263,6 +269,22 @@ async fn main() -> anyhow::Result<()> {
             store.set_system_state("kill_switch_override", &payload.to_string())?;
             println!("KILL SWITCH RESET recorded in SQLite. Daemon will transition to Recovery posture on next tick.");
         }
+        Commands::CheckAccount { max_usdt } => {
+            let adapter = signed_adapter(&cfg).await?;
+            adapter.verify_one_way_mode().await?;
+            let wallet = adapter.fetch_account_balance().await?.total_wallet_balance;
+            let positions = adapter.fetch_open_positions().await?;
+            let orders = adapter.fetch_open_orders(None).await?;
+            println!("Saldo futures: {wallet} USDT, posisi terbuka: {}, order terpasang: {}", positions.len(), orders.len());
+            // The bot takes over whatever it finds on the account.
+            if !positions.is_empty() || !orders.is_empty() {
+                anyhow::bail!("akun harus kosong dulu: tutup posisi dan batalkan order yang ada, bot akan menganggapnya miliknya");
+            }
+            if let Some(max) = max_usdt.filter(|m| wallet > *m) {
+                anyhow::bail!("saldo futures {wallet} USDT melebihi {max}: pindahkan sisanya ke Spot, bot memakai seluruh dompet futures");
+            }
+            println!("OK: akun siap dipakai bot");
+        }
         Commands::EmergencyCloseAll { confirm } => {
             if !confirm {
                 anyhow::bail!(
@@ -285,14 +307,7 @@ async fn main() -> anyhow::Result<()> {
                 .context("persisting kill_switch_override before emergency close")?;
             println!("Kill switch persisted. Stop the daemon if it is running.");
 
-            let api_key = std::env::var("BINANCE_FUTURES_API_KEY")
-                .ok().filter(|s| !s.trim().is_empty())
-                .context("BINANCE_FUTURES_API_KEY required for emergency-close-all")?;
-            let api_secret = std::env::var("BINANCE_FUTURES_API_SECRET")
-                .ok().filter(|s| !s.trim().is_empty())
-                .context("BINANCE_FUTURES_API_SECRET required for emergency-close-all")?;
-            let adapter = BinanceFuturesAdapter::new(&cfg.exchange, Some(api_key), Some(api_secret))?;
-            let _ = adapter.sync_clock_offset().await;
+            let adapter = signed_adapter(&cfg).await?;
             adapter.verify_one_way_mode().await
                 .context("verifying One-Way mode before emergency close")?;
             let positions = adapter.fetch_open_positions().await?;
@@ -368,6 +383,21 @@ async fn main() -> anyhow::Result<()> {
                     }
                 } else {
                     failures.push(format!("{}: NOT verified flat, remaining={remaining}", pos.symbol));
+                }
+            }
+            // A position that closed by itself just before can leave its other orders behind.
+            let leftover: std::collections::HashSet<Symbol> =
+                adapter.fetch_open_orders(None).await?.into_iter().map(|o| o.symbol).collect();
+            for sym in &leftover {
+                if let Err(e) = adapter.cancel_all_orders(sym, PriorityLevel::P0).await {
+                    failures.push(format!("{sym}: cancel_all failed: {e}"));
+                }
+            }
+            if !leftover.is_empty() {
+                let still = adapter.fetch_open_orders(None).await?.len();
+                println!("Cancelled leftover orders on {} symbols, {still} remain.", leftover.len());
+                if still > 0 {
+                    failures.push(format!("{still} orders remain"));
                 }
             }
             if failures.is_empty() {
@@ -450,4 +480,15 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Connection with the API key from the environment, never from the config.
+async fn signed_adapter(cfg: &EngineConfig) -> anyhow::Result<BinanceFuturesAdapter> {
+    let var = |name: &str| {
+        std::env::var(name).ok().filter(|s| !s.trim().is_empty()).with_context(|| format!("{name} is not set"))
+    };
+    let (key, secret) = (var("BINANCE_FUTURES_API_KEY")?, var("BINANCE_FUTURES_API_SECRET")?);
+    let adapter = BinanceFuturesAdapter::new(&cfg.exchange, Some(key), Some(secret))?;
+    let _ = adapter.sync_clock_offset().await;
+    Ok(adapter)
 }

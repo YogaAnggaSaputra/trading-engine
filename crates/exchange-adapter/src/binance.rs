@@ -42,8 +42,66 @@ pub struct BinanceFuturesAdapter {
 #[derive(Debug, Clone)]
 pub enum BinanceWsMessage {
     RawJson(Value),
+    /// Valid data, but the other route is not delivering: use the prices
+    /// (open positions need them) without calling the feed connected.
+    DegradedJson(Value),
     Reconnected { attempt: u32 },
     Disconnected { reason: String },
+}
+
+/// USDⓈ-M routes. Since 2026-04-23 a stream on the wrong route (or on the old
+/// unrouted URL) connects fine and then never sends anything.
+const WS_ROUTES: [&str; 2] = ["public", "market"];
+
+/// Index into `WS_ROUTES`: order book data is public, the rest is market.
+fn ws_route_of(stream: &str) -> usize {
+    usize::from(!(stream.contains("@depth") || stream.contains("@bookTicker")))
+}
+
+/// Joins both routes into one feed that is connected only while each route
+/// has delivered data since its last (re)connect.
+#[derive(Default)]
+struct RouteMerge {
+    live: [bool; 2],
+    pending_reconnect: Option<u32>,
+}
+
+impl RouteMerge {
+    fn on_message(&mut self, route: usize, msg: BinanceWsMessage) -> Vec<BinanceWsMessage> {
+        match msg {
+            BinanceWsMessage::RawJson(v) | BinanceWsMessage::DegradedJson(v) => {
+                self.live[route] = true;
+                if self.live != [true; 2] {
+                    return vec![BinanceWsMessage::DegradedJson(v)];
+                }
+                let mut out = Vec::new();
+                if let Some(attempt) = self.pending_reconnect.take() {
+                    out.push(BinanceWsMessage::Reconnected { attempt });
+                }
+                out.push(BinanceWsMessage::RawJson(v));
+                out
+            }
+            BinanceWsMessage::Reconnected { attempt } => {
+                self.live[route] = false;
+                self.pending_reconnect = Some(attempt);
+                Vec::new()
+            }
+            BinanceWsMessage::Disconnected { reason } => {
+                self.live[route] = false;
+                vec![BinanceWsMessage::Disconnected {
+                    reason: format!("/{} route: {reason}", WS_ROUTES[route]),
+                }]
+            }
+        }
+    }
+}
+
+struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|h| h.abort());
+    }
 }
 
 /// Maximum streams packed into a single Binance Futures `SUBSCRIBE` / `UNSUBSCRIBE` control frame.
@@ -450,6 +508,72 @@ impl BinanceFuturesAdapter {
         Self::spawn_combined_stream_dynamic(ws_base, streams, tx, cmd_rx)
     }
 
+    /// One logical market feed over the two routed connections (`/public`
+    /// for order books, `/market` for everything else).
+    pub fn spawn_combined_stream_dynamic(
+        ws_base: String,
+        initial_streams: Vec<String>,
+        tx: mpsc::Sender<BinanceWsMessage>,
+        mut cmd_rx: mpsc::Receiver<WsControlCmd>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut initial: [Vec<String>; 2] = Default::default();
+            for s in initial_streams {
+                initial[ws_route_of(&s)].push(s);
+            }
+            let (in_tx, mut in_rx) = mpsc::channel(4096);
+            let mut tasks = AbortOnDrop(Vec::new());
+            let mut cmd_txs = Vec::new();
+            for (route, streams) in initial.into_iter().enumerate() {
+                let (rtx, mut rrx) = mpsc::channel(1024);
+                let (ctx, crx) = mpsc::channel(256);
+                cmd_txs.push(ctx);
+                let base = format!("{}/{}", ws_base.trim_end_matches('/'), WS_ROUTES[route]);
+                tasks.0.push(Self::spawn_route_stream(base, streams, rtx, crx));
+                let in_tx = in_tx.clone();
+                tasks.0.push(tokio::spawn(async move {
+                    while let Some(m) = rrx.recv().await {
+                        if in_tx.send((route, m)).await.is_err() {
+                            return;
+                        }
+                    }
+                }));
+            }
+            tasks.0.push(tokio::spawn(async move {
+                while let Some(cmd) = cmd_rx.recv().await {
+                    let (list, subscribe) = match cmd {
+                        WsControlCmd::Subscribe(l) => (l, true),
+                        WsControlCmd::Unsubscribe(l) => (l, false),
+                    };
+                    let mut split: [Vec<String>; 2] = Default::default();
+                    for s in list {
+                        split[ws_route_of(&s)].push(s);
+                    }
+                    for (ctx, l) in cmd_txs.iter().zip(split) {
+                        if !l.is_empty() {
+                            let c = if subscribe {
+                                WsControlCmd::Subscribe(l)
+                            } else {
+                                WsControlCmd::Unsubscribe(l)
+                            };
+                            let _ = ctx.send(c).await;
+                        }
+                    }
+                }
+                // Keep the route command channels open for the stream's life.
+                std::future::pending::<()>().await;
+            }));
+            let mut merge = RouteMerge::default();
+            while let Some((route, msg)) = in_rx.recv().await {
+                for m in merge.on_message(route, msg) {
+                    if tx.send(m).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+    }
+
     /// Spawns a self-healing Binance Futures combined WebSocket stream supporting live
     /// `SUBSCRIBE` / `UNSUBSCRIBE` commands across up to 100 symbols (600 streams):
     /// - Connects via compact bootstrap URL (<= 6 streams) to avoid HTTP 414 URI Too Long on reconnect!
@@ -457,7 +581,7 @@ impl BinanceFuturesAdapter {
     ///   strictly `<= 4` control msgs/sec — safely inside Binance's 5 msgs/sec hard cap).
     /// - Handles Binance control error replies (`{"error": ...}`) with warning logs WITHOUT killing the socket.
     /// - Reconnects with exponential backoff + jitter and automatically re-subscribes all active streams.
-    pub fn spawn_combined_stream_dynamic(
+    fn spawn_route_stream(
         ws_base: String,
         initial_streams: Vec<String>,
         tx: mpsc::Sender<BinanceWsMessage>,
@@ -744,7 +868,8 @@ impl BinanceFuturesAdapter {
                         continue;
                     }
                 };
-                let url = format!("{}/ws/{}", ws_base.trim_end_matches('/'), listen_key);
+                // Without `/private` Binance accepts the socket but sends no events.
+                let url = format!("{}/private/ws/{}", ws_base.trim_end_matches('/'), listen_key);
                 match connect_async(&url).await {
                     Ok((ws_stream, _)) => {
                         attempt = 0;
@@ -893,7 +1018,8 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
 
     async fn fetch_contract_specs(&self) -> Result<Vec<ContractSpec>, DomainError> {
         let v = self
-            .get_public("/fapi/v1/exchangeInfo", &[], 40, PriorityLevel::P4)
+            // P1: a stop can only be reinstalled after a restart with the real tick and lot size.
+            .get_public("/fapi/v1/exchangeInfo", &[], 1, PriorityLevel::P1)
             .await?;
         let symbols = v["symbols"]
             .as_array()
@@ -1007,15 +1133,14 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         timeframe: Timeframe,
         limit: usize,
     ) -> Result<Vec<Candle>, DomainError> {
-        let lim = limit.clamp(1, 1000);
+        let lim = limit.clamp(1, 1500);
         // Official Binance USDT-M Futures `/fapi/v1/klines` weight table:
-        // [1, 100) => 1, [100, 500) => 2, [500, 1000] => 5
-        let weight = if lim < 100 {
-            1
-        } else if lim < 500 {
-            2
-        } else {
-            5
+        // [1, 100) => 1, [100, 500) => 2, [500, 1000] => 5, above => 10
+        let weight = match lim {
+            ..100 => 1,
+            100..500 => 2,
+            500..=1000 => 5,
+            _ => 10,
         };
         let v = self
             .get_public(
@@ -1645,6 +1770,35 @@ impl ExchangeAdapter for BinanceFuturesAdapter {
         Ok(out)
     }
 
+    async fn fetch_funding_history(
+        &self,
+        symbol: &Symbol,
+        since_ms: i64,
+    ) -> Result<Vec<(i64, Decimal)>, DomainError> {
+        // Its own budget (500 calls per 5 minutes and address) is kept by the caller.
+        let v = self
+            .get_public(
+                "/fapi/v1/fundingRate",
+                &[
+                    ("symbol", symbol.as_str().to_string()),
+                    ("startTime", since_ms.to_string()),
+                    ("limit", "1000".to_string()),
+                ],
+                1,
+                PriorityLevel::P3,
+            )
+            .await?;
+        let rows = v
+            .as_array()
+            .ok_or_else(|| DomainError::Exchange("expected funding rate array".into()))?;
+        let mut out: Vec<(i64, Decimal)> = rows
+            .iter()
+            .filter_map(|r| Some((r["fundingTime"].as_i64()?, r["fundingRate"].as_str()?.parse().ok()?)))
+            .collect();
+        out.sort_by_key(|r| r.0);
+        Ok(out)
+    }
+
     async fn fetch_funding_income(
         &self,
         symbol: &Symbol,
@@ -2128,5 +2282,41 @@ pub fn parse_binance_user_data_payload(raw: &Value) -> Option<BinanceUserDataEve
         }
         "listenKeyExpired" => Some(BinanceUserDataEvent::ListenKeyExpired),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod ws_route_tests {
+    use super::*;
+
+    #[test]
+    fn streams_go_to_the_route_that_serves_them() {
+        for s in ["btcusdt@depth20@500ms", "btcusdt@bookTicker"] {
+            assert_eq!(WS_ROUTES[ws_route_of(s)], "public", "{s}");
+        }
+        for s in ["btcusdt@aggTrade", "btcusdt@kline_1h", "btcusdt@markPrice@1s", "btcusdt@forceOrder"] {
+            assert_eq!(WS_ROUTES[ws_route_of(s)], "market", "{s}");
+        }
+    }
+
+    #[test]
+    fn feed_is_connected_only_while_both_routes_deliver() {
+        let mut m = RouteMerge::default();
+        let raw = || BinanceWsMessage::RawJson(Value::Null);
+        // The 2026-04 failure: books flow, candles and mark price are silent.
+        for _ in 0..3 {
+            assert!(matches!(m.on_message(0, raw())[..], [BinanceWsMessage::DegradedJson(_)]));
+        }
+        assert!(matches!(m.on_message(1, raw())[..], [BinanceWsMessage::RawJson(_)]));
+        let down = BinanceWsMessage::Disconnected { reason: "x".into() };
+        assert!(matches!(m.on_message(1, down)[..], [BinanceWsMessage::Disconnected { .. }]));
+        assert!(matches!(m.on_message(0, raw())[..], [BinanceWsMessage::DegradedJson(_)]));
+        // A socket that reconnects but stays silent is not a recovery.
+        assert!(m.on_message(1, BinanceWsMessage::Reconnected { attempt: 2 }).is_empty());
+        assert!(matches!(m.on_message(0, raw())[..], [BinanceWsMessage::DegradedJson(_)]));
+        assert!(matches!(
+            m.on_message(1, raw())[..],
+            [BinanceWsMessage::Reconnected { attempt: 2 }, BinanceWsMessage::RawJson(_)]
+        ));
     }
 }

@@ -152,8 +152,11 @@ async fn crisis_03_exchange_unresponsive_triggers_backoff_and_safe_mode() {
         None,
         &metrics,
     );
-    assert_eq!(rec.resulting_mode, OperationalMode::Emergency);
+    // Entries pause and resume on their own; the kill switch (which
+    // market-closes every position) is not latched by an API outage.
+    assert_eq!(rec.resulting_mode, OperationalMode::Recovery);
     assert!(!risk.mode().allows_new_entries());
+    assert!(!risk.is_kill_switch_active());
 }
 
 /// Crisis #4: VPS mati mendadak ketika posisi terbuka -> FSM pulih dari SQLite WAL & rekonsiliasi penuh berhasil.

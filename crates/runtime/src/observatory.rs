@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use strategy::SetupGrade;
 use strategy_evolution::StrategyCandidateRecord;
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use crate::{PerformanceSummary, SymbolFullAnalysis, SystemHealthReport};
 
@@ -328,6 +329,79 @@ pub struct ActiveConfigSummary {
     pub universe: Vec<String>,
     pub telegram_configured: bool,
     pub webhook_configured: bool,
+}
+
+/// The small part of the snapshot that the phone app polls every few seconds.
+#[derive(Debug, Clone, Serialize)]
+pub struct PulseView {
+    pub server_time_utc: DateTime<Utc>,
+    pub uptime_secs: u64,
+    pub execution_mode: domain::ExecutionMode,
+    pub testnet: bool,
+    pub operational_mode: domain::OperationalMode,
+    pub healthy: bool,
+    pub kill_switch_active: bool,
+    pub clock_healthy: bool,
+    pub storage_ok: bool,
+    pub ws_connected: bool,
+    pub exchange_latency_ms: u64,
+    pub cpu_pct: f64,
+    pub ram_pct: f64,
+    pub process_ram_mb: u64,
+    pub portfolio: PortfolioRiskSnapshot,
+    pub risk_limits: RiskHardLimits,
+    pub total_trades: usize,
+    pub wins: usize,
+    pub losses: usize,
+    pub total_net_pnl_usdt: Decimal,
+    pub total_fees_usdt: Decimal,
+    pub avg_r_multiple: f64,
+    pub positions: Vec<PulsePosition>,
+    pub cooldowns: Vec<ActiveCooldownSummary>,
+    pub feed: Vec<LiveEventFeedItem>,
+    pub insufficient_capital_note: Option<String>,
+    /// Absent when the bot runs without the learned ranker.
+    pub ranking: Option<crate::trend_ranker::RankingView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PulsePosition {
+    #[serde(flatten)]
+    pub live: PositionLiveMeta,
+    pub position_id: Uuid,
+    pub side: Side,
+    pub strategy_id: String,
+    pub entry_price: Decimal,
+    pub quantity: Decimal,
+    pub leverage: Decimal,
+    pub hard_sl: Decimal,
+    pub active_sl: Decimal,
+    /// A stop order is resting on the exchange itself.
+    pub stop_on_exchange: bool,
+    pub mfe_r: Decimal,
+    pub rationale: String,
+    pub opened_at: DateTime<Utc>,
+}
+
+/// One finished trade without its research details.
+#[derive(Debug, Clone, Serialize)]
+pub struct PulseTrade {
+    pub trade_id: Uuid,
+    pub symbol: Symbol,
+    pub side: Side,
+    pub entry_price: Decimal,
+    pub first_stop: Option<Decimal>,
+    pub exit_price: Decimal,
+    pub leverage: Decimal,
+    pub exit_reason: domain::ExitMechanism,
+    pub net_pnl: Decimal,
+    pub fees: Decimal,
+    pub funding: Decimal,
+    pub r_multiple: Decimal,
+    pub mfe_r: Decimal,
+    pub duration_secs: i64,
+    pub opened_at: DateTime<Utc>,
+    pub closed_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize)]
